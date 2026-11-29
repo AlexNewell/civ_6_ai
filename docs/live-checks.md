@@ -846,3 +846,32 @@ The owner chose to switch camp demand off for now (2026-11-28). PR 420 makes bot
 Military builds are counted from `production_set` events, a different count from the loop 8 table. The PR matched the off experiment at T60 on all three saves. At T90 it is a little ahead on STD_T1_04 and STD_T1_01, because gold still buys for a camp that blocks expansion.
 
 Verdict: merged on the owner's decision. Mean score change +19%, with no captures and no lost cities. The losses are the ones loop 8 recorded, so they stay open on issue 416. Whether garrisons count as idle is still open: the owner sees garrisoning every city as valid under external pressure or for policy bonuses, so it needs a posture signal and not a flat count (issue 321).
+
+## Loop 10: losses (issues 422, 424, 426, 2026-11-29)
+
+Traced from the PR 420 runs: units that vanish between `military_roles` lines, with their last role and reason. Full-health garrison units that vanish are mostly upgrades, so `combat_units` drops stay the loss count.
+
+**PR 423, merged: a hurt unit beside a held city got no order for three turns.** The held-tile skip in `_walk_home` set the move aside for `retry_turns`, and `_heal` then gave nothing. Against main fb8d176 at 90 turns:
+
+| Save | Score | Unit drops (lower bound) | Builders lost |
+|---|---|---|---|
+| STD_T1_04 | 261 to 279 | 10 to 5 | 1 to 0 |
+| STD_T1_01 | 330 to 330 (identical game) | 5 to 5 | 1 to 1 |
+| STD_T1_03 | 101 to 104 | 4 to 6 | 2 to 0 |
+
+On STD_T1_03, hurt unit-turns with no order went from 9 to 0. Fewer drops on 1 save, not 2; merged as a bug fix because no save lost more in total.
+
+**`defend_damage_ratio` 0.0 to 0.5 (local experiment).** STD_T1_03 at 90 turns: 104 to 81, 3 cities against 5, one capture. Stopped after that save; 0.0 stays.
+
+**PR 427, merged: a lone settler walked within a horseman's reach (STD_T1_03 in PR 425's game).** A replay of that game, PR 425 plus each commit, found three faults:
+
+1. The lone-walk check (`on_path`) used a flat `threat_radius`, with no mounted reach. Now it uses `path_mounted_extra`, default 2.
+2. A settler that held for its escort was walked on along the path the game queued the turn before (`STOPPED_MID_PATH`). Waiting settlers now get `skip_unit`.
+3. The escort the settler fled onto was walked off by its own queued path. A combat unit on a settler's flee tile outside a city also gets `skip_unit`.
+
+The three main saves came out identical (104, 279, 330). In the replay: 127 to 133, 4 to 5 cities, 1 to 0 captured, and the settler founds on T86.
+
+**PR 425, open: a hurt unit beside its held city fortified in place next to the enemy.** It now weighs the tiles it reaches (`escape_threat_weight` per hostile in reach, plus distance to the city). Head adc0207 against main: STD_T1_03 104 to 127 (drops 6 to 5, one more builder lost, camp cleared by us on T66), STD_T1_04 279 to 299 (drops equal), STD_T1_01 unchanged. The loss gate (fewer drops on 2 saves) is not met, so it waits for the owner.
+
+**Queued paths.** A unit given a move it can't finish keeps the path in the game. It walks on at the end of any turn in which it gets no new order. Two of the three faults in PR 427 were this. Any "hold" decision for a unit with an earlier multi-turn move needs to end its moves.
+

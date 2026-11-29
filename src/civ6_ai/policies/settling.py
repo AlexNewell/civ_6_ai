@@ -58,6 +58,10 @@ SETTLER = "UNIT_SETTLER"
 SCOUT = "UNIT_SCOUT"
 # Decisions that leave a settler waiting with nowhere to go this turn (issue 283).
 _HELD_ACTIONS = frozenset({"hold", "no_site"})
+# A settler that waits ends its moves for the turn: a path the game queued on an earlier turn
+# (`STOPPED_MID_PATH`) otherwise carries it on alone at the end of the turn (issue 426: on T79
+# the escort gathered, the settler walked on to the site and was captured).
+_STAY_ACTIONS = frozenset({"hold", "escort_gather"})
 _WAIT_ACTIONS = frozenset({"hold", "flee", "escort_gather"})  # Turns not spent walking.
 
 # Fog rays follow civ6-mcp's strategic map query, which steps along these offsets from a city.
@@ -537,7 +541,7 @@ class SettleDecision:
 
 
 class SettlingGame(GameReads, Protocol):
-    """The reads plus the three actions this policy takes."""
+    """The reads plus the actions this policy takes (`skip_unit` is used when the game has it)."""
 
     async def move_unit(self, unit_index: int, target_x: int, target_y: int) -> str: ...
 
@@ -1051,6 +1055,7 @@ class SettlingPolicy:
     # in a row each has found no site.
     _founded: set[int] = field(default_factory=set, init=False, repr=False)
     _held_now: set[int] = field(default_factory=set, init=False, repr=False)
+    _stay_now: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _no_site_turns: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _rival_cities: list[tuple[int, int, int]] = field(default_factory=list, init=False, repr=False)
     # Every rival city seen on a visible tile, by tile, with its last seen population. The game
@@ -1086,6 +1091,7 @@ class SettlingPolicy:
         scouts = [u for u in units if u.unit_type == SCOUT and u.can_move]
         self._founded = set()
         self._held_now = set()
+        self._stay_now = {}
         self.expansion.held_settlers = 0
         self._scout_alive = any(u.unit_type == SCOUT for u in units)
         self._fog_can = getattr(game, "execute_lua", None) is not None
@@ -1158,6 +1164,7 @@ class SettlingPolicy:
                     claimed,
                 )
         self.expansion.held_settlers = len(self._held_now)
+        await self._end_stays(game)
         self._survey(settlers, units, exploration, city_tiles, danger, turn)
         for rank, scout in enumerate(sorted(scouts, key=lambda u: u.unit_id)):
             look = self._look_points[rank % len(self._look_points)] if self._look_points else None
@@ -1336,6 +1343,21 @@ class SettlingPolicy:
             x = round(mx) % width if width else round(mx)
             placed.append((x, round(my), s.rival_city_default_pop - 2))
         return placed
+
+    async def _end_stays(self, game) -> None:
+        """End the moves of each settler that waits this turn (`_STAY_ACTIONS`)."""
+        skip = getattr(game, "skip_unit", None)
+        if skip is None:
+            return
+        for uid, index in sorted(self._stay_now.items()):
+            try:
+                result = await skip(index)
+            except ConnectionError:
+                raise
+            except Exception:
+                log.exception("Ending the moves of waiting settler %s failed", uid)
+                continue
+            log.debug("settler %s waits, moves ended: %s", uid, result)
 
     def _forget_gone_units(self, units: Iterable[Unit], turn: int) -> None:
         """Drop what is kept per unit once the unit is gone, and any expired set-asides."""
@@ -1656,6 +1678,10 @@ class SettlingPolicy:
         def record(action: str, reason: str, target=None, result: str = "") -> None:
             if action in _HELD_ACTIONS:
                 self._held_now.add(settler.unit_id)
+            if action in _STAY_ACTIONS:
+                self._stay_now[settler.unit_id] = settler.unit_index
+            else:
+                self._stay_now.pop(settler.unit_id, None)
             if action in _WAIT_ACTIONS:
                 self._movement().trips.wait(settler.unit_id, turn)
             self._record(

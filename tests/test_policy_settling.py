@@ -287,6 +287,28 @@ def test_path_mounted_extra_at_zero_keeps_the_flat_radius():
     assert [a for a in mounted.actions if a[0] == "move"]
 
 
+def _with_skip(game):
+    async def skip_unit(unit_index):
+        game.actions.append(("skip", unit_index))
+        return "OK:SKIPPED"
+
+    game.skip_unit = skip_unit
+    return game
+
+
+def test_a_settler_that_holds_ends_its_moves_so_a_queued_path_cannot_carry_it_on():
+    # Issue 426 (STD_T1_03 T79): the game walked a waiting settler on along its old path.
+    game = _with_skip(_route_past("UNIT_BARBARIAN_HORSEMAN"))
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), game)
+    assert [a for a in game.actions if a[0] == "skip"] == [("skip", 7)]
+
+
+def test_a_settler_that_walks_is_not_skipped():
+    game = _with_skip(_route_past("UNIT_WARRIOR"))
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), game)
+    assert not [a for a in game.actions if a[0] == "skip"]
+
+
 def test_threatened_route_gathers_then_moves_with_an_escort():
     escort = unit_info(unit_id=9, unit_index=9, x=10, y=13)
     sites = [site(14, 6, food=40)]

@@ -188,11 +188,14 @@ class ProductionWeights:
     # settler score multiplied by `settler_peer_factor`. Evidence (90-turn runs, pr427): a 4.5
     # production city set the settler on T40 and T33 and took about 18 turns, while a 12.0 and an
     # 8.0 production city that freed up two turns later would have taken about 7. A 2-turn gap
-    # is noise (cities are rarely evenly matched), so the margin is 6. 0.3 takes the settler
+    # is noise. The margin is 3: on STD_T1_03 the slow city's settler read 16 turns against an
+    # estimate of 12 for the capital (2 left plus 80 cost at 8.0), and the game finished the
+    # capital's settlers in 9, so cost over production runs long and a margin of 6 missed it.
+    # 0.3 takes the settler
     # from about 14 to 4 (about 19 to 6 when boosted), under an ordinary option, yet it is a
     # cost and not a filter: with nothing else on offer the city still builds it. 1.0 turns the
     # comparison off.
-    settler_peer_margin: float = 6.0
+    settler_peer_margin: float = 3.0
     settler_peer_factor: float = 0.3
 
     def __post_init__(self) -> None:

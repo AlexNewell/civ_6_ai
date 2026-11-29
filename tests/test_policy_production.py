@@ -2211,3 +2211,15 @@ def test_faster_peer_eta_rounds_up_and_picks_the_soonest():
     peers = [SettlerPeer(1, "A", 8.0, 0), SettlerPeer(2, "B", 12.0, 4)]
     best = faster_settler_peer(9, 60, peers)
     assert best == (peers[0], 8)  # ceil(60 / 8) = 8 beats 4 + 5.
+
+
+def test_std_t1_03_case_is_beyond_the_margin():
+    # STD_T1_03 T33 (pr427 run): Nicomedia's settler read 16 turns at cost 80; Constantinople at
+    # 8.0 production had about 2 turns left, an estimate of 2 + 10 = 12. A 6-turn margin missed it.
+    grown = city(population=3, buildings=["PALACE"])
+    opt = option("UNIT", "UNIT_SETTLER", 16, cost=80)
+    w = ProductionWeights()
+    peered = replace(_PEER_CTX, settler_peers=(SettlerPeer(1, "Constantinople", 8.0, 2),))
+    assert score(opt, grown, peered, w) == pytest.approx(
+        score(opt, grown, _PEER_CTX, w) * w.settler_peer_factor
+    )

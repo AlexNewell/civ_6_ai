@@ -12,6 +12,7 @@ from civ6_ai.blockers import Blocker, BlockerResolver, BlockerType
 from civ6_ai.policies import military as military_module
 from civ6_ai.policies.military import (
     BASE_DAMAGE,
+    TRIP_KINDS,
     MilitaryPolicy,
     MilitarySettings,
     MilitaryWeights,
@@ -20,11 +21,14 @@ from civ6_ai.policies.military import (
     attack_landed,
     camp_attacks_needed,
     camp_force_ok,
+    camp_group_near,
     camp_matchup,
+    camp_step_score,
     choose_promotion,
     expected_damage,
     garrison_required,
     remembered_defenders,
+    score_target,
 )
 from civ6_ai.policies.settling import units_reserved_for_settling
 from civ6_ai.state import read_cities, read_threats, read_units
@@ -431,6 +435,34 @@ def test_a_unit_that_cannot_fortify_until_healed_just_fortifies():
     game.replies["heal"] = "Error: CANNOT_HEAL|Unit cannot fortify-until-healed"
     run(MilitaryPolicy(), game)
     assert game.orders("fortify") == [("fortify", 1)]
+
+
+def _hurt_beside_a_held_city():
+    # Real log (STD_T1_04, T66-T68): a hurt warrior's home city held a garrison, so it went to a
+    # tile beside the city. The next turns it got no order at all, and was killed at 15 hp.
+    garrison = warrior(uid=2)
+    game = MilitaryGame([garrison, warrior(uid=1, x=13, y=10, health=40)], [barbarian(x=15, y=10)])
+    return game, garrison
+
+
+def test_a_hurt_unit_whose_city_is_held_still_gets_an_order_on_the_next_turn():
+    game, garrison = _hurt_beside_a_held_city()
+    policy = MilitaryPolicy()
+    run(policy, game)
+    assert [a for a in game.orders() if a[1] == 1]  # The first turn: a tile beside the city.
+    game.actions.clear()
+    game.data["units"] = [garrison, warrior(uid=1, x=11, y=10, health=30)]
+    game.data["overview"] = overview(turn=21, num_cities=1)
+    run(policy, game)
+    assert [a for a in game.orders() if a[1] == 1]  # Not left standing without an order.
+
+
+def test_a_hurt_unit_whose_walk_home_is_refused_heals_where_it_stands():
+    game = MilitaryGame([warrior(x=13, y=10, health=40)])
+    policy = MilitaryPolicy()
+    policy._refused[1, "move"] = 25  # A game refusal of a move, remembered for a few turns.
+    run(policy, game)
+    assert game.orders("heal") == [("heal", 1)]
 
 
 def test_a_unit_healing_is_forgotten_when_it_dies():
@@ -2623,3 +2655,788 @@ def test_an_urgent_redirect_restarts_the_far_camps_campaign_clock():
     run(policy, game)
     assert state.camp_plan.target == (53, 11)
     assert (55, 7) not in {k[0] for k in policy._camp_turns}
+
+
+# ----- fallback and approach tiles skip water and mountains (issue 370) -----
+
+
+def _store(ground_by_tile):
+    from civ6_ai.terrain import TerrainStore
+
+    store = TerrainStore(map_width=74)
+    store.learn(
+        [
+            build_tile(tile(x=x, y=y, improvement=None, units=[], is_river=False, terrain=terr))
+            for (x, y), terr in ground_by_tile.items()
+        ]
+    )
+    return store
+
+
+def _ring_of(x, y):
+    return [(x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if (dx, dy) != (0, 0)]
+
+
+def _turn_for(policy, game):
+    units = asyncio.run(read_units(game))
+    return policy, military_module._Turn(
+        turn=20, units=units, cities=(), threats=(), mine=list(units), reserved=frozenset()
+    )
+
+
+def test_passable_without_a_store_keeps_every_tile():
+    assert MilitaryPolicy()._passable((3, 3)) is True
+
+
+def test_passable_skips_water_and_mountain_but_keeps_unread_tiles():
+    policy = MilitaryPolicy()
+    policy.terrain = _store(
+        {(1, 1): "TERRAIN_COAST", (2, 1): "TERRAIN_GRASS_MOUNTAIN", (3, 1): "TERRAIN_GRASS"}
+    )
+    assert [policy._passable(p) for p in [(1, 1), (2, 1), (3, 1), (4, 1)]] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+
+
+def test_a_refused_walk_home_falls_back_to_land_tiles_only():
+    # Real log: swap and retreat fallbacks picked (64,17) and (64,18), both water.
+    water = {p: "TERRAIN_COAST" for p in [(11, 10), (11, 9), (10, 11)]}
+    game = MilitaryGame(
+        [warrior(uid=1, x=13, y=10)],
+        [barbarian(x=14, y=11)],
+        cities=[city_info(garrison_unit="")],
+    )
+    game.refuse_moves_to = {(10, 10)}
+    policy = MilitaryPolicy()
+    policy.terrain = _store(water)
+    run(policy, game)
+    moved = [a[2:] for a in game.orders("move")]
+    assert not set(moved) & set(water)
+    assert any(p in _ring_of(10, 10) for p in moved)  # The next legal tile was tried.
+
+
+def test_stage_goals_and_stage_tile_skip_water_beside_a_camp():
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    camp = (20, 10)
+    lake = {(19, 10): "TERRAIN_COAST"}
+    policy.terrain = _store(lake)
+    game = MilitaryGame([warrior(uid=1, x=15, y=10)])
+    policy, t = _turn_for(policy, game)
+    unit = t.mine[0]
+    assert (19, 10) not in policy._stage_goals(t, unit, camp, tries=6)
+    stage = policy._stage_tile(unit, camp)
+    assert stage is not None and stage != (19, 10)
+    assert stage in _ring_of(*camp) or stage != camp
+
+
+# ----- the camp force goes in together (issue 380) -----
+
+
+def _near(unit, others, camp=(14, 10)):
+    return camp_group_near(unit, others, lambda u: (u.x, u.y), camp, 2, 4, None)
+
+
+def test_a_lead_unit_outside_the_ring_has_no_force_near_it():
+    lead = build_unit(warrior(uid=1, x=12, y=7, **STRONG))
+    rest = build_unit(warrior(uid=2, x=4, y=10, **STRONG))
+    assert [u.unit_id for u in _near(lead, [lead, rest])] == [1]
+
+
+def test_units_in_the_ring_or_two_tiles_apart_count_as_together():
+    lead = build_unit(warrior(uid=1, x=12, y=10, **STRONG))
+    ring = build_unit(warrior(uid=2, x=11, y=13, **STRONG))
+    pair = build_unit(warrior(uid=3, x=12, y=12, **STRONG))
+    assert {u.unit_id for u in _near(lead, [lead, ring, pair])} == {1, 2, 3}
+
+
+def test_a_committed_lead_unit_waits_until_the_rest_of_the_force_is_near(caplog):
+    units = [warrior(uid=1, x=11, y=10, **STRONG), warrior(uid=2, x=3, y=10, **STRONG)]
+    game = camp_game([*units, warrior(uid=3)], [barbarian(x=14, y=10, cs=5)])
+    policy = MilitaryPolicy()
+    policy._committed[(14, 10)] = 15
+    run(policy, game)
+    assert not [o for o in game.orders("move") if o[1] == 1]
+    waits = [d for d in camp_orders(policy) if d.unit_id == 1]
+    assert waits and "waiting for the force (1 of 2 near)" in waits[0].reason
+
+
+def foe(x, y, cs=20):
+    return Threat(-1, "Barbarians", "UNIT_WARRIOR", x, y, 100, 100, cs, 0, 3, True)
+
+
+def _score(unit, tile, foes, friends=(), gap=1.0, here=None, camp=(14, 10)):
+    here = here or (unit.x, unit.y)
+    return camp_step_score(
+        unit,
+        here,
+        tile,
+        camp,
+        foes,
+        [unit, *friends],
+        lambda u: (u.x, u.y),
+        gap,
+        MilitarySettings(),
+    )
+
+
+def test_the_lone_warrior_walk_past_two_neighbours_it_would_lose_to_scores_negative():
+    me = build_unit(warrior(uid=1, x=12, y=10))
+    foes = [foe(13, 10), foe(11, 10)]
+    assert _score(me, (13, 11), foes).net < 0
+
+
+def test_a_step_that_sets_up_a_combined_attack_wins_despite_the_risk():
+    me = build_unit(warrior(uid=1, x=11, y=10))
+    mate = build_unit(warrior(uid=2, x=12, y=11))
+    foes = [foe(14, 10, cs=12)]
+    alone = _score(me, (13, 10), foes, gap=0.0)
+    covered = _score(me, (13, 10), foes, friends=[mate], gap=0.0)
+    assert covered.net > alone.net and covered.net >= 0
+
+
+def test_a_cheap_unit_screening_a_settler_may_take_the_risk():
+    me = build_unit(warrior(uid=1, x=11, y=10))
+    settler = build_unit(warrior(uid=2, x=12, y=10, combat_strength=0))
+    foes = [foe(13, 9, cs=8)]
+    assert _score(me, (12, 11), foes, [settler], gap=0.0).net >= 0
+
+
+def test_the_group_penalty_grows_as_the_force_near_falls_short():
+    me = build_unit(warrior(uid=1, x=11, y=10))
+    a = _score(me, (12, 10), [], gap=0.25)
+    b = _score(me, (12, 10), [], gap=1.0)
+    assert a.penalty < b.penalty and b.net < a.net
+
+
+def test_a_unit_walking_to_the_muster_does_not_step_beside_two_units_it_would_lose_to():
+    camp = tile(x=20, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    units = [warrior(uid=1, x=14, y=10, **STRONG), warrior(uid=2, x=14, y=11, **STRONG)]
+    foes = [barbarian(x=16, y=9, cs=45), barbarian(x=16, y=11, cs=45), barbarian(x=20, y=10, cs=5)]
+    game = camp_game([*units, warrior(uid=3)], foes, camp=camp)
+    policy = MilitaryPolicy()
+    policy._committed[(20, 10)] = 15
+    run(policy, game)
+    for _, _, x, y in [o for o in game.orders("move") if o[1] == 1]:
+        assert sum(hex_distance(x, y, *spot, None) <= 1 for spot in [(16, 9), (16, 11)]) < 2
+
+
+def test_a_plan_whose_need_outgrows_the_force_stops_the_advance():
+    camp = tile(x=20, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    units = [warrior(uid=1, x=16, y=10, **STRONG), warrior(uid=2, x=16, y=11, **STRONG)]
+    guards = [barbarian(x=20, y=10 + i % 2, cs=30) for i in range(5)]
+    game = camp_game([*units, warrior(uid=3)], guards, camp=camp)
+    policy = MilitaryPolicy()
+    policy._committed[(20, 10)] = 15
+    run(policy, game)
+    assert (20, 10) not in policy._committed
+    assert not [o for o in game.orders("move") if o[1] in (1, 2)]
+
+
+def test_a_lead_unit_in_the_ring_with_mates_across_it_and_hostiles_beside_it_does_not_go_on():
+    """The STD_T1_04 T50 position: committed, others on the far side of the ring, two hostile
+    units next to the lead. Driven through the policy's run, as the turn loop does."""
+    camp = tile(x=20, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    units = [
+        warrior(uid=1, x=16, y=10, **STRONG),
+        warrior(uid=2, x=20, y=15, **STRONG),
+        warrior(uid=3, x=21, y=15, **STRONG),
+    ]
+    foes = [barbarian(x=15, y=9, cs=30), barbarian(x=15, y=10, cs=30), barbarian(x=20, y=10, cs=5)]
+    game = camp_game(units, foes, camp=camp)
+    policy = MilitaryPolicy()
+    policy._committed[(20, 10)] = 15
+    run(policy, game)
+    assert not [o for o in game.orders("move") if o[1] == 1 and o[2] > 16]
+    held = [d for d in camp_orders(policy) if d.unit_id == 1 and d.odds]
+    assert held and held[0].odds["chosen"] in ("fall_back", "hold")
+    assert set(held[0].odds["options"]) >= {"hold", "fall_back"}
+
+
+def test_a_ranged_unit_beside_melee_hostiles_is_exposed_to_their_attacks():
+    from civ6_ai.policies.military import step_exposure
+
+    archer_unit = build_unit(archer(uid=1, x=12, y=10))
+    foes = [foe(13, 10, cs=40), foe(13, 11, cs=40)]
+    exposure, _ = step_exposure(archer_unit, (12, 10), foes, W, None, 1)
+    assert exposure > 0.5  # They attack it next turn; it takes nothing back shooting them.
+
+
+def test_the_step_tile_is_the_second_on_the_line_for_a_two_move_unit():
+    # (10,10) toward (16,10): a unit with two moves stops at (12,10); hostiles beside (13,10)
+    # must not count, and hostiles beside (12,10) must.
+    camp = tile(x=16, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    units = [warrior(uid=1, x=10, y=10, **STRONG), warrior(uid=2, x=10, y=11, **STRONG)]
+    foes = [barbarian(x=16, y=10, cs=5), barbarian(x=12, y=9, cs=45), barbarian(x=12, y=11, cs=45)]
+    game = camp_game([*units, warrior(uid=3)], foes, camp=camp)
+    policy = MilitaryPolicy()
+    policy._committed[(16, 10)] = 15
+    run(policy, game)
+    scored = [d for d in camp_orders(policy) if d.unit_id == 1 and d.odds]
+    assert scored and scored[0].odds["options"]
+
+
+def test_a_camp_unit_beside_a_hostile_weighs_the_attack_with_the_other_options():
+    camp = tile(x=20, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    units = [
+        warrior(uid=1, x=16, y=10, combat_strength=10, targets=[target(17, 10, 100)]),
+        warrior(uid=2, x=16, y=11, **STRONG),
+    ]
+    foes = [barbarian(x=17, y=10, cs=22), barbarian(x=20, y=10, cs=5)]
+    game = camp_game([*units, warrior(uid=3)], foes, camp=camp)
+    policy = MilitaryPolicy()
+    policy._committed[(20, 10)] = 15
+    run(policy, game)
+    assert game.orders("attack") or not [o for o in game.orders("move") if o[1] == 1 and o[2] > 16]
+    weighed = [d for d in camp_orders(policy) if d.unit_id == 1 and d.odds]
+    assert not weighed or weighed[0].odds["chosen"] != "advance"
+
+
+# ----- which hostile to attack (issue 380) -----
+
+
+def _target_value(attacker, foe_unit, followup=0.0, hp=None):
+    odds = assess_attack(
+        attacker,
+        Target(foe_unit.unit_type, foe_unit.x, foe_unit.y, foe_unit.hp),
+        foe_unit,
+        W,
+        None,
+        None,
+    )
+    hp = foe_unit.hp if hp is None else hp
+    return score_target(attacker, foe_unit, hp, odds, followup, MilitarySettings())
+
+
+def test_a_target_beside_a_city_state_unit_beats_an_otherwise_equal_one():
+    me = build_unit(warrior(uid=1, combat_strength=14))
+    foe_unit = foe(11, 10, cs=12)
+    with_help = _target_value(me, foe_unit, followup=30.0)
+    alone = _target_value(me, foe_unit, followup=0.0)
+    assert with_help.total > alone.total and with_help.follow > 0
+
+
+def test_an_archer_beats_a_warrior_of_equal_health_for_a_melee_attacker():
+    me = build_unit(warrior(uid=1, combat_strength=14))
+    archer_foe = Threat(-1, "Barbarians", "UNIT_ARCHER", 11, 10, 100, 100, 15, 25, 3, True)
+    warrior_foe = Threat(-1, "Barbarians", "UNIT_WARRIOR", 11, 11, 100, 100, 20, 0, 3, True)
+    assert _target_value(me, archer_foe).total > _target_value(me, warrior_foe).total
+
+
+def test_a_near_dead_target_beats_a_full_health_one():
+    me = build_unit(warrior(uid=1, combat_strength=14))
+    weak = Threat(-1, "Barbarians", "UNIT_WARRIOR", 11, 10, 15, 100, 12, 0, 3, True)
+    full = Threat(-1, "Barbarians", "UNIT_WARRIOR", 11, 11, 100, 100, 12, 0, 3, True)
+    assert _target_value(me, weak).total > _target_value(me, full).total
+
+
+def test_an_attack_logs_the_weighing_of_its_target():
+    targets = [target(11, 10, 100)]
+    units = [warrior(uid=1, combat_strength=30, targets=targets), warrior(uid=3)]
+    game = MilitaryGame(units, [barbarian(x=11, y=10, cs=8)])
+    policy = MilitaryPolicy()
+    run(policy, game)
+    shots = [d for d in policy.decisions if d.action == "attack" and d.odds]
+    assert shots and "follow" in shots[0].odds["target_score"]
+
+
+def test_a_lone_unit_beside_an_empty_camp_captures_it():
+    units = [warrior(uid=1, x=13, y=10, **STRONG), warrior(uid=2, x=3, y=10, **STRONG)]
+    game = camp_game([*units, warrior(uid=3)], [barbarian(x=15, y=9, cs=5)])
+    policy = MilitaryPolicy()
+    policy._committed[(14, 10)] = 15
+    run(policy, game)
+    assert ("move", 1, 14, 10) in game.orders("move")
+
+
+def test_the_advance_goal_that_won_is_the_one_tried_first():
+    camp = tile(x=20, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    units = [warrior(uid=1, x=16, y=10, **STRONG), warrior(uid=2, x=16, y=11, **STRONG)]
+    foes = [barbarian(x=17, y=9, cs=20), barbarian(x=20, y=10, cs=5)]
+    game = camp_game([*units, warrior(uid=3)], foes, camp=camp)
+    policy = MilitaryPolicy()
+    policy._committed[(20, 10)] = 15
+    run(policy, game)
+    moved = [d for d in camp_orders(policy) if d.unit_id == 1 and d.odds and "options" in d.odds]
+    assert moved
+    first = [o for o in game.orders("move") if o[1] == 1][0]
+    assert first[2:] != (17, 10) or moved[0].odds["net"] >= moved[0].odds["options"]["hold"]
+
+
+def test_helpers_beside_a_target_raise_its_follow_up():
+    from civ6_ai.policies.military import _Turn
+
+    policy = MilitaryPolicy()
+    me = build_unit(warrior(uid=1))
+    foe_unit = foe(11, 10, cs=12)
+    t = _Turn.__new__(_Turn)
+    t.mine, t.threats, t.cities, t.acted = [], [], [], set()
+    t.helpers = [Threat(5, "City State", "UNIT_WARRIOR", 12, 10, 100, 100, 15, 0, 3, False, True)]
+    assert policy._followup_damage(t, me, foe_unit) > 0
+    t.helpers = []
+    assert policy._followup_damage(t, me, foe_unit) == 0
+
+
+def test_a_hostile_archer_two_tiles_away_still_exposes_the_tile():
+    from civ6_ai.policies.military import step_exposure
+
+    me = build_unit(warrior(uid=1, x=12, y=10))
+    shooter = Threat(-1, "Barbarians", "UNIT_ARCHER", 14, 10, 100, 100, 15, 25, 3, True)
+    walker = Threat(-1, "Barbarians", "UNIT_WARRIOR", 14, 10, 100, 100, 20, 0, 3, True)
+    assert step_exposure(me, (12, 10), [shooter], W, None, 1)[0] > 0
+    assert step_exposure(me, (12, 10), [walker], W, None, 1)[0] == 0
+
+
+def test_a_melee_unit_gets_no_kill_credit_for_an_archer_it_cannot_reach():
+    from civ6_ai.policies.military import step_exposure
+
+    me = build_unit(warrior(uid=1, x=12, y=10, combat_strength=30))
+    weak_archer = Threat(-1, "Barbarians", "UNIT_ARCHER", 14, 10, 5, 100, 15, 25, 3, True)
+    exposure, kills = step_exposure(me, (12, 10), [weak_archer], W, None, 1)
+    assert exposure > 0 and not kills  # It shoots us from two tiles; we cannot hit it.
+    assert step_exposure(me, (13, 10), [weak_archer], W, None, 1)[1]  # Beside it, we can.
+
+
+def test_a_hostile_already_killed_this_turn_is_not_step_risk():
+    camp = tile(x=20, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    units = [warrior(uid=1, x=16, y=10, **STRONG), warrior(uid=2, x=16, y=11, **STRONG)]
+    foes = [barbarian(x=17, y=10, cs=30), barbarian(x=20, y=10, cs=5)]
+    game = camp_game([*units, warrior(uid=3)], foes, camp=camp)
+    policy = MilitaryPolicy()
+    policy._committed[(20, 10)] = 15
+    original = policy._clear_camp
+
+    async def with_dead(game_, t):
+        t.dead.add((17, 10))
+        await original(game_, t)
+
+    policy._clear_camp = with_dead
+    run(policy, game)
+    scored = [d for d in camp_orders(policy) if d.unit_id == 1 and d.odds and "exposure" in d.odds]
+    assert scored and scored[0].odds["exposure"] == 0
+
+
+def test_an_archer_can_kill_a_weak_melee_target_two_tiles_off_that_cannot_reach_it():
+    from civ6_ai.policies.military import step_exposure
+
+    shooter = build_unit(archer(uid=1, x=12, y=10))
+    weak_melee = Threat(-1, "Barbarians", "UNIT_WARRIOR", 14, 10, 5, 100, 8, 0, 3, True)
+    exposure, kills = step_exposure(shooter, (12, 10), [weak_melee], W, None, 1)
+    assert exposure == 0 and kills  # We can hit it; it cannot hit us.
+
+
+def test_the_step_tile_follows_terrain_costs_and_falls_back_to_the_line():
+    me = build_unit(warrior(uid=1, x=10, y=10))
+    plain = MilitaryPolicy()
+    assert plain._step_tile(me, (10, 10), (14, 10)) == hex_line_second((10, 10), (14, 10))
+    from civ6_ai.terrain import TerrainStore
+
+    store = TerrainStore(map_width=74)
+    store.learn(
+        [
+            build_tile(
+                tile(
+                    x=x, y=y, improvement=None, units=[], is_river=False,
+                    terrain="TERRAIN_GRASS", is_hills=(x == 11),
+                )
+            )
+            for x in range(9, 16)
+            for y in range(8, 13)
+        ]
+    )  # fmt: skip
+    hilly = MilitaryPolicy()
+    hilly.terrain = store
+    assert hilly._step_tile(me, (10, 10), (14, 10)) == (11, 10)  # The hill uses up both moves.
+
+
+def hex_line_second(a, b):
+    from civ6_ai.movement import straight_line
+
+    return straight_line(*a, *b, 74)[2]
+
+
+def test_a_two_move_melee_hostile_counts_from_three_tiles_but_not_five():
+    from civ6_ai.policies.military import step_exposure
+
+    me = build_unit(warrior(uid=1, x=12, y=10))
+    near = Threat(-1, "Barbarians", "UNIT_WARRIOR", 14, 10, 100, 100, 20, 0, 3, True)
+    far = Threat(-1, "Barbarians", "UNIT_WARRIOR", 17, 10, 100, 100, 20, 0, 3, True)
+    assert step_exposure(me, (12, 10), [near], W, None, 3)[0] > 0
+    assert step_exposure(me, (12, 10), [far], W, None, 3)[0] == 0
+
+
+def test_a_hostiles_reach_follows_terrain_when_there_is_a_store():
+    from civ6_ai.terrain import TerrainStore
+
+    store = TerrainStore(map_width=74)
+    store.learn(
+        [
+            build_tile(
+                tile(
+                    x=x, y=y, improvement=None, units=[], is_river=False,
+                    terrain="TERRAIN_GRASS", is_hills=(x in (15, 16)),
+                )
+            )
+            for x in range(9, 20)
+            for y in range(7, 14)
+        ]
+    )  # fmt: skip
+    policy = MilitaryPolicy()
+    policy.terrain = store
+    t = military_module._Turn(
+        turn=20, units=(), cities=(), threats=(), mine=[], reserved=frozenset()
+    )
+    reach = policy._hostile_reach(t)
+    walker = Threat(-1, "Barbarians", "UNIT_WARRIOR", 17, 10, 100, 100, 20, 0, 3, True)
+    tiles = reach(walker)
+    # The first hill (x=16) uses up its moves (the game lets a unit enter while any are left, so a
+    # single hill band would not stop it), and it attacks one tile on.
+    assert (14, 10) not in tiles
+    assert (15, 10) in tiles
+    assert (16, 10) in tiles
+
+
+# ----- the shared movement service (epic #399, slice 3) -----
+
+
+def _land(wall=(), x_range=range(4, 24), y_range=range(2, 19)):
+    ground = {(x, y): "TERRAIN_GRASS" for x in x_range for y in y_range}
+    ground.update({p: "TERRAIN_COAST" for p in wall})
+    return ground
+
+
+BAY_WALL = [(12, y) for y in range(7, 14)]  # A bay between x=10 and the camp at x=14.
+
+
+def _walled(units=None):
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy.terrain = _store(_land(BAY_WALL))
+    game = MilitaryGame(units or [warrior(uid=1, x=10, y=10), warrior(uid=2, x=10, y=11)])
+    return _turn_for(policy, game)
+
+
+def test_walking_cost_is_hex_distance_on_open_ground_and_the_way_round_a_bay():
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    assert policy._walk_cost((10, 10), (14, 10)) == 4.0  # No store: hex distance.
+    policy.terrain = _store(_land())
+    assert policy._walk_cost((10, 10), (14, 10)) == 4.0  # Open ground: the same.
+    policy.terrain = _store(_land(BAY_WALL))
+    assert policy._walk_cost((10, 10), (14, 10)) > 8.0  # Round the end of the bay.
+
+
+def test_a_unit_across_a_bay_is_not_rallied_though_it_is_inside_the_hex_ring():
+    policy, t = _walled()
+    unit = t.mine[0]
+    assert hex_distance(unit.x, unit.y, 14, 10, 74) <= policy.settings.camp_muster_radius
+    assert not policy._rallied(t, unit, (14, 10))
+    flat, flat_t = _turn_for(MilitaryPolicy(), MilitaryGame([warrior(uid=1, x=10, y=10)]))
+    assert flat._rallied(flat_t, flat_t.mine[0], (14, 10))  # No store: the hex ring.
+    flat.terrain = _store(_land())
+    assert flat._rallied(flat_t, flat_t.mine[0], (14, 10))  # Open ground: unchanged.
+
+
+def test_muster_goals_are_on_the_walk_not_on_the_far_shore():
+    policy, t = _walled()
+    goals = policy._muster_goals(t, t.mine[0], (14, 10))
+    assert goals
+    assert all(policy._walk_cost(g, (14, 10)) <= policy.settings.camp_muster_walk for g in goals)
+    assert not set(goals) & set(BAY_WALL)
+
+
+def test_a_far_unit_is_ordered_the_next_stretch_of_its_own_route():
+    policy, t = _walled()
+    unit = t.mine[0]
+    goals = policy._muster_goals(t, unit, (14, 10))
+    stretches = policy._stretches(t, unit, goals)
+    assert stretches
+    for stop in stretches:
+        assert stop != (unit.x, unit.y) and stop not in BAY_WALL
+        assert hex_distance(unit.x, unit.y, *stop, 74) <= 2  # What two moves reach.
+
+
+def test_a_camp_force_across_a_bay_walks_round_it_in_route_orders():
+    policy = MilitaryPolicy()
+    policy.terrain = _store(_land(BAY_WALL))
+    units = [
+        warrior(uid=1, x=10, y=10, **STRONG),
+        warrior(uid=2, x=10, y=11, **STRONG),
+        warrior(uid=3),
+    ]
+    game = camp_game(units, [barbarian(x=15, y=10, cs=5)])
+    run(policy, game)
+    moves = [order[2:] for order in game.orders("move")]
+    assert moves  # By the walk they are far from the camp, so they march rather than wait.
+    assert not set(moves) & set(BAY_WALL)
+    assert (14, 10) not in moves  # Never the camp or a tile across the bay.
+
+
+def test_the_same_force_goes_in_when_the_hex_ring_is_all_there_is():
+    units = [
+        warrior(uid=1, x=10, y=10, **STRONG),
+        warrior(uid=2, x=10, y=11, **STRONG),
+        warrior(uid=3),
+    ]
+    game = camp_game(units, [barbarian(x=15, y=10, cs=5)])
+    policy = MilitaryPolicy()
+    run(policy, game)
+    assert {d.unit_id for d in camp_orders(policy)} == {1, 2}
+    moves = [order[2:] for order in game.orders("move") if order[1] in (1, 2)]
+    assert moves and all(hex_distance(*m, 14, 10, 74) == 1 for m in moves)  # Rallied: they go in.
+
+
+def test_a_stage_tile_across_an_inlet_is_not_a_goal():
+    policy, t = _walled([warrior(uid=1, x=10, y=10)])
+    goals = policy._stage_goals(t, t.mine[0], (13, 10), tries=6)  # (12,10) is water.
+    assert goals and (12, 10) not in goals
+
+
+def test_the_stage_tile_is_on_the_walk_and_none_across_water():
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy.terrain = _store(_land())
+    policy, t = _turn_for(policy, MilitaryGame([warrior(uid=1, x=8, y=10)]))
+    stage = policy._stage_tile(t.mine[0], (14, 10))
+    assert stage is not None and hex_distance(*stage, 14, 10, 74) == 1
+    island = {(x, y): "TERRAIN_COAST" for x in range(12, 16) for y in range(8, 13)}
+    island[(14, 10)] = "TERRAIN_GRASS"
+    island[(14, 9)] = "TERRAIN_GRASS"
+    policy.terrain = _store({**_land(), **island})
+    assert policy._stage_tile(t.mine[0], (14, 10)) is None
+
+
+def test_a_march_follows_the_walk_and_matches_the_line_on_open_ground():
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy.terrain = _store(_land())
+    policy, t = _turn_for(policy, MilitaryGame([warrior(uid=1, x=10, y=10)]))
+    unit = t.mine[0]
+    assert policy._march_tiles(unit, (10, 10), (16, 10)) == [(11, 10), (12, 10)]
+    assert policy._step_tile(unit, (10, 10), (16, 10)) == (12, 10)
+    policy.terrain = _store(_land(BAY_WALL))
+    walled = policy._march_tiles(unit, (10, 10), (14, 10))
+    assert walled and not set(walled) & set(BAY_WALL)
+
+
+def test_progress_is_the_walking_cost_saved():
+    me = build_unit(warrior(uid=1, x=10, y=10, **STRONG))
+    settings = MilitarySettings()
+    # Round a bay a step no nearer as the crow flies is still 2 nearer on the walk.
+    walk = {(10, 10): 10.0, (10, 8): 8.0}
+    by_walk = camp_step_score(
+        me, (10, 10), (10, 8), (14, 10), [], [me], lambda u: (u.x, u.y), 0.0, settings,
+        walk_cost=walk,
+    )  # fmt: skip
+    by_hex = camp_step_score(
+        me, (10, 10), (10, 8), (14, 10), [], [me], lambda u: (u.x, u.y), 0.0, settings
+    )
+    assert by_walk.gain == pytest.approx(2 * settings.camp_progress_gain)
+    assert by_walk.gain > by_hex.gain
+
+
+def test_a_group_is_near_by_the_walk_not_across_a_bay():
+    a = build_unit(warrior(uid=1, x=11, y=10, **STRONG))
+    b = build_unit(warrior(uid=2, x=13, y=10, **STRONG))
+    assert len(camp_group_near(a, [a, b], lambda u: (u.x, u.y), (14, 10), 2, 4, None)) == 2
+    far = camp_group_near(
+        a, [a, b], lambda u: (u.x, u.y), (14, 10), 2, 4, None,
+        walk=lambda unit, spot: 11.0, rallied=lambda u: False,
+    )  # fmt: skip
+    assert [u.unit_id for u in far] == [1]
+
+
+def test_a_city_calls_on_units_by_the_walk_not_across_a_bay():
+    policy, t = _walled([warrior(uid=1, x=10, y=10)])
+    assert policy._walk_cost((10, 10), (14, 10)) > policy.settings.garrison_reach
+    flat = MilitaryPolicy()
+    flat.terrain = _store(_land())
+    assert flat._walk_cost((10, 10), (14, 10)) <= flat.settings.garrison_reach
+
+
+def test_a_hostiles_reach_walks_round_water():
+    policy = MilitaryPolicy()
+    policy.terrain = _store(_land(BAY_WALL))
+    t = military_module._Turn(
+        turn=20, units=(), cities=(), threats=(), mine=[], reserved=frozenset()
+    )
+    walker = Threat(-1, "Barbarians", "UNIT_WARRIOR", 11, 10, 100, 100, 20, 0, 3, True)
+    tiles = policy._hostile_reach(t)(walker)
+    assert (13, 10) not in tiles  # Beyond the water, nowhere its two moves go.
+    assert (11, 12) in tiles
+
+
+def test_one_role_a_turn_a_city_unit_is_not_counted_into_the_camp_force():
+    units = [
+        warrior(uid=1, x=12, y=10, **STRONG),
+        warrior(uid=2, x=12, y=11, **STRONG),
+        warrior(uid=3),
+    ]
+    game = camp_game(units, [barbarian(x=15, y=10, cs=5)])
+    policy = MilitaryPolicy()
+    original = policy._clear_camp
+
+    async def with_roles(g, t):
+        t.roles[1] = "cover"
+        t.roles[2] = "cover"
+        await original(g, t)
+
+    policy._clear_camp = with_roles
+    run(policy, game)
+    assert not camp_orders(policy)
+
+
+def test_a_log_with_a_city_role_marks_the_unit_for_the_turn():
+    policy, t = _turn_for(MilitaryPolicy(), MilitaryGame([warrior(uid=1)]))
+    policy._log(t, t.mine[0], "garrison", "needed")
+    policy._log(t, t.mine[0], "camp", "later")
+    assert t.roles == {1: "garrison"}
+
+
+def test_a_far_force_marches_on_open_ground_with_a_store():
+    units = [
+        warrior(uid=1, x=7, y=10, **STRONG),
+        warrior(uid=2, x=7, y=11, **STRONG),
+        warrior(uid=3),
+    ]
+    game = camp_game(units, [barbarian(x=15, y=10, cs=5)])
+    policy = MilitaryPolicy()
+    policy.terrain = _store(_land())
+    run(policy, game)
+    assert game.orders("move")
+
+
+def test_camp_trips_are_logged_with_an_estimate_and_closed_on_arrival(caplog):
+    caplog.set_level("INFO", logger="civ6_ai.movement")
+    policy = MilitaryPolicy()
+    policy.terrain = _store(_land())
+    units = [
+        warrior(uid=1, x=7, y=10, **STRONG),
+        warrior(uid=2, x=7, y=11, **STRONG),
+        warrior(uid=3),
+    ]
+    game = camp_game(units, [barbarian(x=15, y=10, cs=5)])
+    run(policy, game)
+    mv = policy._mv()
+    trip = mv.trips.trip(1)
+    assert trip is not None and trip.estimated is not None and trip.basis == "walk"
+    # The same unit stands on the goal next turn: the trip closes with the estimate beside it.
+    arrived = asyncio.run(
+        read_units(MilitaryGame([warrior(uid=1, x=trip.goal[0], y=trip.goal[1])]))
+    )
+    policy._trips_observe(arrived, 21)
+    row = next(r for r in mv.trips.closed if r["unit_id"] == 1)
+    assert row["outcome"] == "arrived" and row["kind"] in TRIP_KINDS
+    assert "movement_trip" in caplog.text
+
+
+def test_a_refused_tile_is_kept_for_the_trip_and_not_sent_again():
+    policy = MilitaryPolicy()
+    policy.terrain = _store(_land())
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy, t = _turn_for(policy, MilitaryGame([warrior(uid=1, x=7, y=10)]))
+    unit = t.mine[0]
+    policy._trip(t, unit, "muster", (13, 10), (7, 10))
+    first = policy._step_tile(unit, (7, 10), (13, 10), trip=policy._mv().trips.trip(1), turn=20)
+    policy._trip_result(t, unit, first, "ERROR|path blocked")
+    trip = policy._mv().trips.trip(1)
+    assert first in trip.refused
+    assert policy._step_tile(unit, (7, 10), (13, 10), trip=trip, turn=21) != first
+
+
+def test_with_no_terrain_orders_and_trips_fall_back_to_hex_and_lines():
+    policy, t = _turn_for(MilitaryPolicy(), MilitaryGame([warrior(uid=1, x=7, y=10)]))
+    unit = t.mine[0]
+    assert policy._mv() is None
+    assert policy._trip(t, unit, "muster", (13, 10), (7, 10)) is None  # Nothing to log with.
+    assert policy._step_tile(unit, (7, 10), (13, 10)) == hex_line_second((7, 10), (13, 10))
+    walker = Threat(-1, "B", "UNIT_WARRIOR", 9, 10, 1, 1, 1, 0, 1, True)
+    assert policy._hostile_reach(t)(walker) is None
+
+
+def test_a_refused_corridor_step_is_not_replaced_by_a_line_tile():
+    # A one-tile land corridor: when its only step is refused the unit stays put, it is not sent
+    # at a straight-line tile (here water) or at the refused tile again.
+    corridor = {(x, 1): "TERRAIN_GRASS" for x in range(1, 8)}
+    corridor.update({(x, y): "TERRAIN_COAST" for x in range(0, 9) for y in (0, 2)})
+    corridor[(0, 1)] = corridor[(8, 1)] = "TERRAIN_COAST"
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy.terrain = _store(corridor)
+    policy, t = _turn_for(policy, MilitaryGame([warrior(uid=1, x=1, y=1)]))
+    unit = t.mine[0]
+    assert policy._step_tile(unit, (1, 1), (7, 1)) == (3, 1)
+    policy._trip(t, unit, "muster", (7, 1), (1, 1))
+    trip = policy._mv().trips.trip(1)
+    policy._trip_result(t, unit, (3, 1), "ERROR|path blocked")
+    policy._trip_result(t, unit, (2, 1), "ERROR|path blocked")
+    assert policy._step_tile(unit, (1, 1), (7, 1), trip=trip, turn=21) == (1, 1)
+
+
+def test_each_stretch_keeps_the_muster_goal_it_heads_for_and_the_trip_follows_the_order():
+    policy, t = _walled()
+    unit = t.mine[0]
+    goals = policy._muster_goals(t, unit, (14, 10))
+    aims = policy._stretches(t, unit, goals)
+    assert aims and all(g in goals for g in aims.values())
+    stretch = list(aims)[-1]
+    policy._trip(t, unit, "muster", aims[list(aims)[0]], (unit.x, unit.y))
+    policy._trip(t, unit, "muster", aims[stretch], (unit.x, unit.y))  # The order actually sent.
+    trip = policy._mv().trips.trip(unit.unit_id)
+    assert trip.goal == aims[stretch]
+
+
+def test_a_refusal_survives_the_trip_being_retargeted():
+    policy, t = _walled()
+    unit = t.mine[0]
+    policy._trip(t, unit, "muster", (13, 10), (unit.x, unit.y))
+    policy._trip_result(t, unit, (11, 10), "ERROR|path blocked")
+    policy._trip(t, unit, "muster", (13, 11), (unit.x, unit.y))
+    assert (11, 10) in policy._mv().trips.trip(unit.unit_id).refused
+
+
+def test_hills_on_the_way_do_not_put_a_unit_out_of_a_citys_call_in_reach():
+    # Live STD_T1_03: a spare unit 3 tiles from the threatened capital, over hills and forest
+    # (2 a tile), counted as 5 or 6 "tiles" away and was not called (reach is 4 tiles).
+    from civ6_ai.terrain import TerrainStore
+
+    store = TerrainStore(map_width=74)
+    store.learn(
+        [
+            build_tile(
+                tile(
+                    x=x, y=y, improvement=None, units=[], is_river=False,
+                    terrain="TERRAIN_GRASS", is_hills=True,
+                )
+            )
+            for x in range(4, 24)
+            for y in range(2, 19)
+        ]
+    )  # fmt: skip
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy.terrain = store
+    assert policy._walk_cost((10, 13), (10, 10)) == 3.0  # Hex distance: hills are no detour.
+    assert policy._walk_cost((10, 13), (10, 10)) <= policy.settings.garrison_reach
+
+
+def test_a_real_detour_still_counts_at_its_cost():
+    policy, _ = _walled()
+    cost = policy._walk_cost((10, 10), (14, 10))
+    assert cost > 2 * 4  # More than twice the hex distance: it is the way round.
+
+
+def test_a_unit_that_reaches_the_muster_ring_closes_its_muster_trip():
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy.terrain = _store(_land())
+    policy, t = _turn_for(policy, MilitaryGame([warrior(uid=1, x=7, y=10)]))
+    unit = t.mine[0]
+    policy._trip(t, unit, "muster", (11, 10), (7, 10))
+    policy._trip_ring(t, unit)
+    assert policy._mv().trips.trip(1) is None
+    row = policy._mv().trips.closed[-1]
+    assert row["outcome"] == "arrived" and row["kind"] == "muster"

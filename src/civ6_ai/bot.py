@@ -42,11 +42,13 @@ Order within a turn:
 """
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -64,7 +66,8 @@ from civ6_ai.monitors import (
     ThreatMonitor,
     VictoryMonitor,
 )
-from civ6_ai.orchestrator import Handler, Orchestrator, TurnLog, read_core_turn
+from civ6_ai.movement import Movement
+from civ6_ai.orchestrator import CitiesHolder, Handler, Orchestrator, TurnLog, read_core_turn
 from civ6_ai.policies import research
 from civ6_ai.policies.builder import BuilderDemand, BuilderPolicy
 from civ6_ai.policies.defence import DefencePolicy, DefenceReport, DefenceState
@@ -83,12 +86,59 @@ from civ6_ai.policies.wars import WarPolicy
 from civ6_ai.screenshots import Screenshotter
 from civ6_ai.state.reader import IncompleteRead, check_cities_complete
 from civ6_ai.strategy.apply import PolicyDocumentHandler
+from civ6_ai.strategy.boost_inputs import BoostInputs
+from civ6_ai.strategy.boost_judgement import NudgeBoard
 from civ6_ai.strategy.tasks import TaskDB, TaskHandler
 from civ6_ai.threat_map import ThreatMapHandler
 from civ6_ai.victory_threat import VictoryThreatLog, VictoryWatch
 from civ6_ai.world_rankings import RankingsHolder, WorldRankingsLog
 
 SETTLING_LOGGER = "civ6_ai.policies.settling"
+
+# Off-by-default behaviour a live run can switch on by name (`run_game.py --enable`), so an A/B
+# needs no code edit. Each name maps to the policy holding the flag and the flag's field. New
+# behaviour lands off until a live run checks it; this is how that run turns it on.
+FEATURES: dict[str, tuple[str, str]] = {
+    "cap_focus": ("growth", "cap_focus"),  # Issue 215 (PR 326).
+    "settler_note": ("growth", "settler_note"),  # Log-only companion of cap_focus.
+    "wonder_races": ("production", "wonder_races"),  # Issue 323 (PR 327).
+    "boost_judgement": ("research", "boost_judgement"),  # Issue 302 (PR 343), inputs in PR 351.
+    "boost_nudges": ("builder", "use_boost_nudges"),  # Issue 344: builders take the nudges.
+}
+
+
+def parse_features(text: str) -> frozenset[str]:
+    """The feature names in a comma list. Raises `ValueError` naming any unknown one."""
+    names = frozenset(name.strip() for name in text.split(",") if name.strip())
+    if unknown := sorted(names - FEATURES.keys()):
+        raise ValueError(f"unknown feature {unknown}; known: {sorted(FEATURES)}")
+    return names
+
+
+class _SettingsAsWeights:
+    """Lets `enable_features` reach a policy whose flags live in `settings`, not `weights`."""
+
+    def __init__(self, policy: Any) -> None:
+        self._policy = policy
+
+    @property
+    def weights(self) -> Any:
+        return self._policy.settings
+
+    @weights.setter
+    def weights(self, value: Any) -> None:
+        self._policy.settings = value
+
+
+def enable_features(holders: dict[str, Any], names: Iterable[str]) -> None:
+    """Set each named feature's flag on its holder's `weights` (a frozen dataclass, so replaced)."""
+    for name in sorted(names):
+        holder_name, flag = FEATURES[name]
+        holder = holders[holder_name]
+        holder.weights = replace(holder.weights, **{flag: True})
+        LOGGER.info("feature enabled: %s (%s.weights.%s)", name, holder_name, flag)
+
+
 _DECISION_PREFIX = "settle_decision "
 
 # Reads that more than one handler makes each turn. They can be shared until something changes the
@@ -167,9 +217,10 @@ class SharedReads:
     outlives a change or a turn. A read that raises isn't kept.
     """
 
-    def __init__(self, game: Any) -> None:
+    def __init__(self, game: Any, cities: CitiesHolder | None = None) -> None:
         self._game = game
         self._kept: dict[str, Any] = {}
+        self._cities = cities  # Told of each fresh `get_cities` answer, for the turn record.
 
     def __getattr__(self, name: str) -> Any:
         attribute = getattr(self._game, name)
@@ -199,15 +250,24 @@ class SharedReads:
             # short one, so both are dropped and the next ask reads them again.
             overview = await self.get_game_overview()
             if overview is None:
+                self._note_cities(value)
                 return value
             try:
                 check_cities_complete(value[0], overview)
             except IncompleteRead:
                 self._kept.pop("get_game_overview", None)
                 raise
+        if name == "get_cities":
+            self._note_cities(value)
         if not _is_empty(value):
             self._kept[name] = value  # An empty answer may be a timeout, so ask again next time.
         return value
+
+    def _note_cities(self, value: Any) -> None:
+        if self._cities is None:
+            return
+        with contextlib.suppress(TypeError, IndexError, KeyError):  # Odd shape: yields stay None.
+            self._cities.last = list(value[0])
 
     async def _changing(self, call: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any):
         self._kept.clear()
@@ -267,6 +327,9 @@ def build_orchestrator(
     probes: Any = None,
     threat_map_dump: Path | None = None,
     use_threat_map: bool = True,
+    playbooks: Handler | None = None,
+    tile_valuation: bool = False,
+    features: Iterable[str] = (),
 ) -> Orchestrator:
     """Wire the handlers to a game. `game` is civ6-mcp's `GameState`, or a fake with its reads.
 
@@ -286,12 +349,23 @@ def build_orchestrator(
     `threat_map_dump` is a file the threat map appends one line per turn to (see `threat_map`).
     `use_threat_map=False` keeps the map and its dump but leaves the policies not reading it,
     for running the same save with and without it.
+    `playbooks` is a `PlaybookRunner` (see `strategy.playbook_runner`), run after the policy
+    document. With none, no playbook exists (issue 244).
+    `tile_valuation=True` buys tiles by the owner's rules (issue 87, inputs in 338) instead of the
+    resource-first order. Off by default until a live run has checked it.
+    `features` names off-by-default flags to switch on (see `FEATURES`). A policy document that
+    replaces a policy's weights later drops them, so don't combine the two in one run.
     """
     defence = DefenceState()  # Which cities are threatened this turn, shared by three policies.
     expansion = ExpansionState()  # Settling fills it. Production and the log line read it.
     builder_demand = BuilderDemand()  # What the builders left undone, which production reads.
+    rankings = RankingsHolder()  # Every living civ's score (issue 256).
     production = CityProductionPolicy(
-        bus=bus, expansion=expansion, defence=defence, builder_demand=builder_demand
+        bus=bus,
+        expansion=expansion,
+        defence=defence,
+        builder_demand=builder_demand,
+        rankings=rankings,
     )
     government = GovernmentPolicy()  # One instance, so handler and blockers share its bounds.
     secondary = SecondaryPolicy()
@@ -300,21 +374,56 @@ def build_orchestrator(
     settling = SettlingPolicy(expansion=expansion, defence=defence)
     threat_map_handler = ThreatMapHandler(dump=threat_map_dump)
     settling.terrain = threat_map_handler.terrain  # What a step costs (issue 238).
+    military.terrain = threat_map_handler.terrain  # Fallback and approach tiles (issue 370).
     if use_threat_map:
         military.threat_map = threat_map_handler.map
         settling.threat_map = threat_map_handler.map  # Sightings gone into the fog (issue 288).
         secondary.map = threat_map_handler.map  # Routes are checked against it (issue 269).
         defence.map = threat_map_handler.map  # The same map decides who is short (issue 264).
+    # One movement service for builders, traders, settlers and military (epic #399): walking
+    # turns, route danger and the `movement_trip` log.
+    movement = Movement(
+        threat_map_handler.terrain, threat_map_handler.map if use_threat_map else None
+    )
+    secondary.movement = movement
+    settling.movement = movement  # Settler trips, steps, site walks and danger (slice 2).
+    military.movement = movement  # Camp approach and every move-to-goal order (slice 3).
     victory_watch = VictoryWatch()
-    rankings = RankingsHolder()  # Every living civ's score (issue 256).
     diplomacy = DiplomacyPolicy(threats=victory_watch.threat_ids)
-    research_policy = research.ResearchPolicy()
+    # The boost judgement's inputs and nudges (#344). Both are used only when
+    # `ResearchWeights.boost_judgement` is on: the provider is not called otherwise, so the extra
+    # code reads nothing. The game it reads is the shared one built below.
+    nudge_board = NudgeBoard()
+    builder = BuilderPolicy(
+        demand=builder_demand,
+        nudges=nudge_board.current,
+        terrain=threat_map_handler.terrain,  # The real walk to a job (issue 389).
+        movement=movement,
+        threat_map=threat_map_handler.map if use_threat_map else None,  # Danger on the walk.
+    )
+    shared_game: list[Any] = []
+    research_policy = research.ResearchPolicy(
+        boost_inputs=BoostInputs(game=lambda: shared_game[0], builder=builder, military=military),
+        nudge_board=nudge_board,
+    )
     gold = GoldPolicy(
         defence=defence,
         plans=production.planner.book,
         builder_demand=builder_demand,
         expansion=production.expansion,
+        tile_valuation=tile_valuation,
     )
+    enable_features(
+        {
+            "growth": production.growth,
+            "production": production,
+            "research": research_policy,
+            "builder": _SettingsAsWeights(builder),
+        },
+        features,
+    )
+    gold.foreign_cities = settling.foreign_city_tiles  # Contested tiles (issue 338).
+    gold.map_width = settling.settings.map_width  # The same width the survey measures with.
     tables = [
         production.blocker_policies(),
         research.blocker_policies(),
@@ -352,6 +461,7 @@ def build_orchestrator(
             if policy_document is not None
             else []
         ),
+        *([playbooks] if playbooks is not None else []),  # After the document it builds on (244).
         *(
             [TaskHandler(task_db if isinstance(task_db, TaskDB) else TaskDB(task_db), bus)]
             if task_db is not None
@@ -373,7 +483,7 @@ def build_orchestrator(
         government,
         production,
         gold,
-        BuilderPolicy(demand=builder_demand),
+        builder,
         secondary,
         FaithPolicy(defence=defence, builder_demand=builder_demand),
         DefenceReport(defence),
@@ -383,7 +493,11 @@ def build_orchestrator(
         *([EventFlush(event_log)] if event_log is not None else []),
     ]
     timer = CallTimer(game)  # Under SharedReads, so it times real calls and not remembered ones.
-    shared = ResolvingGame(SharedReads(timer), resolver, defeat_check=partial(is_defeated, game))
+    cities_seen = CitiesHolder()
+    shared = ResolvingGame(
+        SharedReads(timer, cities_seen), resolver, defeat_check=partial(is_defeated, game)
+    )
+    shared_game.append(shared)
     return Orchestrator(
         shared,
         handlers,
@@ -393,4 +507,5 @@ def build_orchestrator(
         screenshots=screenshots,
         rankings=rankings,
         core_turn=partial(read_core_turn, game),
+        cities=cities_seen,
     )

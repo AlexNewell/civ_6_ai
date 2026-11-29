@@ -999,3 +999,52 @@ def test_the_defence_note_says_whether_any_defence_is_affordable():
     rich = GoldPolicy._defence_note(c, [spear], SimpleNamespace(budget=200))
     assert "affordable" in rich and "nothing" not in rich
     assert "none on offer" in GoldPolicy._defence_note(c, [], SimpleNamespace(budget=200))
+
+
+def _camp_short_game():
+    from civ6_ai.policies.defence import DefenceState
+    from civ6_ai.policies.military import CampPlan
+
+    state = DefenceState()
+    state.camp_plan = CampPlan((13, 10), 3, 1, 102.0, 40.0, 2, 2, "any", 10, 0.1, defender=45.0)
+    game = GoldGame(
+        gold_amount=500,
+        cities=[fx.city_info(currently_building="BUILDING_MONUMENT", garrison_unit="UNIT_WARRIOR")],
+        production=[option("UNIT_ARCHER", 130, "UNIT", cost=60)],
+        units=[fx.unit_info(unit_type="UNIT_WARRIOR"), fx.unit_info(unit_id=2, unit_index=2)],
+    )
+    return state, game
+
+
+def _expansion(held: int, sites: bool):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(held_settlers=held, sites_ok=lambda turn: sites)
+
+
+def test_issue_416_no_camp_unit_is_bought_while_the_camp_does_not_block_expansion():
+    state, game = _camp_short_game()
+    asyncio.run(GoldPolicy(defence=state, expansion=_expansion(0, True)).run(game))
+    assert ("buy", 65536, "UNIT", "UNIT_ARCHER") not in game.actions
+
+
+def test_issue_416_a_camp_unit_is_bought_when_the_camp_holds_a_settler_back():
+    state, game = _camp_short_game()
+    asyncio.run(GoldPolicy(defence=state, expansion=_expansion(1, True)).run(game))
+    assert ("buy", 65536, "UNIT", "UNIT_ARCHER") in game.actions
+
+
+def test_issue_416_a_camp_unit_is_bought_when_no_site_is_safe():
+    state, game = _camp_short_game()
+    asyncio.run(GoldPolicy(defence=state, expansion=_expansion(0, False)).run(game))
+    assert ("buy", 65536, "UNIT", "UNIT_ARCHER") in game.actions
+
+
+def test_issue_416_the_weight_restores_camp_purchases_while_expansion_is_open():
+    from civ6_ai.policies.production import ProductionWeights
+
+    state, game = _camp_short_game()
+    weights = ProductionWeights(camp_demand_when_open=True)
+    policy = GoldPolicy(defence=state, expansion=_expansion(0, True), weights=weights)
+    asyncio.run(policy.run(game))
+    assert ("buy", 65536, "UNIT", "UNIT_ARCHER") in game.actions

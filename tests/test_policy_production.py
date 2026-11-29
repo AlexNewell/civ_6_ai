@@ -1181,6 +1181,8 @@ class TileGame(FocusGame):
         self.lua_calls = 0
 
     async def execute_lua(self, code, context="gamecore"):
+        if "BuildingReplaces" in code:  # The once-per-game replacement read (issue 354).
+            return "RPDONE"
         self.lua_calls += 1
         return self.reply
 
@@ -1783,3 +1785,380 @@ def test_demoted_army_floor_units_keep_their_order_when_the_district_fails():
     # The district is skipped or fails in `_start`: the next choice is the Warrior, not the Archer.
     after = [o.item for o in rank_production(c, [warrior, archer, holy], ctx, w, {holy.item})]
     assert after[0] == "UNIT_WARRIOR" and after.index("UNIT_ARCHER") > 0
+
+
+def test_a_rejected_wonder_race_is_not_started_when_everything_above_it_is_refused():
+    # Issue 323: with wonder_races on, a NO-GO wonder scores 0 but used to stay in the list.
+    c = city()
+    menu = [option("BUILDING", "BUILDING_STONEHENGE", 20, cost=180), option("UNIT", "UNIT_BUILDER")]
+    ctx = replace(MID, turn=77, difficulty="DEITY", rivals=5, army=9)
+    game = ScriptedGame(refuse={"UNIT_BUILDER": "ERR:NOPE"})
+    run(choose_for_city(game, c, menu, ctx, ProductionWeights(wonder_races=True)))
+    assert all(call[2] != "BUILDING_STONEHENGE" for call in game.set_calls)
+    off = ScriptedGame(refuse={"UNIT_BUILDER": "ERR:NOPE"})
+    run(choose_for_city(off, c, menu, ctx, ProductionWeights()))
+    assert any(call[2] == "BUILDING_STONEHENGE" for call in off.set_calls)
+
+
+def test_a_wonder_the_ranking_approved_is_started_with_the_same_alternative():
+    # Issue 328 (review): expected value 5.41 beats a Granary's 1.0 but not the old constant
+    # 5.0 (needs 5.75), so a guard scoring with the unchanged context rejected a ranked wonder.
+    c = city(production=8.0)
+    menu = [
+        option("BUILDING", "BUILDING_STONEHENGE", 20, cost=180),
+        option("BUILDING", "BUILDING_GRANARY", 20, cost=60),
+    ]
+    ctx = ProductionContext(
+        turn=33, num_cities=2, army=9, builders=2, difficulty="PRINCE", rivals=4
+    )
+    w = ProductionWeights(wonder_races=True)
+    assert rank_production(c, menu, ctx, w)[0].item == "BUILDING_STONEHENGE"
+    game = ScriptedGame()
+    run(choose_for_city(game, c, menu, ctx, w))
+    assert game.set_calls and game.set_calls[0][2] == "BUILDING_STONEHENGE"
+    off = ScriptedGame()
+    run(choose_for_city(off, c, menu, ctx, ProductionWeights()))
+    assert off.set_calls
+
+
+def test_an_unavailable_district_refreshes_the_race_alternative_for_the_guard():
+    # Issue 328 (review): a Commercial Hub worth 5.0 makes the race NO-GO;
+    # when the game will not start it, the alternative is the Granary and the wonder is GO.
+    c = city(production=8.0)
+    hub = option("DISTRICT", "DISTRICT_COMMERCIAL_HUB", 20, cost=54)
+    menu = [hub, option("BUILDING", "BUILDING_STONEHENGE", 20, cost=180)]
+    menu.append(option("BUILDING", "BUILDING_GRANARY", 20, cost=60))
+    ctx = ProductionContext(
+        turn=33, num_cities=2, army=9, builders=2, difficulty="PRINCE", rivals=4
+    )
+    w = ProductionWeights(wonder_races=True)
+    assert rank_production(c, menu, ctx, w)[0].item == "DISTRICT_COMMERCIAL_HUB"
+
+    async def capped(city_id, item):
+        return SimpleNamespace(zoned=1, allowed=1)  # At the population limit: the hub is skipped.
+
+    reads = SimpleNamespace(district_cap=capped, district_denied=capped)
+    game = ScriptedGame()
+    run(choose_for_city(game, c, menu, ctx, w, reads=reads))
+    assert any(call[2] == "BUILDING_STONEHENGE" for call in game.set_calls)
+    off = ScriptedGame()
+    run(choose_for_city(off, c, menu, ctx, ProductionWeights(), reads=reads))
+    assert off.set_calls
+
+
+def test_a_refused_district_stops_vetoing_the_wonder_race(caplog):
+    import logging
+
+    from civ6_ai.policies.production import _LOGGED_RACES
+
+    _LOGGED_RACES.clear()  # Logged once per key for the process; start this test clean.
+
+    # Issue 328 (review): the Hub is refused at start (not by the cap check); the wonder must
+    # then be judged against the Granary, not the Hub that cannot be built.
+    c = city(production=8.0)
+    menu = [
+        option("DISTRICT", "DISTRICT_COMMERCIAL_HUB", 20, cost=54),
+        option("BUILDING", "BUILDING_STONEHENGE", 20, cost=180),
+        option("BUILDING", "BUILDING_GRANARY", 20, cost=60),
+    ]
+    ctx = ProductionContext(
+        turn=33, num_cities=2, army=9, builders=2, difficulty="PRINCE", rivals=4
+    )
+    w = ProductionWeights(wonder_races=True)
+    game = ScriptedGame(refuse={"DISTRICT_COMMERCIAL_HUB": "ERR:NOPE"})
+    with caplog.at_level(logging.INFO):
+        run(choose_for_city(game, c, menu, ctx, w))
+    assert game.set_calls[-1][2] == "BUILDING_STONEHENGE"
+    race = [m for m in caplog.messages if m.startswith("wonder race")]
+    assert "NO-GO" in race[0] and "GO" in race[-1] and "NO-GO" not in race[-1]
+    assert "alt 1.0" in race[-1]
+
+
+def test_a_refused_district_leaves_the_ranking_alone_with_wonder_races_off(monkeypatch):
+    # Issue 328 (review): the refusal rerank is part of the opt-in race wiring, so a run with the
+    # flag off ranks once, as before the change.
+    import civ6_ai.policies.production as production
+
+    calls = []
+    real = production.rank_production
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(production, "rank_production", counting)
+    menu = [
+        option("DISTRICT", "DISTRICT_COMMERCIAL_HUB", 20, cost=54),
+        option("BUILDING", "BUILDING_GRANARY", 20, cost=60),
+    ]
+    ctx = ProductionContext(turn=33, num_cities=2, army=9, builders=2)
+    game = ScriptedGame(refuse={"DISTRICT_COMMERCIAL_HUB": "ERR:NOPE"})
+    run(choose_for_city(game, city(production=8.0), menu, ctx, ProductionWeights()))
+    assert game.set_calls[-1][2] == "BUILDING_GRANARY"
+    assert len(calls) == 1
+
+
+def test_replacements_are_read_once_per_game_and_logged(caplog, monkeypatch):
+    from civ6_ai.policies import game_data
+
+    monkeypatch.setattr(game_data, "UNIQUE_BUILDINGS", dict(game_data.UNIQUE_BUILDINGS))
+
+    class ReplaceGame(FocusGame):
+        reads = 0
+
+        async def execute_lua(self, code, context="gamecore"):
+            if "BuildingReplaces" not in code:
+                return "CTDONE"
+            ReplaceGame.reads += 1
+            return "BR|BUILDING_PRASAT|BUILDING_TEMPLE\nRPDONE"
+
+    game = ReplaceGame(cities=[fx.city_info()])
+    policy = CityProductionPolicy()
+    with caplog.at_level("INFO"):
+        for _ in range(3):
+            run(policy.assign(game))
+    assert ReplaceGame.reads == 1
+    assert "1 buildings" in caplog.text
+
+
+# ----- a settler before the camp force (issue 369) -----
+
+
+def settler_vs_slinger(weights=None, threats=(), **ctx):
+    """The T24 pick: a settler (about 10 after the discount) against a camp Slinger."""
+    base = dict(
+        turn=24, num_cities=2, builders=2, recon=1, army=4, sites_ok=True, camp_units=4,
+        camp_wants="any",
+    )  # fmt: skip
+    context = ProductionContext(**{**base, **ctx})
+    options = [option("UNIT", "UNIT_SLINGER", 3), option("UNIT", "UNIT_SETTLER", 8)]
+    ranked = rank_production(city(threats=threats, population=3), options, context, weights)
+    return [o.item for o in ranked]
+
+
+def test_a_buildable_settler_outranks_a_camp_unit_when_the_camp_does_not_block():
+    assert settler_vs_slinger()[0] == "UNIT_SETTLER"
+
+
+def test_the_camp_unit_wins_when_the_camp_blocks_expansion():
+    assert settler_vs_slinger(held_settlers=1)[0] == "UNIT_SLINGER"
+
+
+def test_the_camp_unit_wins_in_a_threatened_city():
+    near = [threat(distance=1) for _ in range(3)]
+    assert settler_vs_slinger(threats=near)[0] != "UNIT_SETTLER"
+
+
+def test_the_camp_unit_wins_when_the_settler_posture_is_off():
+    weights = ProductionWeights(settler_before_camp=False)
+    assert settler_vs_slinger(weights)[0] == "UNIT_SLINGER"
+
+
+def test_the_settler_first_rule_keeps_the_first_defender_and_the_scout():
+    ctx = ProductionContext(
+        turn=24, num_cities=2, builders=2, recon=0, army=4, sites_ok=True, camp_units=4
+    )
+    options = [option("UNIT", "UNIT_WARRIOR", 3), option("UNIT", "UNIT_SETTLER", 8)]
+    ungarrisoned = city(population=3, garrison_unit=None)
+    base = score(options[0], ungarrisoned, ctx, ProductionWeights())
+    ranked = rank_production(ungarrisoned, options, ctx)
+    assert ranked[0].item == "UNIT_WARRIOR" and base > 10
+    scout = [option("UNIT", "UNIT_SCOUT", 3), option("UNIT", "UNIT_SETTLER", 8)]
+    assert rank_production(city(population=3), scout, ctx)[0].item == "UNIT_SCOUT"
+
+
+def test_demoted_camp_units_keep_their_relative_order():
+    ctx = ProductionContext(
+        turn=24, num_cities=2, builders=2, recon=1, army=4, sites_ok=True, camp_units=4,
+        camp_wants="any",
+    )  # fmt: skip
+    units = [option("UNIT", "UNIT_WARRIOR", 3), option("UNIT", "UNIT_SLINGER", 3)]
+    before = [o.item for o in rank_production(city(population=3), units, ctx)]
+    both = [*units, option("UNIT", "UNIT_SETTLER", 8)]
+    after = [o.item for o in rank_production(city(population=3), both, ctx)]
+    assert after[0] == "UNIT_SETTLER" and after[1:] == before
+
+
+# Issue 388: Walls in a threatened city follow the threat map's reading.
+def walls_ctx(**reading):
+    from civ6_ai.threat_map import CityReading
+
+    base = dict(threat=21.9, fog=0.0, cover=80.0, damage=8.2, net=0.0, wall_damage=4.1)
+    seen = CityReading(**{**base, **reading})
+    return replace(
+        MID, threatened=frozenset({65536}), mapped=frozenset({65536}), readings={65536: seen}
+    )
+
+
+def walls_score(ctx, c=None):
+    c = c or city(threats=[threat()])
+    return score(option("BUILDING", "BUILDING_WALLS", 10), c, ctx, ProductionWeights())
+
+
+def test_walls_in_a_city_the_map_rates_covered_do_not_beat_a_housing_building():
+    c = starving(threats=[threat()])
+    granary = score(option("BUILDING", "BUILDING_GRANARY"), c, MID, ProductionWeights())
+    assert walls_score(walls_ctx(), c) < granary
+    assert walls_score(walls_ctx()) < 3.0
+
+
+def test_walls_with_net_threat_still_rank_first():
+    menu = [option("BUILDING", "BUILDING_LIBRARY", 9), option("BUILDING", "BUILDING_WALLS", 10)]
+    ctx = walls_ctx(net=15.0, cover=10.0)
+    assert best(city(threats=[threat()]), menu, ctx) == "BUILDING_WALLS"
+    assert walls_score(ctx) == walls_score(replace(MID, threatened=frozenset({65536})))
+
+
+def test_fog_keeps_walls_high_and_a_city_without_a_reading_is_unchanged():
+    unrated = walls_score(replace(MID, threatened=frozenset({65536})))
+    assert walls_score(walls_ctx(fog=12.0)) == unrated
+    assert walls_score(walls_ctx()) < walls_score(walls_ctx(fog=5.0)) < unrated
+
+
+# --- Holy Site when the city is safe and a +3 placement is on offer (issue 375) ------------------
+
+HS = option("DISTRICT", "DISTRICT_HOLY_SITE", turns=8, cost=54)
+CAMPUS = option("DISTRICT", "DISTRICT_CAMPUS", turns=8, cost=54)
+HS_SETTLER = option("UNIT", "UNIT_SETTLER", turns=6, cost=30)
+
+
+def holy_ctx(adjacency, **changes):
+    base = dict(
+        turn=30, num_cities=2, builders=2, recon=1, army=3, sites_ok=True,
+        science_districts=0, holy_site_adjacency=adjacency,
+    )  # fmt: skip
+    return ProductionContext(**{**base, **changes})
+
+
+def holy_scores(adjacency, c=None, **changes):
+    c = c or city(population=3)
+    ctx = holy_ctx(adjacency, **changes)
+    w = ProductionWeights()
+    return score(HS, c, ctx, w), score(CAMPUS, c, ctx, w), score(HS_SETTLER, c, ctx, w)
+
+
+def test_a_safe_city_ranks_a_plus_3_holy_site_above_a_campus_but_below_a_ready_settler():
+    holy, campus, settler = holy_scores(3)
+    assert campus < holy < settler
+
+
+def test_a_plus_2_holy_site_gets_a_smaller_bonus_and_stays_below_a_campus():
+    plain, bonus2, bonus3 = (holy_scores(a)[0] for a in (1, 2, 3))
+    assert plain < bonus2 < bonus3
+    assert bonus2 < holy_scores(2)[1]
+
+
+def test_a_plus_1_holy_site_gets_no_bonus():
+    assert holy_scores(1)[0] == holy_scores(0)[0]
+    assert holy_scores(1)[0] < holy_scores(1)[1]
+
+
+def test_a_threatened_or_ungarrisoned_city_gets_no_bonus():
+    base = holy_scores(0)[0]
+    assert holy_scores(3, city(population=3, garrison_unit=None))[0] == base
+    assert holy_scores(3, city(population=3, threats=[threat(distance=1)]))[0] == base
+    assert holy_scores(3, threatened=frozenset({65536}))[0] == base
+
+
+def test_a_camp_force_short_in_reach_gets_no_bonus():
+    base = holy_scores(0)[0]
+    near = city(population=3)
+    assert holy_scores(3, near, camp_units=2, camp_target=(near.x + 3, near.y))[0] == base
+    far = holy_scores(3, near, camp_units=2, camp_target=(near.x + 40, near.y))[0]
+    assert far > base
+
+
+def test_no_bonus_once_a_holy_site_exists_anywhere():
+    assert holy_scores(3, districts=frozenset({"HOLY_SITE"}))[0] == holy_scores(0)[0]
+
+
+def test_a_held_prophet_or_stonehenge_raises_the_value():
+    plain = holy_scores(3)[0]
+    with_prophet = holy_scores(3, prophet_coming=True)[0]
+    assert with_prophet > plain
+    assert with_prophet < holy_scores(3, prophet_coming=True)[2]  # Still below a ready settler.
+    assert holy_scores(0, prophet_coming=True)[0] > holy_scores(0)[0]
+
+
+def test_the_appetite_scales_the_bonus_and_zero_turns_it_off():
+    ctx = holy_ctx(3)
+    c = city(population=3)
+    off = score(HS, c, ctx, ProductionWeights(holy_site_appetite=0.0))
+    on = score(HS, c, ctx, ProductionWeights())
+    half = score(HS, c, ctx, ProductionWeights(holy_site_appetite=0.5))
+    assert off < half < on
+
+
+def test_build_context_sees_a_great_prophet_and_stonehenge():
+    empire = run(read_empire(fx.FakeGame()))
+    stone = city(buildings=["PALACE", "BUILDING_STONEHENGE"])
+    prophet = build_unit(fx.unit_info(unit_type="UNIT_GREAT_PROPHET"))
+    assert build_context(empire, [prophet], (), [city()]).prophet_coming
+    assert build_context(empire, [], (), [stone]).prophet_coming
+    assert build_context(empire, [], ["BUILDING_STONEHENGE"], [city()]).prophet_coming
+    assert not build_context(empire, [], (), [city()]).prophet_coming
+
+
+def holy_game(adjacency=3):
+    options = [
+        lq.ProductionOption("DISTRICT", "DISTRICT_HOLY_SITE", 54, 8, -1),
+        lq.ProductionOption("DISTRICT", "DISTRICT_CAMPUS", 54, 8, -1),
+    ]
+    game = CountingGame(cities=idle_cities(), production=options)
+    game.districts = [lq.DistrictPlacement(6, 6, {}, adjacency, "Hills")]
+    return game
+
+
+def test_the_handler_builds_the_holy_site_in_a_safe_city_and_reads_the_advisor_once_per_city():
+    game = holy_game(3)
+    policy = CityProductionPolicy()
+    run(policy.assign(game))
+    assert game.set_calls[0][2] == "DISTRICT_HOLY_SITE"
+    # One read for the context; the start reads the placement itself.
+    calls = game.advisor_calls
+    game.set_calls.clear()
+    run(policy.assign(game))
+    assert game.advisor_calls - calls == 1  # Only `_start`'s read; the context read is cached.
+    assert policy._holy_adjacency[65536][1] == 3
+
+
+def test_the_cached_adjacency_is_read_again_after_the_reread_turns():
+    game = holy_game(1)
+    policy = CityProductionPolicy()
+    run(policy.assign(game))
+    turn = policy._holy_adjacency[65536][0]
+    game.districts = [lq.DistrictPlacement(6, 6, {}, 3, "Hills")]  # Borders grew.
+    policy._holy_adjacency[65536] = (turn - 3, 1)
+    run(policy.assign(game))
+    assert policy._holy_adjacency[65536][1] == 1  # Too soon: still the cached read.
+    policy._holy_adjacency[65536] = (turn - 10, 1)
+    run(policy.assign(game))
+    assert policy._holy_adjacency[65536] == (turn, 3)
+
+
+def test_walls_are_worth_the_damage_they_save_not_the_damage_they_take():
+    # Codex review (issue 388): equal incoming damage, so melee (15% reaches the walls) gains more
+    # from Walls than siege (all of it reaches them).
+    melee = walls_score(walls_ctx(damage=20.0, wall_damage=3.0))
+    siege = walls_score(walls_ctx(damage=20.0, wall_damage=20.0))
+    assert melee > siege
+
+
+def test_issue_416_camp_demand_is_dropped_while_the_camp_does_not_block_expansion():
+    from dataclasses import replace
+
+    from civ6_ai.policies.production import ProductionContext, ProductionWeights, camp_demand_gate
+
+    w = ProductionWeights()
+    open_ctx = replace(
+        ProductionContext(turn=30, num_cities=2), camp_units=3, held_settlers=0, sites_ok=True
+    )
+    assert camp_demand_gate(open_ctx, w).camp_units == 0
+    held = replace(open_ctx, held_settlers=1)
+    assert camp_demand_gate(held, w).camp_units == 3
+    assert camp_demand_gate(held, w).camp_blocks
+    no_site = replace(open_ctx, sites_ok=False)
+    assert camp_demand_gate(no_site, w).camp_units == 3
+    kept = ProductionWeights(camp_demand_when_open=True)
+    assert camp_demand_gate(open_ctx, kept).camp_units == 3
+    assert camp_demand_gate(replace(open_ctx, camp_units=0), w).camp_units == 0

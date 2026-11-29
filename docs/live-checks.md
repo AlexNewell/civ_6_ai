@@ -626,3 +626,252 @@ Findings:
 - **Horizon.** A 50-turn slice judges changes whose effect lands by about turn 35-40. A change that acts late (a second city founded at T36 pays off in yields and growth over the next 30+ turns; a builder's tile improvements compound) has not finished showing its effect at T50. `slice_report.py` prints the score and city trajectory every 10 turns and the gain over the last 10; if a gap is still widening at the end, play on from a checkpoint (`--save-at 50`, then load it with `--turns 50`) to T100 before keeping or rejecting. Screen fast at 50, confirm slow at 100.
 - **One start is one data point.** Every row above is one civilization, one map and one seed (STD_T1_01). "Kept" means kept as a default for that start, not proven in general. Re-run a kept change on a second start before treating it as more than that.
 - **Nothing is a hard rule.** Results are encoded as defaults in the policy document's weights, never as unconditional code. The attack ratio is `military.min_damage_ratio` (postures already move it: DEFEND 1.3, CONQUER 0.8). The builder hold is `production.builder_hold_turns` (0 turns it off) and applies only while a settler is wanted: a site is known, expansion is weighted, and more than one city is the target. A tall start (one city, target_cities 1, or no survey site) trains builders at once. Reverting any kept change is a policy-document edit.
+
+
+## Opt-in features, first live A/B (2026-11-20 to 21)
+
+The features merged off by default in PRs 326 (cap focus), 327 and 349 (wonder races), and 343 and 351 (boost judgement) were switched on with `run_game.py --enable NAME` (PR 353). Each run was compared with a baseline from the same save on the same code. Runs are deterministic, so each row is one sample.
+
+**Controls.** The STD_T1_04 baselines on main ecbf288 and e5e3668 were identical: score 80 at T50, 92 at T60, cities founded T2 and T24, era score 16. The STD_T1_03 baselines on the same two commits were also identical (56 at T50). Control runs on fd5e04e (adds PR 349) and 8e52823 (adds PR 351) matched ecbf288 turn for turn. So the opt-in merges left default play unchanged.
+
+| Feature | Save, horizon | Fired | Focus metric | Score (feature / baseline) |
+|---|---|---|---|---|
+| cap_focus | STD_T1_04, 60 turns | 5 focus sets (Rome capped one turn, T41) | build list identical | T50 80 / 80, T60 93 / 92 |
+| cap_focus | STD_T1_03, 50 turns | never (no city at a cap) | identical | 56 / 56 |
+| cap_focus | STD_T1_04_TURN78, 30 turns | 23 focus sets: Ostia and Aquileia alternate production and gold every two turns | population T107 41 / 41 | T107 368 / 372 |
+| wonder_races | STD_T1_04, 60 turns | race lines from T41 | identical through T50 | T60 94 / 92 |
+| wonder_races | STD_T1_03, 50 turns | no wonder offered | identical | 56 / 56 |
+| wonder_races | STD_T1_04_TURN78, 30 turns | 144 GO lines, all "(not tall and safe)" | wonders started: 0 / 1 (Oracle, T96) | T107 374 / 372 |
+| boost_judgement | STD_T1_04, 60 turns | Early Empire delayed 2 turns, then slipped | identical | 80 / 80 |
+| boost_judgement | STD_T1_03, 50 turns | Writing delayed T13 to T22 for a meeting that never came | techs T50 9 / 10, civics 6 / 5, third city T48 / T45 | 55 / 56 |
+| boost_judgement | STD_T1_04_TURN78, 30 turns | yes | population T98 34 / 35 | T107 373 / 372 |
+
+Verdicts:
+- **Cap focus: not switched on.** The openings barely reach a cap, and from turn 78 the focus has no hysteresis, so citizens are reshuffled every other turn. Fix in issue 356.
+- **Wonder races: not switched on.** The race estimator works, but `tall_and_safe` is empire-wide (any threatened city, any settler, any camp force), so no wonder is ever started. Fix in issue 357.
+- **Boost judgement: not switched on.** A fixed estimate (a meeting "in about 6 turns from exploring") counts down to 1 and stays there until the 8-turn cap, which cost a tech on STD_T1_03. The builder half never ran: `BuilderWeights.use_boost_nudges` is off and was not switchable, so the Masonry quarry nudge logged on T40 to T51 was ignored. Fix in issue 358.
+
+### Re-test after the fixes (2026-11-21)
+
+**Baseline contamination found and fixed (issue 365, PR 366).** A run from `STD_T1_04_TURN78` that followed a run from the `STD_T1_04` start was taken for that game's continuation, because turn 78 comes after the earlier run's last turn. It restored 31 build-ledger events and the scenario-wide war and threat files of an unrelated game. Both turn-78 baselines above were affected, while the feature runs, which followed runs that ended after turn 78, were clean. A bisect on clean runs showed that the gap between the two contaminated baselines (372 and 368 at T107) came from the inherited state, not from code. Now a `--load` run is a new game (a `.fresh` marker the session grouping honours), and war and threat state is kept per game. Live: two turn-78 runs, one right after a start run, restored 0 events and were identical. The turn-1 comparisons above are unaffected, since a run from turn 1 never counts as a continuation.
+
+From STD_T1_04_TURN78, 30 turns, all runs clean, compared with the clean baseline on fab83b7:
+
+| Run | Score T107 | Population T107 | Notes |
+|---|---|---|---|
+| Baseline | 372 | 41 | starts the Oracle in Rome on T96 |
+| cap_focus, no hysteresis | 368 | 41 | 23 focus changes |
+| cap_focus with hysteresis (PR 362) | 368 | 41 | 10 focus changes |
+| wonder_races, empire-wide gate | 374 | 43 | no wonder started |
+| wonder_races, per-city gate (PR 361) | 372 | 41 | starts the same wonders as the baseline |
+| boost_judgement | 373 | 41 | |
+
+STD_T1_03 from the start, 50 turns, `--enable boost_judgement,boost_nudges`, compared with a control on 7cdcf4a that matches the earlier baseline:
+
+| Run | Score T30 / T50 | Era score T50 | Techs / civics started by T50 |
+|---|---|---|---|
+| Control | 31 / 56 | 6 | 10 / 5 |
+| Overdue rule (PR 360) | 31 / 57 | 8 | 9 / 6 |
+| Plus meeting evidence (PR 364) | 29 / 55 | 5 | 11 / 6 |
+
+Verdicts: all three stay off by default.
+- **Cap focus:** hysteresis stopped the reshuffling, but the rule still costs score from turn 78. Its yield choices are production and gold only, never science or culture, which the score counts.
+- **Wonder races:** with the per-city gate it now matches the baseline. It needs a save where wonder races are contested before it can show a gain.
+- **Boost judgement:** Writing is no longer held for a meeting that never comes, and research gained a tech and a civic by T50. Score moved within 2 points either way, by research order alone (Bronze Working ahead of Sailing for a barbarian-kill boost). It needs more saves.
+
+
+## Third city on the human's save (2026-11-21)
+
+A head-to-head on STD_T1_04 (Rome), the save the first human game was played on. The run on main dc35850 was compared with the human's observed game. The bot matched the human to turn 20 and founded its 2nd city earlier (turn 23 against 29). After that it fell behind: 3rd city on turn 60 against 49, and score 80 against 130 at turn 50.
+
+The bot log gave two causes, and a third showed up beside them:
+- **Settler outbid (issue 369).** From turn 24, camp-force Slingers and Warriors (16.7 to 27) outbid the settler (about 10.4) in Rome, though the camp didn't block expansion.
+- **Escort step onto a mountain (issue 368).** From turn 46 to 54 an escorted settler was held: its escort step came from a straight line, and on every turn that step was the mountain at (66,16).
+- **Military moves refused (issue 370).** Military fallback moves were refused 13 times on water or mountains.
+
+Each change was run for 60 turns from STD_T1_04 and compared with a baseline rerun on the code under it. Each row is one deterministic sample.
+
+| Run (code) | 3rd city | Score T50 / T60 | Era score T60 | Refused onto water or mountain (military / settler) |
+|---|---|---|---|---|
+| Baseline (dc35850) | T60 | 80 / 92 | 18 | 13 / 9 |
+| Military terrain filter, PR 372 (dc35850 + 372) | T60 | 80 / 93 | 19 | 0 / 9 |
+| Settler before camp units, PR 371 (dc35850 + 371) | **T46** | **92 / 116** | 25 | 12 / 2 |
+| Baseline (e9ea87e = 371 + 372) | T55 | 82 / 114 | 29 | 0 / 0 |
+| Terrain-path escort step, PR 373 (e9ea87e + 373) | **T47** | **92 / 116** | 26 | 0 / 0 |
+
+- **Second save.** PR 371 on STD_T1_03 (50 turns, against a dc35850 baseline) was identical: score 56 / 56. Camp demand came up once there, on a turn with no settler on offer, so the rule never had a chance to fire.
+- **No losses.** No unit or city was lost in any run.
+- **First try at PR 373.** On dc35850 the escort avoided the mountain, but then it bounced between two tiles beside a city-state border. The game refused that territory, and a refused step was forgotten once the pair moved. Keeping refused tiles for the whole trip fixed it.
+
+Verdicts:
+- All three are merged.
+- Main 6156fb2 founds a 3rd city on STD_T1_04 on turn 47, against 60 on dc35850. Score at turn 50 is 92 against 80.
+- The human's 130 at turn 50 is still far ahead. The largest remaining gap is faith: the human had a Holy Site on turn 19 and a religion on turn 45, and the bot has neither. Population (7 against 14 at turn 60) and Rome's housing cap at 4 come next.
+
+
+## Loop 5: faith, settler steps, threat by reach, builders, camps (2026-11-21 to 22)
+
+Each change was compared with a baseline rerun from the same save on the code under it. Runs are deterministic, so each row is one sample. The issues came from watching live runs on STD_T1_04 and from the player's answers: the early Holy Site was a reaction to a safe capital with a +3 placement, and camps are cleared before a settler when that is cheap.
+
+| Change | Save, horizon | Focus metric (change against baseline) | Guardrails | Verdict |
+|---|---|---|---|---|
+| Holy Site in a safe city with a strong placement, PR 376 | STD_T1_04, 90 | Holy Site T57 (never); religion founded T84 (none) | score T90 202 / 185; population 16 / 19 | merged |
+| Escort step avoids our own units, PR 378 | STD_T1_03, 50 | refused or stacked steps 0 / 3; 2nd city T26 / T30 | 3rd city missed by T50 after the game diverged | merged |
+| Walls follow the threat map, PR 390 | STD_T1_04, 50 | Arretium builds a Campus on T44 instead of Walls (net threat 0) | score equal, no losses | merged |
+| Builders weigh the walk and route danger, PR 391 | STD_T1_04, 60 | builders lost 0 / 1; improve actions 9 / 4 | population T60 11 / 9; score 120 / 119 | merged |
+| Camp advance as a weighted group step, PR 387 | STD_T1_04, 60; STD_T1_01, 60 | lone advances 7 / 32; 20 unsafe holds; 7 good attacks | STD_T1_04 score T60 114 / 119 after divergence; STD_T1_01 identical | merged |
+| Earlier Astrology for the Holy Site, PR 385 | STD_T1_04, 60 | Astrology T13 / T32, but no Holy Site built | score T50 82 / 92 | closed |
+| Site travel by path and game estimate, PR 382 | STD_T1_04, 90; STD_T1_03, 50 | site choice unchanged (the game estimate is optimistic) | 4 cities / 5 at T90, score 176 / 192 | draft |
+| Granary values housing at the cap, PR 386 | STD_T1_04, 90; STD_T1_01, 60 | population T90 19 / 16; at-cap lines 3 / 9 | STD_T1_04 score -5, era score -13; STD_T1_01 3 cities / 4, score 118 / 124 | draft |
+| Era outlook and Moments read, PR 384 | STD_T1_03, 50 | the Moments table reads (150 moments); the clock is right; no build changed | identical | draft |
+
+Findings:
+- **No camp is cleared.** `camps_cleared_by_us` is 0 in every run of this loop. A camp is worth 2-3 era score (Moments table), and the player cleared two by T67 (issue 392).
+- **Settlers stall on refused orders.** A settler in Rome resends a refused long move for 6 turns (STD_T1_04 T55-60; issue 394, PR 395).
+- **The Holy Site loses to Builders.** On current main Rome's Holy Site, at adjacency 2, scores 4.4-4.8 behind Builders (6.7-8.7). The +3 placement the player used isn't available to Rome on this map.
+- **Eras run 40 turns.** In both the bot's and the player's games on these saves, eras turned at T41, T81 and T121.
+
+
+## Loop 6: movement and reach service, settler capture (2026-11-22)
+
+A topic review of all PRs found three topics still looping: camps, production constants and opt-in features. Movement and reach logic had also been duplicated across policies. The work was consolidated into #398 (camp mission), #399 (movement and reach service), #400 (production in yield-turns) and #401 (opt-in freeze).
+
+The merge gate changed: the outcome metric decides, on at least two saves. A save that came out worse after the game diverged gets a check, not an explanation. Losses count captured civilians from the bot log (`civilians_captured`), because the events file misses them.
+
+All rows are 60 turns, each against a baseline rerun on the same main.
+
+| Change | Save | Focus metric | Score at T60 (change / baseline) | Verdict |
+|---|---|---|---|---|
+| Movement service, builders and traders (PR 402) | STD_T1_04 | builder trips within ±1 turn: 11/11 | 116 / 113 | merged |
+| | STD_T1_03 | no builder or trader trips occurred | identical | |
+| Military on the service (PR 404) | STD_T1_03 | military trips within ±1 turn: 7/8 | 59 / 60 | merged |
+| | STD_T1_04 | 3rd city T48 / T50 | 115 / 116 | |
+| Settling on the service (PR 403) | STD_T1_04 | cities T18, T35, T50 / T23, T48; 4 cities / 3 | 122 / 115 | merged |
+| | STD_T1_03 | 3rd city T53 / none; settler trips 4/5 within ±1 | 67 / 60 | |
+| Threat map and production reach (PR 407) | STD_T1_03 | identical | 67 / 67 | merged (owner's call) |
+| | STD_T1_04 | | 108 / 122 | |
+| | STD_T1_01 | | 147 / 127 | |
+| | STD_T1_04_TURN78 (score at T107) | | 368 / 368 | |
+| Settler capture (PR 409) | STD_T1_03 | settlers captured 0 / 1 (two runs); 2nd city T24 / T26 | 66 and 65 / 67 | merged |
+| | STD_T1_04 | identical | 122 / 122 | |
+| Scout out of reach (PR 406) | STD_T1_04 | scout survives to T54+ / T51 | 122 / 122 | draft |
+| | STD_T1_01 | baseline needed a second scout | 132 / 127 | |
+| | STD_T1_03 | scout survives to T26 / T16 | 46 / 67, then 58 / 65 | |
+| Camp clearing (PR 397, five versions) | STD_T1_04, 90 turns | camps cleared 0 in all five | | draft; becomes #398 |
+
+Findings:
+- **Settler and builder estimates.** With travel turns taken from walking paths, settler and builder trips arrive within about ±1 turn. Expansion improved on both saves: STD_T1_04 has 4 cities by T60, against 3 on the earlier main.
+- **Settler captures on STD_T1_03.** Before #409, every STD_T1_03 run lost its first settler: an escort led it out toward two barbarians, and it then fled into their reach.
+- **Captures were under-counted.** The guardrail read only the events file, which doesn't log a captured civilian. The `civilians_captured` counter in the bot log does.
+- **Single runs are noisy.** PR 407's four samples ran from -11% to +16% around an average of about +1%. A single-run guardrail at ±3% will sometimes block a correct change.
+
+
+## Correction to loops 4-6: camp and loss counts (2026-11-23)
+
+Two guardrail checks in the sections above were broken, so their "no losses" and "no camp cleared" statements should not be relied on.
+
+- **Camps.** `camps_cleared_by_us` resets every turn. It was read from the last log line, which is nearly always 0. The `military_camp_gone` line with `"by": "us"` is the event to count.
+- **Units and captures.** The events file records neither unit losses nor captures, so searching it for them always gave 0. City losses were checked again from the city count: no run lost a city.
+
+Recomputed from `military_camp_gone`, `military_offense` (summed) and `builder_lost`. Combat-unit drops are turn-to-turn falls in the count, so they are lower bounds. Runs whose logs were deleted can't be recomputed: the solo runs of PRs 371, 372 and 373, and slice 1 (PR 402).
+
+| Statement above | What the logs show |
+|---|---|
+| No camp cleared in any run | STD_T1_04 cleared (62,17) on T50 in three dc35850-era runs and on T89 on faff385; the turn-78 save cleared two on e55cd6b; one STD_T1_03 run (PR 406) cleared one on T52. All five PR 397 versions did clear none |
+| PR 371: nothing lost | The T50 clear was gone once PRs 371 and 372 merged, so issue 369's guardrail "camps cleared not fewer" was missed |
+| PR 378: no losses | STD_T1_03: 2 settlers captured against 0, unit drops at least 4 against 2 |
+| PR 395: no losses | Builders lost 2 against 1, unit drops at least 7 against 6 |
+| PR 407: nothing lost | STD_T1_04: unit drops at least 6 against 4, builders lost 1 against 0 |
+| Every STD_T1_03 run lost its first settler | Captures were 0 on dc35850 and c604788, 2 on 6ee7f2d, 1 on e55cd6b and 0 with PR 409 |
+
+PR 407 was not tested together with PR 409 before merging. Main 1e66db1 against e55cd6b at T60: STD_T1_04 108 / 122, STD_T1_03 56 / 67, STD_T1_01 147 / 127. The mean is -4.1%, outside the agreed -3%.
+
+
+## Loop 7: camp mission, yield logging, one-flag runs (2026-11-23)
+
+Numbers come from `military_camp_gone`, summed `military_offense` counters and `builder_lost`. Combat-unit drops are lower bounds.
+
+**Camp mission (PR 411, draft), 90 turns, against main 1e66db1 / 7771883.** Gate: 1 camp cleared by us by T60 and 2 by T90 on STD_T1_03.
+
+| Version | STD_T1_03 clear | Unit drops (main 4) | Score T90 (main 101) | STD_T1_04 clear | Score T90 (main 202) |
+|---|---|---|---|---|---|
+| 914b11a | T79 | 5 | 117 | not run | |
+| 25ef1b3 | T87 | 8 | 120 | none | 220 |
+| 710b91c | T52 | 13 | 104 | none | 221 |
+| a5e8ea3 | T79 | 8 | 94 | none | 177 |
+
+Every version clears one camp where main clears none, none clears two, and all lose more units. a5e8ea3 on STD_T1_01 at T60: 134 against 147. Proven causes on the way: a force with no melee unit was given no order (T60 to T71); 20-turn cutoffs aborted missions that had the strength; a rallied front unit in a one-tile corridor blocked the units behind it (T56 to T66).
+
+**What removed the STD_T1_04 T50 clear.** Present on dc35850, absent on 1ae47d9 (with PR 372 only), absent on e9ea87e (with PR 371 too). One run per commit, so this shows where, not why.
+
+**`settler_before_camp` off on main fd40bcd, 60 turns, three saves.** Scores identical (108, 56, 147), no camp either way, empire yield-turns +0.1%, 0.0%, 0.0%. The rule is close to inert on current main.
+
+**PR 407 alone, on the code it merged into (e5f36cf without, 1e66db1 with), T60.** STD_T1_01 127 to 147, STD_T1_03 65 to 56, STD_T1_04 122 to 108: mean -3.2%, with one more builder lost on two saves. The STD_T1_04 run without it is PR 409's first commit, not its final one.
+
+**Yield logging (PR 412) and build replay (PR 414), both merged.** Each left the game identical (20 and 60 turns on STD_T1_04). Yield-turns by T60 on main: STD_T1_04 2114, STD_T1_01 1975, STD_T1_03 1075. Replay can judge 8 of 22 decisions; 122 of 237 options have no value. With measured city growth and a 60-turn horizon, a settler is net negative until about T35, which contradicts the live runs, so the horizon needs work before production uses it.
+
+
+## Loop 8: idle military (issue 416, 2026-11-23)
+
+Role logging (PR 417, merged) left play identical: 60 turns on three saves (c904491) and 30 turns on STD_T1_04 for the merged head.
+
+Unit-turns T30-T60 doing little, without scouts, on main: STD_T1_04 70%, STD_T1_01 61%, STD_T1_03 30%. Most of it is one garrison per city (71 of 233 and 80 of 190). Of 16 military builds T20-T60 on STD_T1_04 and STD_T1_01, camp demand won 8, an empty city 6, threat 1 and the army floor 1. An earlier figure of 57% spare on issue 416 misread a field and was corrected there.
+
+**Production camp demand off (local experiment 0225b2c).** The experiment changed the shared build context, so it also stopped gold from buying camp units. An earlier version of this line said gold was unchanged. At T60: scores 108 to 118, 147 to 152 and 56 to 56 (STD_T1_04, 01, 03); empire yield-turns +3.2%, +1.7%, 0%; STD_T1_04 has 3 cities against 4.
+
+
+
+| T90 | main | Scaled (PR 418) | Off (local experiment) |
+|---|---|---|---|
+| STD_T1_04 score / unit drops (lower bound) | 202 / 6 | 202 / 6 | 257 / 10 |
+| STD_T1_01 score / cities / camp by us | 258 / 5 / T83 | 256 / 4 / T73 | 321 / 5 / none |
+| STD_T1_03 score / builders lost | 101 / 1 | 101 / 1 | 101 / 2 |
+| Military builds, STD_T1_04 / STD_T1_01 | 10 / 12 | 10 / 11 | 8 / 6 |
+
+Empire yield-turns T1-T60: 0.0%, -0.4%, 0.0%. Idle camp plus spare unit-turns T30-T60: STD_T1_04 93 to 92, STD_T1_01 35 to 34.
+
+Verdict: PR 418 is parked. The switch-off gains a mean 17% of score at T90 but misses the loss guardrail on STD_T1_04 and STD_T1_03 and gives up the STD_T1_01 camp, so it waits for a decision. Another player took the STD_T1_04 camp on T48 in the switch-off run, which may be part of its gain. One run per save and variant.
+
+## Loop 9: camp demand only while the camp blocks expansion (issue 416, 2026-11-29)
+
+The owner chose to switch camp demand off for now (2026-11-28). PR 420 makes both production and gold skip camp demand while expansion is open: no settler is held and a safe site is known. When the camp blocks expansion, they still build for it. `ProductionWeights.camp_demand_when_open` turns the old behaviour back on.
+
+| T90, e303154 | main 2f5b559 | PR 420 |
+|---|---|---|
+| STD_T1_04 score / cities / unit drops (lower bound) / builders lost | 202 / 4 / 6 / 2 | 261 / 5 / 10 / 1 |
+| STD_T1_01 score / cities / camp by us | 258 / 5 / T83 | 330 / 6 / none |
+| STD_T1_03 score / builders lost | 101 / 1 | 101 / 2 |
+| Military builds set, STD_T1_04 / STD_T1_01 / STD_T1_03 | 10 / 10 / 14 | 8 / 6 / 12 |
+
+Military builds are counted from `production_set` events, a different count from the loop 8 table. The PR matched the off experiment at T60 on all three saves. At T90 it is a little ahead on STD_T1_04 and STD_T1_01, because gold still buys for a camp that blocks expansion.
+
+Verdict: merged on the owner's decision. Mean score change +19%, with no captures and no lost cities. The losses are the ones loop 8 recorded, so they stay open on issue 416. Whether garrisons count as idle is still open: the owner sees garrisoning every city as valid under external pressure or for policy bonuses, so it needs a posture signal and not a flat count (issue 321).
+
+## Loop 10: losses (issues 422, 424, 426, 2026-11-29)
+
+Traced from the PR 420 runs: units that vanish between `military_roles` lines, with their last role and reason. Full-health garrison units that vanish are mostly upgrades, so `combat_units` drops stay the loss count.
+
+**PR 423, merged: a hurt unit beside a held city got no order for three turns.** The held-tile skip in `_walk_home` set the move aside for `retry_turns`, and `_heal` then gave nothing. Against main fb8d176 at 90 turns:
+
+| Save | Score | Unit drops (lower bound) | Builders lost |
+|---|---|---|---|
+| STD_T1_04 | 261 to 279 | 10 to 5 | 1 to 0 |
+| STD_T1_01 | 330 to 330 (identical game) | 5 to 5 | 1 to 1 |
+| STD_T1_03 | 101 to 104 | 4 to 6 | 2 to 0 |
+
+On STD_T1_03, hurt unit-turns with no order went from 9 to 0. Fewer drops on 1 save, not 2; merged as a bug fix because no save lost more in total.
+
+**`defend_damage_ratio` 0.0 to 0.5 (local experiment).** STD_T1_03 at 90 turns: 104 to 81, 3 cities against 5, one capture. Stopped after that save; 0.0 stays.
+
+**PR 427, merged: a lone settler walked within a horseman's reach (STD_T1_03 in PR 425's game).** A replay of that game, PR 425 plus each commit, found three faults:
+
+1. The lone-walk check (`on_path`) used a flat `threat_radius`, with no mounted reach. Now it uses `path_mounted_extra`, default 2.
+2. A settler that held for its escort was walked on along the path the game queued the turn before (`STOPPED_MID_PATH`). Waiting settlers now get `skip_unit`.
+3. The escort the settler fled onto was walked off by its own queued path. A combat unit on a settler's flee tile outside a city also gets `skip_unit`.
+
+The three main saves came out identical (104, 279, 330). In the replay: 127 to 133, 4 to 5 cities, 1 to 0 captured, and the settler founds on T86.
+
+**PR 425, open: a hurt unit beside its held city fortified in place next to the enemy.** It now weighs the tiles it reaches (`escape_threat_weight` per hostile in reach, plus distance to the city). Head adc0207 against main: STD_T1_03 104 to 127 (drops 6 to 5, one more builder lost, camp cleared by us on T66), STD_T1_04 279 to 299 (drops equal), STD_T1_01 unchanged. The loss gate (fewer drops on 2 saves) is not met, so it waits for the owner.
+
+**Queued paths.** A unit given a move it can't finish keeps the path in the game. It walks on at the end of any turn in which it gets no new order. Two of the three faults in PR 427 were this. Any "hold" decision for a unit with an earlier multi-turn move needs to end its moves.
+

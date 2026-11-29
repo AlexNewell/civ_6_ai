@@ -48,13 +48,22 @@ from civ6_ai.policies.growth import (
     food_multiplier,
     housing_multiplier,
 )
+from civ6_ai.policies.growth_caps import (
+    at_housing_cap,
+    decide_cap_focus,
+    hold_cap_focus,
+    settler_delay_note,
+    yield_needs,
+)
 from civ6_ai.policies.military import MilitaryWeights, camp_matchup
+from civ6_ai.replacements import READ_TRIES, apply_replacements, read_replacements
 from civ6_ai.state import City, Empire, ProductionChoice, Unit
 from civ6_ai.state import read_cities as _read_cities
 from civ6_ai.state import read_empire as _read_empire
 from civ6_ai.state import read_production as _read_production
 from civ6_ai.state import read_units as _read_units
 from civ6_ai.state.reader import hex_distance
+from civ6_ai.strategy.wonders import estimate_race
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +122,14 @@ class ProductionWeights:
     # Issue 275: while a camp's force is short, at most this share of the cities (rounded down, at
     # least one) build units for it, so districts and settlers keep running in the rest.
     camp_share: float = 0.5
+    # Issue 416: build and buy units for a camp force only while the camp blocks expansion (a
+    # settler held, or no safe site). With demand on whenever a force was short, the force was
+    # rarely used: on STD_T1_01 four camp units were built while the plan's available count stayed
+    # 1 of 19. Off (a local experiment, production and gold), score at T90 rose 202 to 257
+    # (STD_T1_04) and 258 to 321 (STD_T1_01), with STD_T1_03 unchanged; idle camp and spare
+    # unit-turns fell by more than half. Costs: more units lost on STD_T1_04 and the T83 camp on
+    # STD_T1_01. True restores demand whenever a camp force is short, as for a working camp mission.
+    camp_demand_when_open: bool = False
     # Turns a one-city empire holds back builders to put the first settler first. 0 turns it off.
     builder_hold_turns: int = _FIRST_SETTLER_TURNS
     # Issue 299: score of a Monument in a city with no culture building and no threat, in place of
@@ -121,6 +138,50 @@ class ProductionWeights:
     # an army-floor unit (8 to 11) and below an ordinary settler (14), so a ready settler still
     # comes first. 0 turns it off.
     early_monument: float = 12.0
+    # Issue 323: a wonder is scored only when the race estimator (`strategy.wonders`) says go, and
+    # only in a safe, tall-leaning city. Off: the old flat wonder score, unchanged.
+    wonder_races: bool = False
+    # Issue 357: a threat elsewhere stops a city's wonder race only within this many tiles of it.
+    # A far city's raid does not need this city's production, and an empire-wide gate meant the
+    # barbarians or a settler somewhere stopped every wonder (none started live over 30 turns).
+    wonder_threat_reach: int = 10
+    # Issue 369: a camp force's units no longer outbid a settler this city can build while the camp
+    # does not block expansion. Live (STD_T1_04, T24 to T29) four Slingers and two Warriors beat a
+    # settler worth about 10 after the build-time discount, and the 3rd city came 11 turns late.
+    # The camp unit is held just below the settler; a threatened city and a camp that blocks
+    # settling (issue 284) are unchanged. False restores the old order, for a posture that wants
+    # the camp cleared first.
+    settler_before_camp: bool = True
+    # Issue 388: Walls in a city the threat map rates. Live (STD_T1_04, T44) Arretium built Walls at
+    # 10.8 over a Granary at 4.8 while the map said cover 80 against threat 21.9 (net 0, walls
+    # save 4 damage): the barbarians had to walk around mountains and sea. Walls are now worth
+    # `walls_covered_base` plus `walls_saving_weight` per hit point of damage they save, rising to
+    # the full threatened score as the pressure (net threat plus `walls_fog_weight` times the
+    # unseen threat) reaches `walls_full_pressure` hit points a turn. Not absolute: fog or real net
+    # threat still raises Walls to the top. A city the map did not judge keeps the full score.
+    walls_covered_base: float = 2.0
+    walls_saving_weight: float = 0.3
+    walls_fog_weight: float = 1.0
+    walls_full_pressure: float = 10.0
+    # Issue 375: the player's rule, "Holy Site was a reaction to Rome being safe enough to work on
+    # a district and having a good placement option (+3 from mountains)". A Holy Site is worth its
+    # faith yield alone (4 x 0.5 = 2), below every other district, and the bot started none by turn
+    # 60 on STD_T1_04 (faith 29 at turn 50 against the human's 315, and no religion). While no
+    # Holy Site exists anywhere and the city is safe (no threat, not pressed, garrisoned, no camp
+    # force short in reach), its value gains `holy_site_bonus_3` at a best adjacency of 3 or more
+    # (about 11 raw, above a Campus at about 6 to 9 and below a ready Settler at 14, so the
+    # settler-before-camp and expansion rules of issue 369 still win) and `holy_site_bonus_2` at
+    # 2 (below a Campus). Below 2: nothing. `holy_site_prophet_bonus` is added while a Great
+    # Prophet stands on the map or Stonehenge is built or being built: a prophet with no site is
+    # wasted. `holy_site_appetite` scales all three (a faith posture dial for issue 321); 0 turns
+    # the bonus off.
+    holy_site_appetite: float = 1.0
+    holy_site_bonus_3: float = 9.0
+    holy_site_bonus_2: float = 4.0
+    holy_site_prophet_bonus: float = 2.0
+    # Border growth, a tile purchase or another build changes a city's placements, so the cached
+    # adjacency is read again after this many turns (a review finding on the first version).
+    holy_site_reread_turns: int = 10
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -150,8 +211,19 @@ class ProductionContext:
     districts: frozenset[str] = frozenset()  # Short names of districts any city has built.
     science_districts: int = 0  # Campuses (or the unique district in their place) built or begun.
     threatened: frozenset[int] = frozenset()  # Ids of cities the threat state marks (1.35).
+    # Issue 357: where the threatened cities are, so a far threat can be told from a near one. An
+    # id missing here has an unknown position and counts as near.
+    threatened_at: Mapping[int, tuple[int, int]] = field(default_factory=dict, compare=False)
     short: frozenset[int] = frozenset()  # Of those, the ones with fewer than two defenders.
     mapped: frozenset[int] = frozenset()  # Of those, the ones the threat map judged (issue 264).
+    # Issue 388: the threat map's reading (a `CityReading`) of each mapped city, so Walls
+    # follow the reach-aware net threat and the damage walls save, not a count of units nearby.
+    readings: Mapping[int, Any] = field(default_factory=dict, compare=False)
+    # Issue 399: hostile units each city can be attacked by within the threat map's warning turns
+    # (terrain costed), by city id. Only read when `reach_aware`; without the map a city counts the
+    # hostile units the scan puts within a few tiles of it (`City.threats`).
+    near: Mapping[int, int] = field(default_factory=dict, compare=False)
+    reach_aware: bool = False
     wary: bool = False  # A much stronger rival at peace with us (`defence.wary_of`): walls.
     # Issue 268: combat units still to build to clear the camp the military policy has chosen,
     # and the kind most missing ("melee", "ranged" or "any"). Each army pick counts one off.
@@ -167,6 +239,11 @@ class ProductionContext:
     # barbarian): melee and ranged strength. The army floor picks units by their match against it.
     hostile: float = 0.0
     hostile_ranged: float = 0.0
+    # Issue 375: the best Holy Site adjacency in the city being chosen for, read from the district
+    # advisor (0 when not read or none fits), and whether a Great Prophet stands on the map or
+    # Stonehenge is built or being built. Only used while no Holy Site exists anywhere.
+    holy_site_adjacency: int = 0
+    prophet_coming: bool = False
     sites_ok: bool = True  # False when settling found no safe site to send a settler to.
     # Issue 283: settlers on the map that settling held this turn (no site, or no safe route and
     # no escort). While one waits, another settler could do no more than it.
@@ -175,6 +252,16 @@ class ProductionContext:
     spare_jobs: int | None = None  # Jobs no builder holds; None when not known this turn.
     # Each city's growth plan (`growth.py`). Empty: food and housing items score the old way.
     growth: Mapping[int, CityGrowth] = field(default_factory=dict, compare=False)
+    # Issue 323, read only with `wonder_races`: the difficulty name ("" when unread, which the
+    # estimator treats with care), the rivals who could build a wonder, the progress fraction of
+    # each rival seen building a given wonder, and what a district is worth here instead.
+    difficulty: str = ""
+    rivals: int = 0
+    rival_progress: Mapping[str, tuple[float, ...]] = field(default_factory=dict, compare=False)
+    wonder_alternative: float = 5.0
+    # Where `rivals` came from, for the log: "rankings" (living majors but us, as last read) or
+    # "default" (no rankings read yet). Not a decision input.
+    rivals_source: str = field(default="", compare=False)
 
     @property
     def camp_blocks(self) -> bool:
@@ -235,6 +322,16 @@ def _counted_as(item: str) -> tuple[str, ...]:
     return ()
 
 
+def camp_demand_gate(ctx: "ProductionContext", weights: "ProductionWeights") -> "ProductionContext":
+    """Issue 416: drop camp demand while the camp does not block expansion, unless the weights
+    keep it. Call after `sites_ok` and `held_settlers` are set: they decide the blocking."""
+    if weights.camp_demand_when_open or ctx.camp_units <= 0:
+        return ctx
+    if ctx.held_settlers > 0 or not ctx.sites_ok:
+        return ctx
+    return replace(ctx, camp_units=0)
+
+
 def build_context(
     empire: Empire,
     units: Iterable[Unit],
@@ -256,8 +353,12 @@ def build_context(
         trade_capacity=empire.trade_capacity,
         trade_safe=trade_safe,
         threatened=defence.threatened_ids if defence is not None else frozenset(),
+        threatened_at={c.city_id: (c.x, c.y) for c in cities},
         short=defence.short_ids if defence is not None else frozenset(),
         mapped=defence.mapped_ids if defence is not None else frozenset(),
+        readings=_map_readings(defence),
+        near=defence.reach_counts if defence is not None else {},
+        reach_aware=bool(defence is not None and defence.reach_aware),
         wary=bool(defence is not None and defence.wary),
         districts=frozenset(_short(d.district_type) for c in cities for d in c.districts),
         science_districts=sum(
@@ -289,8 +390,16 @@ def build_context(
         hostile=max(near[0], ctx.camp_defender),
         hostile_ranged=max(near[1], ctx.camp_defender_ranged),
     )
+    in_progress = list(in_progress)
     for item in in_progress:
         ctx = ctx.after_choosing(item)
+    # Issue 375: a Great Prophet unit, or Stonehenge finished or in production.
+    if (
+        any(u.unit_type == "UNIT_GREAT_PROPHET" for u in units)
+        or any(_short(b) == "STONEHENGE" for c in cities for b in c.buildings)
+        or any(_short(i) == "STONEHENGE" for i in in_progress)
+    ):
+        ctx = replace(ctx, prophet_coming=True)
     return ctx
 
 
@@ -371,6 +480,7 @@ _DEFENSIVE_BUILDINGS = frozenset({"WALLS", "CASTLE", "STAR_FORT"})
 _WARY_WALLS_SCORE = 12.0
 _TRAINING_BUILDINGS = frozenset({"BARRACKS", "STABLE", "ARMORY", "MILITARY_ACADEMY"})
 _WONDER_VALUE = 8.0
+_MONUMENT_COST = 30.0  # Production the city still owes its first culture building (issue 323).
 _UNKNOWN_BUILDING = 1.0  # Anything not listed still helps a little, so it ranks last, not never.
 
 _DISTRICT_YIELDS: dict[str, tuple[float, float, float, float, float, float]] = {
@@ -516,9 +626,16 @@ def is_defence(option: ProductionChoice) -> bool:
 _MAX_DEFENDERS_PER_CITY = 3
 
 
+def hostiles_near(city: City, ctx: ProductionContext) -> int:
+    """Hostile units that can attack the city soon. With the threat map these are the ones that
+    reach it by their own moves over the terrain (#399); without it, those the scan puts within
+    a few tiles of it."""
+    return ctx.near.get(city.city_id, 0) if ctx.reach_aware else len(city.threats)
+
+
 def under_threat(city: City, ctx: ProductionContext) -> bool:
-    """Hostile units in range, or the threat state marks the city (a war, a rival's units)."""
-    return city.is_threatened or city.city_id in ctx.threatened
+    """Hostile units in reach, or the threat state marks the city (a war, a rival's units)."""
+    return hostiles_near(city, ctx) > 0 or city.city_id in ctx.threatened
 
 
 def is_pressed(city: City, ctx: ProductionContext) -> bool:
@@ -534,9 +651,9 @@ def is_pressed(city: City, ctx: ProductionContext) -> bool:
         return True
     if city.city_id in ctx.mapped:
         return False  # The map weighed what is near against what holds the city, and it holds.
-    if not city.is_threatened:
+    if hostiles_near(city, ctx) <= 0:
         return False
-    wanted = min(len(city.threats) + 1, _MAX_DEFENDERS_PER_CITY) * max(1, ctx.num_cities)
+    wanted = min(hostiles_near(city, ctx) + 1, _MAX_DEFENDERS_PER_CITY) * max(1, ctx.num_cities)
     return ctx.army < wanted
 
 
@@ -663,7 +780,7 @@ def _unit_score(
     if threatened:
         # In a marked city a ranged unit, which shoots from behind the front one, gets a lift.
         ranged = 3.0 if stats[4] == "RANGED" and city.city_id in ctx.threatened else 0.0
-        return 14.0 + strength / 2.0 + 2.0 * len(city.threats) + ranged
+        return 14.0 + strength / 2.0 + 2.0 * hostiles_near(city, ctx) + ranged
     if city.garrison_unit is None:
         return (16.0 if ctx.turn <= _EARLY_TURNS else 12.0) + strength / 10.0
     wanted = w.army_per_city * ctx.num_cities - ctx.army
@@ -778,6 +895,163 @@ def wants_early_monument(city: City, ctx: ProductionContext, w: ProductionWeight
     return not under_threat(city, ctx)
 
 
+_LOGGED_RACES: set[tuple[str, str, int, float]] = set()
+
+
+def not_tall_and_safe_reason(city: City, ctx: ProductionContext, w: ProductionWeights) -> str:
+    """Why this city does not race a wonder (issue 323, per city since issue 357), or "".
+
+    The city itself must be safe and not building a settler. A threat elsewhere counts only
+    within `wonder_threat_reach` tiles (a threatened city of unknown position counts as near).
+    Camp units block only a city the camp force is called from (`_CAMP_CITY_REACH`), the same
+    cities `_camp_score` asks for units; a camp far away leaves this city's production free. A
+    settler being walked or built in another city does not block: only this city's own settler
+    build takes its production.
+    """
+    if under_threat(city, ctx):
+        return "this city is threatened"
+    if city.building == "UNIT_SETTLER":
+        return "this city is building a settler"
+    for other in ctx.threatened:
+        at = ctx.threatened_at.get(other)
+        if at is None or hex_distance(city.x, city.y, *at) <= w.wonder_threat_reach:
+            return "a threatened city is near"
+    if ctx.camp_units > 0 and (
+        ctx.camp_target is None
+        or hex_distance(city.x, city.y, *ctx.camp_target) <= _CAMP_CITY_REACH
+    ):
+        return "a camp force is short nearby"
+    return ""
+
+
+def tall_and_safe(city: City, ctx: ProductionContext, w: ProductionWeights | None = None) -> bool:
+    """Only a safe city races a wonder: see `not_tall_and_safe_reason`."""
+    return not not_tall_and_safe_reason(city, ctx, w or ProductionWeights())
+
+
+# Rivals assumed when the world rankings have not been read yet (the first turns, or a failed
+# read). A standard game has about five other majors; the guess leans low but not zero, since
+# zero rivals would make every race a certain win.
+DEFAULT_RIVALS = 3
+RIVALS_FROM_RANKINGS = "rankings"
+RIVALS_DEFAULT = "default"
+
+
+def rivals_from_rankings(rankings: Any) -> tuple[int, str]:
+    """The rivals who could build a wonder, and where the count came from.
+
+    Every living major civ but us can, met or not (the AI builds wonders on its own), so this is
+    the rankings' living majors minus us. `rankings` is a `RankingsHolder` or None; its newest
+    reading is used even from an earlier turn, because the count changes rarely and the policy
+    runs before the rankings handler each turn. An empty or missing reading gives the default.
+    """
+    last = getattr(rankings, "last", None)
+    if last is None or not getattr(last, "civs", ()):
+        return DEFAULT_RIVALS, RIVALS_DEFAULT
+    return len(last.rivals), RIVALS_FROM_RANKINGS
+
+
+def wonder_alternative_value(
+    city: City,
+    options: Iterable[ProductionChoice],
+    ctx: ProductionContext,
+    w: ProductionWeights,
+    fallback: float,
+    unavailable: frozenset[str] = frozenset(),
+) -> float:
+    """What the best non-wonder district or building is worth in this city, before the discount
+    for turns (the estimator's wonder value is undiscounted too). `fallback` when none is on
+    offer or none scores above zero."""
+    best = 0.0
+    for o in options:
+        if o.category not in ("DISTRICT", "BUILDING") or o.item in WONDERS or o.is_repair:
+            continue
+        if o.item in unavailable:
+            continue  # Ruled out by the game or a refusal: it is no alternative.
+        best = max(best, _raw_value(o, city, ctx, w))
+    return best if best > 0 else fallback
+
+
+def race_context(
+    city: City,
+    keep: Iterable[ProductionChoice],
+    context: ProductionContext,
+    weights: ProductionWeights,
+    unavailable: frozenset[str] = frozenset(),
+) -> ProductionContext:
+    """The context with this city's wonder alternative filled in (issue 328), or the same one.
+
+    Ranking, the log line and the wonder guard in `choose_for_city` all score with this one, so
+    a wonder the ranking approved is not rejected by a guard using the constant. Off, or with no
+    wonder on offer, nothing is computed and the context is returned unchanged.
+    """
+    keep = list(keep)
+    if not weights.wonder_races or not any(o.item in WONDERS for o in keep):
+        return context
+    alt = wonder_alternative_value(
+        city, keep, context, weights, context.wonder_alternative, unavailable
+    )
+    return replace(context, wonder_alternative=alt)
+
+
+def _wonder_race_score(
+    option: ProductionChoice, city: City, ctx: ProductionContext, w: ProductionWeights
+) -> float:
+    """The flat wonder score when the race estimator says go in a tall, safe city, else 0."""
+    est = estimate_race(
+        option.item,
+        cost=option.cost,
+        production=city.production,
+        turn=ctx.turn,
+        difficulty=ctx.difficulty,
+        rivals=ctx.rivals,
+        alternative=ctx.wonder_alternative,
+        other_work=0.0 if "MONUMENT" in city.buildings else _MONUMENT_COST,
+        progress=tuple(ctx.rival_progress.get(option.item, ())),
+        already_started=city.building == option.item,
+    )
+    blocked = not_tall_and_safe_reason(city, ctx, w)
+    go = est.go and not blocked
+    # The alternative is in the key: a reranked verdict (an item ruled out) is a new line.
+    key = (city.name, option.item, ctx.turn, round(ctx.wonder_alternative, 2))
+    if key not in _LOGGED_RACES:
+        _LOGGED_RACES.add(key)
+        reason = f" (not tall and safe: {blocked})" if blocked else ""
+        shown = ",".join(f"{p:.2f}" for p in ctx.rival_progress.get(option.item, ())) or "none"
+        inputs = (
+            f" [inputs: difficulty={ctx.difficulty or 'unread'}, rivals={ctx.rivals}"
+            f" ({ctx.rivals_source or 'set'}), rival progress={shown},"
+            f" alt={ctx.wonder_alternative:.1f}]"
+        )
+        log.info("%s%s%s", est.log_line(city.name), reason, inputs)
+    return _WONDER_VALUE * w.wonders if go else 0.0
+
+
+def _map_readings(defence: Any) -> dict[int, Any]:
+    """The threat map's reading of each city it judged (issue 388), by city id."""
+    if defence is None:
+        return {}
+    return {i: defence.cities[i].reading for i in defence.mapped_ids}
+
+
+def _walls_by_map(full: float, city: City, ctx: ProductionContext, w: ProductionWeights) -> float:
+    """Walls in a threatened city, weighed by what the threat map says (issue 388).
+
+    Without a reading the full score stands. With one, the score slides from what the walls save
+    (a covered city) up to the full score as net threat and fog grow.
+    """
+    reading = ctx.readings.get(city.city_id) if city.city_id in ctx.mapped else None
+    if reading is None:
+        return full
+    # Damage the walls turn away: what the attackers would deal to the city less what reaches the
+    # walls (`wall_damage` is the share that hits them, small for melee and all of a siege's).
+    saving = max(0.0, reading.damage - reading.wall_damage)
+    low = min(full, w.walls_covered_base + w.walls_saving_weight * saving)
+    pressure = max(0.0, reading.net) + w.walls_fog_weight * max(0.0, reading.fog)
+    share = 1.0 if w.walls_full_pressure <= 0 else min(1.0, pressure / w.walls_full_pressure)
+    return low + share * (full - low)
+
+
 def _building_score(
     option: ProductionChoice, city: City, ctx: ProductionContext, w: ProductionWeights
 ) -> float:
@@ -786,12 +1060,17 @@ def _building_score(
         return max(w.early_monument, _yield_value(_BUILDING_YIELDS[name], w))
     if option.item in WONDERS:
         # Needs a tile, which `_start` finds when the game asks for one.
-        return 0.0 if under_threat(city, ctx) else _WONDER_VALUE * w.wonders
+        if under_threat(city, ctx):
+            return 0.0
+        if w.wonder_races:
+            return _wonder_race_score(option, city, ctx, w)
+        return _WONDER_VALUE * w.wonders
     if name in _DEFENSIVE_BUILDINGS:
         if city.city_id in ctx.threatened and not city.has_walls:
-            return 26.0 + len(city.threats)  # Walls come right after the first defender.
+            full = 26.0 + hostiles_near(city, ctx)  # Walls come right after the first defender.
+            return _walls_by_map(full, city, ctx, w)
         if is_pressed(city, ctx) and not city.has_walls:
-            return 17.0 + len(city.threats)
+            return 17.0 + hostiles_near(city, ctx)
         if ctx.wary and name == "WALLS" and not city.has_walls:
             # A stronger neighbour can declare any turn (Run 13: Coba fell six turns after the
             # second declaration with no wall). Above a typical building, below a marked city's.
@@ -811,6 +1090,40 @@ def _building_score(
     return value
 
 
+def holy_site_safe(city: City, ctx: ProductionContext) -> bool:
+    """Not threatened or pressed, garrisoned, and no camp force short within reach (issue 375)."""
+    if under_threat(city, ctx) or is_pressed(city, ctx) or city.garrison_unit is None:
+        return False
+    return not (
+        ctx.camp_units > 0
+        and (
+            ctx.camp_target is None
+            or hex_distance(city.x, city.y, *ctx.camp_target) <= _CAMP_CITY_REACH
+        )
+    )
+
+
+def holy_site_bonus(city: City, ctx: ProductionContext, w: ProductionWeights) -> float:
+    """Issue 375: what a safe city adds to its first Holy Site for a good placement or a prophet.
+
+    Zero once any Holy Site exists, in an unsafe city, or with the appetite at 0. The adjacency
+    tiers do not stack; the prophet bonus is added to either.
+    """
+    if w.holy_site_appetite <= 0 or any(_base_district(d) == "HOLY_SITE" for d in ctx.districts):
+        return 0.0
+    if not holy_site_safe(city, ctx):
+        return 0.0
+    if ctx.holy_site_adjacency >= 3:
+        bonus = w.holy_site_bonus_3
+    elif ctx.holy_site_adjacency == 2:
+        bonus = w.holy_site_bonus_2
+    else:
+        bonus = 0.0
+    if ctx.prophet_coming:
+        bonus += w.holy_site_prophet_bonus
+    return bonus * w.holy_site_appetite
+
+
 def _district_score(
     option: ProductionChoice, city: City, w: ProductionWeights, ctx: ProductionContext
 ) -> float:
@@ -821,6 +1134,8 @@ def _district_score(
     if profile is None:
         return _UNKNOWN_BUILDING * 2.0
     value = _yield_value(profile, w)
+    if name == "HOLY_SITE":
+        value += holy_site_bonus(city, ctx, w)
     if name == "CAMPUS" and ctx.num_cities > 0:
         behind = max(0.0, 1.0 - ctx.science_districts / ctx.num_cities)
         value += _SCIENCE_CATCHUP * behind * w.science
@@ -866,6 +1181,19 @@ def score(
     option: ProductionChoice, city: City, ctx: ProductionContext, weights: ProductionWeights
 ) -> float:
     """What the option is worth to this city, discounted by how long it takes."""
+    value = _raw_value(option, city, ctx, weights)
+    if value <= 0:
+        return 0.0
+    if under_threat(city, ctx) and is_defence(option):
+        # A defender that arrives in time matters most, so speed counts for more than usual.
+        return value * _URGENT_SCALE / (_URGENT_SCALE + max(option.turns, 1))
+    return value * _TURN_SCALE / (_TURN_SCALE + max(option.turns, 1))
+
+
+def _raw_value(
+    option: ProductionChoice, city: City, ctx: ProductionContext, weights: ProductionWeights
+) -> float:
+    """What the option is worth before the discount for how long it takes."""
     if option.is_repair:
         value = _repair_value(option, city, ctx, weights)
     elif option.category == "UNIT":
@@ -874,12 +1202,7 @@ def score(
         value = _district_score(option, city, weights, ctx)
     else:
         value = _building_score(option, city, ctx, weights)
-    if value <= 0:
-        return 0.0
-    if under_threat(city, ctx) and is_defence(option):
-        # A defender that arrives in time matters most, so speed counts for more than usual.
-        return value * _URGENT_SCALE / (_URGENT_SCALE + max(option.turns, 1))
-    return value * _TURN_SCALE / (_TURN_SCALE + max(option.turns, 1))
+    return value
 
 
 def _is_floor_unit(option: ProductionChoice) -> bool:
@@ -906,6 +1229,55 @@ def _growth_before_garrison(city: City, ctx: ProductionContext) -> bool:
     )
 
 
+def _settler_before_camp(
+    city: City,
+    keep: list[ProductionChoice],
+    scores: dict[int, float],
+    ctx: ProductionContext,
+    w: ProductionWeights,
+) -> None:
+    """Hold a camp unit just below a settler this city can build (issue 369), in place in `scores`.
+
+    Compared on the discounted scores, the ones the ranking uses. Only a unit the camp demand
+    itself lifted is held: an army-floor unit keeps its score.
+    """
+    if (
+        not w.settler_before_camp
+        or ctx.camp_units <= 0
+        or ctx.camp_blocks
+        or under_threat(city, ctx)
+        or is_pressed(city, ctx)
+    ):
+        return
+    settler = max(
+        (
+            scores[id(o)]
+            for o in keep
+            if o.category == "UNIT" and canonical(o.item) == "UNIT_SETTLER"
+        ),
+        default=0.0,
+    )
+    if settler <= 0:
+        return
+    # Only a combat unit in a garrisoned city reaches the camp score in `_unit_score`; a first
+    # defender and a Scout keep their own priorities.
+    if city.garrison_unit is None:
+        return
+    held = []
+    for o in keep:
+        if o.category != "UNIT" or not _is_floor_unit(o) or scores[id(o)] < settler:
+            continue
+        stats = COMBAT_UNITS[o.item]
+        camp = _camp_score(city, o.item, stats[4], defence_strength(o.item), ctx, w)
+        if camp > 0 and camp >= _raw_value(o, city, ctx, w):
+            held.append(o)
+    if held:
+        # One common factor, so the camp units keep their order if the settler is refused.
+        factor = (settler - 0.01) / max(scores[id(o)] for o in held)
+        for o in held:
+            scores[id(o)] *= factor
+
+
 def rank_production(
     city: City,
     options: Iterable[ProductionChoice],
@@ -921,6 +1293,7 @@ def rank_production(
     weights = weights or ProductionWeights()
     options = [o for o in options if o.item != "UNIT_TRADER" or context.trade_safe]  # Issue 269.
     keep, repairs = drop_dominated(list(options), city, context, weights)
+    context = race_context(city, keep, context, weights, unavailable)
     scores = {id(o): score(o, city, context, weights) for o in (*repairs, *keep)}
     if not under_threat(city, context):
         # Restoring what is already ours comes before a new district (issue 280). Under threat
@@ -930,6 +1303,7 @@ def rank_production(
             for o in keep:
                 if o.category == "DISTRICT" and scores[id(o)] >= top:
                     scores[id(o)] = top - 0.01
+    _settler_before_camp(city, keep, scores, context, weights)
     if _growth_before_garrison(city, context):
         # Issue 301: a garrisoned, quiet city early on put the army floor (8 + up to 4 + the
         # matchup) over a Campus or a Builder, and the bot reached turn 60 with one district to
@@ -1236,6 +1610,30 @@ async def _explain(
     return reason, needs, signature
 
 
+def _log_options(
+    city: City,
+    options: list[ProductionChoice],
+    ranked: list[ProductionChoice],
+    context: ProductionContext,
+    weights: ProductionWeights,
+    planner: Planner | None,
+    only_defence: bool,
+) -> None:
+    """One structured line with every offered option, for the offline replay (issue 400). It reads
+    only what is already held, and a failure here must never change the pick."""
+    from civ6_ai.policies.build_value import LOG_TAG, decision_record, log_line  # Avoids a cycle.
+
+    try:
+        scores = {id(o): score(o, city, context, weights) for o in ranked}
+        last_turn = getattr(planner, "last_turn", None)
+        record = decision_record(
+            city, options, ranked, scores, context, weights, last_turn, only_defence
+        )
+        log.info("%s %s", LOG_TAG, log_line(record))
+    except Exception:
+        log.debug("Could not log the options for %s", city.name, exc_info=True)
+
+
 async def choose_for_city(
     game: ProductionGame,
     city: City,
@@ -1255,6 +1653,19 @@ async def choose_for_city(
     `emit` receives a `ProductionSet` or `ProductionRefused` for each attempt. `reads` supplies the
     placement signatures and diagnoses (see `placement`), and `planner` the chained tile buys.
     """
+    options = list(options)
+    base_context = context
+
+    def with_race(gone: frozenset[str] = frozenset()) -> ProductionContext:
+        """The context with the race alternative, over the same filter and dominance pass as
+        `rank_production` and without the items in `gone`, so ranking, log and guard agree."""
+        if not weights.wonder_races:
+            return base_context
+        usable = [o for o in options if o.item != "UNIT_TRADER" or base_context.trade_safe]
+        kept, _ = drop_dominated(list(usable), city, base_context, weights)
+        return race_context(city, kept, base_context, weights, gone)
+
+    context = with_race()
     ranked = rank_production(city, options, context, weights)
     if ranked:
         log.info(
@@ -1265,6 +1676,7 @@ async def choose_for_city(
             _early_monument_note(city, ranked, context, weights),
             _camp_demand_note(city, ranked, context, weights),
         )
+        _log_options(city, options, ranked, context, weights, planner, only_defence)
     chain = PlanContext(planner, reads) if planner is not None and reads is not None else None
     if only_defence:
         if not ranked or not is_defence(ranked[0]) or score(ranked[0], city, context, weights) <= 0:
@@ -1272,18 +1684,23 @@ async def choose_for_city(
         ranked = [o for o in ranked if is_defence(o)]
     tried = 0
     unavailable: set[str] = set()
-    options = list(options)
 
     def skip(option: ProductionChoice, rest: list[ProductionChoice]) -> list[ProductionChoice]:
         """The options still to try, ranked again without a growth option that cannot start.
 
         Issue 301: a district the game will not start must not keep demoting the army floor.
         """
+        # With wonder races on, a refused building is no alternative either (issue 328).
+        races = (
+            weights.wonder_races and option.category == "BUILDING" and option.item not in WONDERS
+        )
         if option.is_repair or not (
-            option.category == "DISTRICT" or canonical(option.item) == "UNIT_BUILDER"
+            option.category == "DISTRICT" or canonical(option.item) == "UNIT_BUILDER" or races
         ):
             return rest
+        nonlocal context
         unavailable.add(option.item)
+        context = with_race(frozenset(unavailable))  # The guard below scores with this one.
         again = rank_production(city, options, context, weights, frozenset(unavailable))
         left = {o.item for o in rest}
         return [o for o in again if o.item in left]
@@ -1295,6 +1712,14 @@ async def choose_for_city(
         # Issue 283: a settler scored 0 (one is held, no safe site, enough cities) is never built
         # as the last item left; the city takes the next option or stays idle.
         if option.item == "UNIT_SETTLER" and score(option, city, context, weights) <= 0:
+            continue
+        # Issue 323: a wonder the race estimator rejected is not started, even when everything
+        # above it is refused. Off, a zero-scored wonder is still tried, as before.
+        if (
+            weights.wonder_races
+            and option.item in WONDERS
+            and score(option, city, context, weights) <= 0
+        ):
             continue
         # A remembered refusal is checked only when the item has won its place in the ranking, so
         # a changed signature by itself costs no call and gives the item no priority.
@@ -1358,6 +1783,8 @@ async def choose_for_city(
             return option
         log.info("%s can't build %s: %s", city.name, option.item, result[:120])
         refusal = is_refusal(result)
+        if weights.wonder_races:  # Off: a refusal leaves the ranking as it was (issue 328).
+            ranked = skip(option, ranked)  # A refused alternative must not veto a wonder.
         wait, reason = 0, ""
         if refusal:
             reason, needs, signature = await _explain(reads, city, option, result)
@@ -1425,7 +1852,9 @@ class CityProductionPolicy:
         defence: Any = None,
         builder_demand: Any = None,
         trade_blocked: Any = None,
+        rankings: Any = None,
     ) -> None:
+        self.rankings = rankings  # A `RankingsHolder`, or None: the rivals count for wonder races.
         self.trade_blocked = (
             trade_blocked  # `SecondaryPolicy.trade_blocked` (turn -> bool), or None.
         )
@@ -1444,13 +1873,21 @@ class CityProductionPolicy:
         self.weights = weights or ProductionWeights()  # The strategist replaces this later.
         self.refusals = RefusalMemory()
         self.growth = GrowthPolicy()  # Target size and stance per city (1.47).
+        self._cap_focus: dict[int, str] = {}  # City -> yield favored at a cap (issue 215).
+        self._cap_since: dict[int, int] = {}  # City -> turn that focus was set (issue 356).
+        self._cap_tried: dict[int, int] = {}  # City -> last turn a focus call was made for it.
         self._tiles: dict[int, CityTiles] = {}  # Food of each city's tiles (`city_tiles.py`).
         self._tiles_age = REFRESH_TURNS  # Turns since the last read.
+        self._replace_tries = 0  # Reads of the game's replacement tables tried.
+        self._replace_done = False
         self._tiles_seen: dict[int, tuple[int, bool]] = {}  # (pop, starving) at the last read.
         self.planner = Planner(
             emit=self._emit
         )  # Chained tile buys. Its `book` is the gold policy's saving list.
         self.expansion = expansion if expansion is not None else ExpansionState()
+        # Issue 375: best Holy Site adjacency per city, read once from the district advisor.
+        self._holy_adjacency: dict[int, tuple[int, int]] = {}  # City -> (turn read, adjacency).
+        self._holy_turn = 0
 
     async def run(self, game: ProductionGame) -> None:
         unfinished = await self.assign(game)
@@ -1472,13 +1909,24 @@ class CityProductionPolicy:
         )
         self.expansion.target_cities = self.weights.target_cities
         growth = self.growth.update(cities, empire, self.weights.target_cities, tiles=self._tiles)
-        return replace(
+        context = replace(
             context,
             sites_ok=self.expansion.sites_ok(empire.turn),
             held_settlers=self.expansion.held_settlers,
             scouts_built=self.scouts_built,
             growth=growth,
         )
+        context = camp_demand_gate(context, self.weights)
+        if self.weights.wonder_races:
+            # Issue 328: the race inputs are read only when the setting is on. The difficulty
+            # comes from the overview `build_empire` already holds. Rival progress per wonder is
+            # not exposed by the game's reads, so it stays empty (a wonder built elsewhere is
+            # already gone from the game's production list).
+            rivals, source = rivals_from_rankings(self.rankings)
+            context = replace(
+                context, difficulty=empire.difficulty, rivals=rivals, rivals_source=source
+            )
+        return context
 
     async def assign(self, game: ProductionGame) -> list[str]:
         """Choose for each idle city, and return the names of any left without a choice.
@@ -1488,8 +1936,10 @@ class CityProductionPolicy:
         already building a defender or walls is left alone, so a switch never repeats.
         """
         cities = await _read_cities(game)
+        await self._read_replacements(game)
         await self._read_tiles(game, cities)
         await self._feed_starving(game, cities)
+        await self._focus_at_caps(game, cities)
         marked = self.defence.threatened_ids if self.defence is not None else frozenset()
         short = self.defence.short_ids if self.defence is not None else None
         self._log_pillaged(cities)
@@ -1599,7 +2049,7 @@ class CityProductionPolicy:
                 game,
                 city,
                 options,
-                context,
+                await self._with_holy_site(game, city, options, context),
                 self.weights,
                 memory=self.refusals,
                 emit=self._emit,
@@ -1615,6 +2065,60 @@ class CityProductionPolicy:
                     context = replace(context, scouts_built=self.scouts_built)
                 self._note(city, f"production: chose {picked.item}")
         return unfinished
+
+    async def _with_holy_site(
+        self,
+        game: ProductionGame,
+        city: City,
+        options: list[ProductionChoice],
+        context: ProductionContext,
+    ) -> ProductionContext:
+        """Issue 375: add this city's best Holy Site adjacency to the context.
+
+        Read from the district advisor only for a city offered a Holy Site while none exists, and
+        kept per city and read again after `holy_site_reread_turns`. A turn that goes back (a
+        loaded save) clears it.
+        """
+        if context.turn < self._holy_turn:
+            self._holy_adjacency.clear()
+        self._holy_turn = context.turn
+        if self.weights.holy_site_appetite <= 0 or any(
+            _base_district(d) == "HOLY_SITE" for d in context.districts
+        ):
+            return context
+        offered = next(
+            (
+                o
+                for o in options
+                if o.category == "DISTRICT" and _base_district(o.item) == "HOLY_SITE"
+            ),
+            None,
+        )
+        if offered is None:
+            return context
+        cached = self._holy_adjacency.get(city.city_id)
+        if cached is None or context.turn - cached[0] >= self.weights.holy_site_reread_turns:
+            try:
+                placements = await game.get_district_advisor(city.city_id, offered.item)
+            except ConnectionError:
+                raise
+            except Exception:
+                log.exception("Reading the Holy Site placement failed")
+                return context
+            if not isinstance(placements, list):
+                return context  # Not cached: the advisor may answer next turn.
+            best = max((p.total_adjacency for p in placements), default=0)
+            self._holy_adjacency[city.city_id] = (context.turn, best)
+            seen = replace(context, holy_site_adjacency=best)
+            log.info(
+                "%s: best Holy Site adjacency %d, Holy Site scores %.1f (safe %s, prophet %s)",
+                city.name,
+                best,
+                score(offered, city, seen, self.weights),
+                holy_site_safe(city, context),
+                context.prophet_coming,
+            )
+        return replace(context, holy_site_adjacency=self._holy_adjacency[city.city_id][1])
 
     def _log_pillaged(self, cities: list[City]) -> None:
         """Log what is pillaged in each city when it changes, and each item repaired."""
@@ -1676,6 +2180,30 @@ class CityProductionPolicy:
         if self.defence is not None and self.defence.any:
             return 0
         return int(empire.gold) - reserve_for(empire.num_cities, empire.gold_per_turn)
+
+    async def _read_replacements(self, game: ProductionGame) -> None:
+        """Read the game's unique replacements once per game and merge them over the hand tables
+        (issue 354). A failed read is retried up to `READ_TRIES` times, then the hand tables
+        stand."""
+        execute = getattr(game, "execute_lua", None)
+        if self._replace_done or execute is None or self._replace_tries >= READ_TRIES:
+            return
+        self._replace_tries += 1
+        try:
+            read = await read_replacements(game)
+        except ConnectionError:
+            raise
+        except Exception as err:
+            log.warning("Replacement read failed, keeping the hand tables: %s", err)
+            return
+        apply_replacements(read)
+        self._replace_done = True
+        log.info(
+            "Replacements read from the game: %d buildings, %d districts, %d units",
+            len(read.buildings),
+            len(read.districts),
+            len(read.units),
+        )
 
     async def _read_tiles(self, game: ProductionGame, cities: list[City]) -> None:
         """Refresh the per-city tile foods: every `REFRESH_TURNS`, or when a city's size changed or
@@ -1743,6 +2271,76 @@ class CityProductionPolicy:
             else:
                 self._food_focus.discard(city.city_id)
                 self._reset.add(city.city_id)
+
+    async def _focus_at_caps(self, game: ProductionGame, cities: list[City]) -> None:
+        """Issue 215: at a housing or amenity cap, favor a non-food yield; undo it below the cap.
+
+        Off unless `GrowthWeights.cap_focus`. One `set_city_focus` call per change. A city the
+        starvation rule focused is left to it. A failed call is tried again next turn.
+        """
+        w = self.growth.weights
+        if w.settler_note:
+            for city in cities:
+                note = settler_delay_note(city)
+                if note:
+                    log.info("growth %s", note)
+        if not w.cap_focus:
+            return
+        empire = None
+        weights = {
+            "science": self.weights.science,
+            "culture": self.weights.culture,
+            "gold": self.weights.gold,
+        }
+        for city in cities:
+            if city.city_id in self._food_focus or is_starving(city):
+                self._cap_focus.pop(city.city_id, None)  # The food rule owns the focus now.
+                self._cap_since.pop(city.city_id, None)
+                continue
+            held = self._cap_focus.get(city.city_id)
+            if held is None and not at_housing_cap(city):
+                continue  # Nothing held and not capped: the usual turn costs no read.
+            if empire is None:
+                empire = await _read_empire(game)  # One read a turn, only while a city is capped.
+            if self._cap_tried.get(city.city_id) == empire.turn:
+                continue  # One focus call per city per turn.
+            verdict = decide_cap_focus(city, empire, enabled=True, weights=weights)
+            keep = verdict.focus
+            if keep is not None:
+                keep = hold_cap_focus(
+                    held,
+                    empire.turn - self._cap_since.get(city.city_id, empire.turn),
+                    yield_needs(city, empire, weights),
+                    margin=w.cap_margin,
+                    min_hold=w.cap_min_hold,
+                )
+            if keep is not None and keep != held:
+                focus = keep  # New cap, or a clearly more needed yield after the hold.
+            elif verdict.focus is None and held is not None:
+                focus = "default"
+            else:
+                continue
+            self._cap_tried[city.city_id] = empire.turn
+            try:
+                result = await game.set_city_focus(city.city_id, focus)
+            except Exception as err:  # A focus is a nicety. It must never stop production.
+                log.warning("%s: set_city_focus %s failed: %s", city.name, focus, err)
+                continue
+            if _failed(str(result)):
+                log.info("%s: set_city_focus %s refused: %s", city.name, focus, str(result)[:120])
+                continue
+            log.info(
+                "growth %s",
+                verdict.reason
+                if focus != "default"
+                else f"{city.name}: below its caps again ({verdict.reason}): focus default",
+            )
+            if focus == "default":
+                self._cap_focus.pop(city.city_id, None)
+                self._cap_since.pop(city.city_id, None)
+            else:
+                self._cap_focus[city.city_id] = focus
+                self._cap_since[city.city_id] = empire.turn
 
     def _note(self, city: City, text: str) -> None:
         if self.defence is not None:

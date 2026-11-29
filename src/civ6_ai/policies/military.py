@@ -50,17 +50,17 @@ import json
 import logging
 import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, Protocol
 
 from civ6_ai.blockers import Blocker, BlockerType, action_succeeded, move_succeeded
+from civ6_ai.movement import Movement, MovementSettings, Trip, straight_line
 from civ6_ai.policies.game_data import COMBAT_UNITS
 from civ6_ai.policies.settling import (
     _SEA_UNITS,
     SCOUT,
-    hex_line,
     neighbours,
     spare_garrison_tiles,
     units_reserved_for_settling,
@@ -72,6 +72,13 @@ from civ6_ai.state import read_units as _read_units
 from civ6_ai.state.fog import BARBARIAN_ID
 from civ6_ai.state.models import Target
 from civ6_ai.state.reader import STANDARD_MAP_WIDTH, hex_distance
+from civ6_ai.unit_roles import log_unit_roles, record_camp_force
+
+# Orders that hold a city: a unit given one is that city's this turn, not the camp force's.
+CITY_ROLES = frozenset({"cover", "garrison", "heal", "retreat", "flee", "swap"})
+
+# The `movement_trip` kinds the military policy logs (#399).
+TRIP_KINDS = ("muster", "stage", "camp", "recapture", "probe", "recon", "garrison", "hunt")
 
 # Our civilians that an enemy may take (issue 280).
 _CAPTURE_KINDS = ("UNIT_SETTLER", "UNIT_TRADER")  # Ones whose vanishing may be a capture.
@@ -223,8 +230,17 @@ class MilitarySettings:
     # A force gathers this close to a camp before any unit goes in, so the first to arrive
     # does not meet the guards alone (the units of a far camp arrive on different turns).
     camp_muster_radius: int = 4
+    # Issue 399 (slice 3): a unit counts as rallied inside this WALKING cost of the camp (flat
+    # ground: the same as `camp_muster_radius` tiles), not inside a hex ring, so a unit across a
+    # bay from the camp is not "at" it. Without a terrain store the hex ring is used.
+    camp_muster_walk: float = 4.0
+    # A walk costing more than this many times the hex distance is a detour (round a bay or a
+    # ridge), and a reach counts it at its cost. Hills and forest (2 a tile) are not a detour.
+    walk_detour_factor: float = 2.0
     muster_bad_turns: int = 10  # A muster tile the game refused is not tried again for this long.
-    camp_reach: int = 14  # How far a unit is called from to a camp (idle units sat 8-14 off).
+    # How far a unit is called from to a camp (idle units sat 8-14 off), in walking cost (hex
+    # distance without a terrain store), so a unit across water with a long way round is not one.
+    camp_reach: int = 14
     # Run 15 practice save: a camp 8 tiles off sent raiders for 30 turns while twelve spare units
     # sat at home, because a camp is only known once a unit has seen it. With spare units idle and
     # no known camp, a small party walks to where barbarians were last seen, and what it sees is
@@ -238,6 +254,54 @@ class MilitarySettings:
     camp_mission_turns: int = 6  # A unit sent at a camp keeps to it this long after the last order.
     camp_defender_radius: int = 2  # Barbarians this close to a camp defend it.
     camp_min_units: int = 2
+    # Issue 380 (STD_T1_04, T48-52): the plan judged the whole force and each unit then walked in
+    # alone, past barbarians it had just rated as losing fights, until it was surrounded. An
+    # advance step is scored, not forbidden (the owner: an absolute rule would stifle edge cases):
+    # gain minus risk minus a penalty for going in short of the force, taken when it is at least
+    # `camp_step_min_net`. The defaults make the lone Warrior's walk lose (two neighbours that
+    # deal ~0.55 of its health each, nothing within 2) and let a step that sets up a combined
+    # attack, or a cheap unit screening a settler, win.
+    camp_group_radius: int = 2  # Units this close, or inside the muster ring too, go in together.
+    # Hostile units that can hit the stop tile next turn are risk: a melee unit from its moves
+    # plus 1 for the attack, a ranged one from its moves plus its range. With a terrain store the
+    # tiles are costed by terrain; without, these hex distances (a barbarian Warrior has 2 moves).
+    # With no terrain store these hex distances stand in for the service's `threat_reach`.
+    camp_step_reach: int = 3
+    camp_ranged_reach: int = 4
+    camp_hostile_moves: float = 2.0  # Moves per turn assumed for a hostile unit (to the service).
+    camp_hostile_range: int = 2  # Range assumed for a hostile ranged unit.
+    camp_step_min_net: float = 0.0
+    camp_risk_weight: float = 5.0  # Per unit's whole health expected to be lost to the hostiles.
+    # Walking on past hostiles that can hit it next turn is the riskiest option: nobody covers its
+    # back and it is not dug in, so its risk is this many times a fighter's or a holder's.
+    camp_advance_risk_factor: float = 2.0
+    camp_group_weight: float = 3.0  # Penalty for a force fully short of `needed` (scaled by gap).
+    camp_progress_gain: float = 1.0  # Per tile closer to the camp.
+    camp_setup_gain: float = 2.0  # Ends beside the camp with the whole force near.
+    camp_finish_gain: float = 1.5  # A hostile in reach it would surely kill.
+    camp_screen_gain: float = 2.0  # A friendly civilian beside the tile that the unit covers.
+    camp_cover_gain: float = 0.5  # Per friendly soldier beside the tile (two at most).
+    camp_escape_gain: float = 3.0  # Per unit of exposure the stop tile has less than here.
+    # Fighting is one more option on the same scale (the owner: the Warrior walked toward the camp
+    # past hostiles beside it instead of fighting or falling back). Attack: gain for the share of
+    # the target's health dealt, for a sure kill, and a credit for the damage that unit would
+    # deal to us anyway if left alone (a fight it cannot avoid is better taken on our terms).
+    camp_attack_gain: float = 4.0
+    camp_kill_gain: float = 2.0
+    # Which target (issue 380, owner): other hits that land before it acts (a city-state unit
+    # beside it, our units with attacks left, a city's strike) raise a target's value by the share
+    # of its remaining health they take, and a kill they make possible is worth this much.
+    camp_followup_gain: float = 2.0
+    camp_followup_kill_gain: float = 1.0
+    camp_unavoidable_credit: float = 2.0
+    # Issue 408: a settler of ours taken and held by a soldier next to our units. The captor is
+    # weighed like any target (`score_target`) plus `retake_gain`, the worth of getting the
+    # civilian back, and attacked when the total reaches `retake_min_score` and a high roll
+    # leaves the attacker `retake_min_hp_after` of its health (a looser floor than a plain
+    # attack's: a settler costs about a city). Seen live (STD_T1_03 T23): never tried.
+    retake_gain: float = 4.0
+    retake_min_score: float = 1.0
+    retake_min_hp_after: float = 0.2
     max_camp_turns: int = 8  # Turns spent assaulting one camp before it is set aside.
     camp_travel_turns: int = 20  # Turns a force may take to reach the muster point first.
     camp_retry_turns: int = 30
@@ -519,6 +583,213 @@ def remembered_defenders(
     return kept, list(best[1])
 
 
+def camp_group_near(
+    unit: Unit,
+    force: Iterable[Unit],
+    position: Callable[[Unit], tuple[int, int]],
+    camp: tuple[int, int],
+    radius: int,
+    muster: int,
+    width: int | None,
+    walk: Callable[[Unit, tuple[int, int]], float | None] | None = None,
+    rallied: Callable[[Unit], bool] | None = None,
+) -> list[Unit]:
+    """The units of the force that go in with `unit` (issue 380), itself included.
+
+    Those within `radius` of it, and, while it is inside the muster ring, those inside it too
+    and within twice the radius (live STD_T1_04: a lead unit's mates on the far side of the ring,
+    6 tiles off, made it "together" and it went in alone).
+
+    Issue 399: with `walk` (walking cost from the unit to a tile, None when it cannot walk there)
+    and `rallied` (inside the muster ring by the walk), closeness is by the walk, so a unit two
+    tiles off across water but a long way round is not near. Without them, hex distance.
+    """
+    here = position(unit)
+    ringed = rallied(unit) if rallied else hex_distance(*here, *camp, width) <= muster
+    near = [unit]
+    for other in force:
+        if other.unit_id == unit.unit_id:
+            continue
+        spot = position(other)
+        if walk is not None:
+            cost = walk(unit, spot)
+            gap = float("inf") if cost is None else cost
+        else:
+            gap = hex_distance(*here, *spot, width)
+        in_ring = (
+            rallied(other) if rallied is not None else hex_distance(*spot, *camp, width) <= muster
+        )
+        if gap <= radius or (ringed and gap <= 2 * radius and in_ring):
+            near.append(other)
+    return near
+
+
+@dataclass(frozen=True)
+class StepScore:
+    """A camp advance step weighed (issue 380): taken when `net` is at least the minimum."""
+
+    risk: float
+    penalty: float
+    gain: float
+    net: float
+    exposure: float  # Expected damage from hostiles in reach, as a share of the unit's health.
+    gap: float  # How far the force near is under the need, 0 (enough) to 1 (none).
+
+
+def incoming_damage(unit: Unit, hostile: Threat) -> float:
+    """Expected damage `hostile` deals to `unit` if it attacks it (it shoots when it has a ranged
+    attack, and our melee strength defends), not the retaliation we would take attacking it."""
+    attack = max(hostile.combat_strength, hostile.ranged_strength)
+    if attack <= 0:
+        return 0.0
+    return expected_damage(attack, unit.combat_strength or unit.ranged_strength or attack)
+
+
+def step_exposure(
+    unit: Unit,
+    tile: tuple[int, int],
+    hostiles: Iterable[Threat],
+    weights: MilitaryWeights,
+    width: int | None,
+    reach: int,
+    ranged_reach: int = 4,
+    reach_tiles: "Callable[[Threat], set[tuple[int, int]] | None] | None" = None,
+) -> tuple[float, bool]:
+    """Expected damage over the unit's health from hostiles within `reach` of `tile` attacking it
+    next turn, and whether the unit would surely kill one of them (the outgoing estimate behind
+    the attack skips, "deals 23, takes 25", kept apart: a ranged unit takes nothing back from a
+    melee unit it shoots, but that unit still attacks it)."""
+    taken = 0.0
+    kills = False
+    for h in hostiles:
+        gap = hex_distance(h.x, h.y, *tile, width)
+        # Two separate questions: can it hit this tile (its reach), and can we hit it from here
+        # (ours: beside it, or a ranged unit's range).
+        tiles = reach_tiles(h) if reach_tiles is not None else None
+        if tiles is not None:
+            hits = tile in tiles
+        else:
+            hits = gap <= (ranged_reach if h.ranged_strength > 0 else reach)
+        if hits:
+            taken += incoming_damage(unit, h)
+        if gap <= (min(ranged_reach, 2) if unit.ranged_strength > 0 else 1) and not kills:
+            odds = assess_attack(unit, Target(h.unit_type, h.x, h.y, h.hp), h, weights, None, width)
+            kills = odds is not None and odds.sure_kill
+    return taken / max(unit.hp, 1), kills
+
+
+@dataclass(frozen=True)
+class TargetScore:
+    """One attack on one target, weighed (issue 380). Every part is logged."""
+
+    damage: float  # Share of its remaining health we deal, by its defence against our attack.
+    kill: float  # A sure kill alone, or one the follow-up hits make.
+    follow: float  # Share of what is left that the follow-up hits take.
+    threat: float  # The damage it would deal us next turn, which removing it spares.
+    retaliation: float  # Damage we take back attacking it (none for a ranged unit against melee).
+    total: float
+
+
+def score_target(
+    unit: Unit,
+    target: Threat,
+    hp: float,
+    odds: AttackOdds,
+    followup: float,
+    settings: "MilitarySettings",
+) -> TargetScore:
+    """Value of `unit` attacking `target` (remaining health `hp`) on one scale, from `odds` (the
+    existing estimate) and `followup`, the expected damage other hits deal it before it acts."""
+    s = settings
+    own = max(unit.hp, 1)
+    damage = s.camp_attack_gain * min(odds.dealt, hp) / max(hp, 1)
+    left = max(hp - odds.dealt, 0.0)
+    follow = s.camp_followup_gain * min(1.0, followup / left) if left > 0 else 0.0
+    kill = s.camp_kill_gain if odds.sure_kill else 0.0
+    v = s.weights.damage_variance
+    if not odds.sure_kill and odds.dealt + followup * (1 - v) >= hp:
+        kill = s.camp_followup_kill_gain
+    threat = s.camp_unavoidable_credit * incoming_damage(unit, target) / own
+    retaliation = s.camp_risk_weight * odds.taken / own
+    return TargetScore(
+        damage, kill, follow, threat, retaliation, damage + kill + follow + threat - retaliation
+    )
+
+
+def retake_score(
+    unit: Unit,
+    captor: Threat,
+    hp: float,
+    odds: AttackOdds,
+    followup: float,
+    settings: "MilitarySettings",
+) -> tuple[TargetScore, float, bool]:
+    """Weigh attacking the soldier that holds a civilian of ours (issue 408), as (the target
+    score, the total with the retake gain, go). `go` needs the total at `retake_min_score` and a
+    bad roll to leave the attacker `retake_min_hp_after` of its health."""
+    s = settings
+    base = score_target(unit, captor, hp, odds, followup, s)
+    total = base.total + s.retake_gain
+    safe = odds.hp_after >= s.retake_min_hp_after * unit.max_hp
+    return base, total, total >= s.retake_min_score and safe
+
+
+def camp_step_score(
+    unit: Unit,
+    here: tuple[int, int],
+    tile: tuple[int, int],
+    camp: tuple[int, int],
+    hostiles: Iterable[Threat],
+    friends: Iterable[Unit],
+    position: Callable[[Unit], tuple[int, int]],
+    gap: float,
+    settings: "MilitarySettings",
+    advancing: bool = True,
+    reach_tiles: "Callable[[Threat], set[tuple[int, int]] | None] | None" = None,
+    walk_cost: Mapping[tuple[int, int], float] | None = None,
+) -> StepScore:
+    """Weigh stepping to `tile`: gain (progress to the camp, a combined attack set up, a sure
+    kill, screening a civilian, cover from friends, escaping a worse tile) against the risk
+    (expected damage from hostiles that can reach it) and the penalty for a force short of
+    `needed` (`gap`, 0 to 1). All weights are in `MilitarySettings`.
+
+    Issue 399: with `walk_cost` (walking cost to the camp from each tile) progress is the walking
+    cost saved, not the hex distance, so a step along the land route round a bay is progress even
+    where it is no nearer the camp as the crow flies."""
+    s = settings
+    width = s.map_width
+    hostiles = list(hostiles)
+    exposure, kills = step_exposure(
+        unit, tile, hostiles, s.weights, width, s.camp_step_reach, s.camp_ranged_reach, reach_tiles
+    )
+    here_exposure, _ = step_exposure(
+        unit, here, hostiles, s.weights, width, s.camp_step_reach, s.camp_ranged_reach, reach_tiles
+    )
+    # Progress counts in full only with the force: alone it is a reason to wait, not to go on.
+    if walk_cost is not None and here in walk_cost and tile in walk_cost:
+        closer = walk_cost[here] - walk_cost[tile]
+    else:
+        closer = hex_distance(*here, *camp, width) - hex_distance(*tile, *camp, width)
+    gain = s.camp_progress_gain * (1.0 - gap) * max(0.0, closer) if advancing else 0.0
+    if advancing and hex_distance(*tile, *camp, width) <= 1 and gap <= 0:
+        gain += s.camp_setup_gain
+    if kills:
+        gain += s.camp_finish_gain
+    beside = [
+        f
+        for f in friends
+        if f.unit_id != unit.unit_id and hex_distance(*position(f), *tile, width) <= 1
+    ]
+    soldiers = [f for f in beside if f.combat_strength > 0 or f.ranged_strength > 0]
+    if exposure > 0 and len(soldiers) < len(beside):
+        gain += s.camp_screen_gain
+    gain += s.camp_cover_gain * min(len(soldiers), 2)
+    gain += s.camp_escape_gain * max(0.0, here_exposure - exposure)
+    risk = s.camp_risk_weight * exposure * (s.camp_advance_risk_factor if advancing else 1.0)
+    penalty = s.camp_group_weight * gap
+    return StepScore(risk, penalty, gain, gain - risk - penalty, exposure, gap)
+
+
 def camp_matchup(
     unit_type: str,
     defender: float,
@@ -661,6 +932,9 @@ class _Turn:
     camp_scanned: bool = False
     placed: dict[int, tuple[int, int]] = field(default_factory=dict)  # Where a unit moved to.
     blocked: set[tuple[int, int]] = field(default_factory=set)  # Tiles the game said are full.
+    # Issue 399: the city role (cover, garrison, ...) that ordered a unit this turn. One role per
+    # unit per turn: such a unit is not counted into the camp force the same turn.
+    roles: dict[int, str] = field(default_factory=dict)
     en_route: dict[int, int] = field(default_factory=dict)  # City id to cover units still walking.
     spare_orders: int = 0
     # What the threat map changed this turn (issue 238), for the offense line and the slice
@@ -676,6 +950,13 @@ class _Turn:
     barb_before: set[tuple[int, int]] = field(default_factory=set)
     # Per target, the best attack turned down: its odds, the unit and the reason.
     rejected: dict[tuple[int, int], tuple[AttackOdds, Unit, str]] = field(default_factory=dict)
+    # Friendly units (city-state soldiers, at war with the barbarians) that hit a target before it
+    # acts. The threat scan lists only units at war with us, so nothing fills this yet (issue 380).
+    helpers: list[Threat] = field(default_factory=list)
+    # Issue 416: the units `_clear_camp` counted into the camp force, and for each other unit of
+    # `mine` why not. None until that stage has made its list.
+    camp_counted: set[int] | None = None
+    camp_left: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -687,6 +968,13 @@ class MilitaryPolicy:
     decisions: list[MilitaryDecision] = field(default_factory=list)
     # Per unit, kept across turns and pruned each turn against the units that still exist.
     _resting: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
+    # Kills made so far, for the boost judgement (#344): by the killer's unit type without its
+    # `UNIT_` prefix (`SLINGER`), plus `BARBARIAN` for barbarian units and `BARBARIAN_OUTPOST`
+    # for camps we cleared. Each tile's kill is counted once per turn.
+    kills: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _kills_counted: set[tuple[int, tuple[int, int]]] = field(
+        default_factory=set, init=False, repr=False
+    )
     # Units sent exploring, with where each stood when last seen. One that has not moved since is
     # done (the game's explorer stops when nothing is left to find) and is free to be used again.
     _explorers: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
@@ -710,11 +998,20 @@ class MilitaryPolicy:
     _recon_started: int = field(default=-99, init=False, repr=False)
     # The shared threat map (issue 238), set by the bot's wiring; camps come from it too.
     threat_map: Any = field(default=None, init=False, repr=False)
+    # The terrain store (issue 370), set by the bot's wiring. Without it every tile counts as
+    # passable, which is the old behaviour. Fallback, swap and approach tiles skip water and
+    # mountains the store knows; a tile it has not read stays a candidate.
+    terrain: Any = field(default=None, init=False, repr=False)
     _released: int = field(default=0, init=False, repr=False)
     # Camps marched on that have gone, reported once each on the next offense line.
     _camps_gone: int = field(default=0, init=False, repr=False)
     _gone_noted: set[tuple[int, int]] = field(default_factory=set, init=False, repr=False)
     _muster_bad: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
+    _reach_cache: dict[Any, Any] = field(default_factory=dict, init=False, repr=False)
+    # The shared movement service (#399): walking turns, next steps, threat reach and trip log.
+    # Built from `terrain` when none is given (tests, no bot).
+    movement: Movement | None = field(default=None, repr=False)
+    _own_movement: Movement | None = field(default=None, init=False, repr=False)
     _mission: dict[int, tuple[tuple[int, int], int]] = field(
         default_factory=dict, init=False, repr=False
     )  # Unit id to the camp it was sent at and the turn.
@@ -753,6 +1050,10 @@ class MilitaryPolicy:
     # Issue 293: the last reason no probe was sent (logged on change), and the unit walking out.
     _probe_why: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
     _probe_unit: int | None = field(default=None, init=False, repr=False)
+    # Issue 416: the combat units the last `military_roles` line listed, to name the ones now gone.
+    _roles_seen: dict[int, tuple[str, int, int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def blocker_policies(self) -> Mapping[str, Any]:
         """Policies to pass to `BlockerResolver`, which takes over the promotion blocker."""
@@ -768,9 +1069,23 @@ class MilitaryPolicy:
         turn = (await game.get_game_overview()).turn
         units = await _read_units(game, s.map_width)
         self._forget(units, turn)
+        self._trips_observe(units, turn)
         await self._spend_promotions(game, units, turn)
         mine = [u for u in units if is_land_military(u)]
         if not mine:
+            # No land military unit: the line still says what the other combat units are, and
+            # which ones were lost since the last one (issue 416).
+            try:  # `get_cities` is a shared read: the turn's handlers have read it already.
+                cities = await _read_cities(game, s.map_width)
+            except ConnectionError:
+                raise
+            except Exception:
+                log.warning("Role line: could not read the cities", exc_info=True)
+                cities = ()
+            reserved = units_reserved_for_settling(
+                units, [(c.x, c.y) for c in cities], map_width=s.map_width
+            )  # Scouts stay settling's, as with land units present.
+            log_unit_roles(self, _Turn(turn, tuple(units), cities, (), [], reserved))
             return
         cities = await _read_cities(game, s.map_width)
         threats = await _read_threats(game)
@@ -804,6 +1119,7 @@ class MilitaryPolicy:
         await self._idle(game, t)
         self._publish_defence(t)
         self._log_offense(t)
+        log_unit_roles(self, t)  # Issue 416: one role per combat unit, with the reason.
 
     @staticmethod
     def _count_defenders(t: _Turn) -> None:
@@ -815,6 +1131,185 @@ class MilitaryPolicy:
                 t.at_city[u.x, u.y] = t.at_city.get((u.x, u.y), 0) + 1
 
     # ----- stacks (issue 266) -----
+
+    # ----- the movement service (#399) -----
+
+    def _store(self) -> Any:
+        """The terrain store when it has read anything, else None (callers use hex distance)."""
+        terrain = self.terrain or getattr(self.threat_map, "terrain", None)
+        known = getattr(terrain, "__len__", None)  # A bare step-cost stub knows no walk.
+        return terrain if known is not None and len(terrain) else None
+
+    def _mv(self) -> Movement | None:
+        """The movement service, or None while no terrain is known (hex distances stand in)."""
+        if self._store() is None:
+            return None
+        if self.movement is not None and self.movement.terrain is not None:
+            return self.movement
+        store = self._store()
+        if self._own_movement is None or self._own_movement.terrain is not store:
+            self._own_movement = Movement(
+                store, self.threat_map, MovementSettings(map_width=self.settings.map_width)
+            )
+        return self._own_movement
+
+    def _walk_cost(self, here: tuple[int, int], goal: tuple[int, int]) -> float:
+        """How far `here` is from `goal` for a reach in tiles: the hex distance, unless the walk
+        is a real detour round water or a ridge (its terrain cost over `walk_detour_factor` times
+        the hex distance), when it is that cost. inf where there is no walk. Hills and forest cost
+        two a tile but are no detour: counting them in tiles of cost left a spare unit three tiles
+        from a threatened capital out of its reach (live STD_T1_03). Hex distance with no store."""
+        far = hex_distance(*here, *goal, self.settings.map_width)
+        mv = self._mv()
+        field_ = mv.cost_field(goal) if mv is not None else None
+        if field_ is None:
+            return float(far)
+        cost = field_.get(here, float("inf"))
+        return float(far) if cost <= self.settings.walk_detour_factor * far else cost
+
+    def _walk_turns(self, unit: Unit, goal: tuple[int, int], here: tuple[int, int]) -> int:
+        """Turns for the unit to walk from `here` to `goal`; the hex estimate with no walk."""
+        mv = self._mv()
+        moves = max(1.0, unit.max_moves)
+        if mv is not None:
+            got = mv.walk_turns(here, goal, moves)
+            if got is not None:
+                return got
+        return -(-hex_distance(*here, *goal, self.settings.map_width) // int(moves))
+
+    def _hostile_reach(self, t: _Turn) -> "Callable[[Threat], set[tuple[int, int]] | None]":
+        """For each hostile, the tiles it can attack next turn (the service's `threat_reach`: its
+        moves by terrain cost, then one more tile for a melee attack or its range for a shot).
+        None when no terrain is known, so the caller uses hex distances."""
+        s = self.settings
+        mv = self._mv()
+        cache = self._reach_cache
+        if cache.get("turn") != t.turn:
+            cache.clear()
+            cache["turn"] = t.turn
+
+        def tiles(h: Threat) -> set[tuple[int, int]] | None:
+            if mv is None:
+                return None
+            key = (h.x, h.y, h.ranged_strength > 0)
+            if key not in cache:
+                shot = s.camp_hostile_range if h.ranged_strength > 0 else 1
+                cache[key] = mv.threat_reach((h.x, h.y), s.camp_hostile_moves, shot)
+            return cache[key]
+
+        return tiles
+
+    def _step_tile(
+        self,
+        unit: Unit,
+        here: tuple[int, int],
+        goal: tuple[int, int],
+        avoid: Iterable[tuple[int, int]] = (),
+        occupied: Iterable[tuple[int, int]] = (),
+        trip: Trip | None = None,
+        turn: int = 0,
+    ) -> tuple[int, int]:
+        """Where the unit ends this turn walking to `goal`: the farthest tile along the cheapest
+        walk that its moves reach (hills and forest use up moves), around `avoid` and the tiles the
+        trip was refused; the straight line only with no terrain known. `here` when the walk
+        cannot advance (every way is refused, held or held by a hostile)."""
+        if here == goal:
+            return goal
+        mv = self._mv()
+        if mv is not None:
+            found = mv.next_step(here, goal, unit.moves, avoid, trip, turn, occupied)
+            return here if found is None else found
+        line = straight_line(*here, *goal, self.settings.map_width)[1:]
+        return line[min(max(1, int(unit.moves)), len(line)) - 1] if line else goal
+
+    def _march_tiles(
+        self, unit: Unit, here: tuple[int, int], goal: tuple[int, int]
+    ) -> list[tuple[int, int]]:
+        """The tiles of the walk to `goal` that this turn's moves reach, in order, start left out
+        (the straight line's first `moves` tiles with no terrain store)."""
+        mv = self._mv()
+        if mv is None:
+            line = straight_line(*here, *goal, self.settings.map_width)[1:]
+            return line[: max(1, int(unit.moves))]
+        reach = mv.turn_field(here, max(1.0, unit.moves)) or {}
+        route = mv.route_tiles(here, goal)[1:]
+        return [p for p in route[: max(1, int(unit.moves))] if reach.get(p) == 1]
+
+    # ----- trips (#399) -----
+
+    def _trip(
+        self, t: _Turn, unit: Unit, kind: str, goal: tuple[int, int], here: tuple[int, int]
+    ) -> Trip | None:
+        """Open (or carry on) the unit's trip to `goal`, so its estimate is judged against what
+        happened (`scripts/trip_report.py`). One to the same goal and kind goes on."""
+        walker = self._mv()
+        service = walker or self.movement
+        if service is None or here == goal:
+            return None
+        if walker is not None:
+            estimate, basis = walker.estimate(here, goal, max(1.0, unit.max_moves))
+        else:
+            estimate, basis = self._walk_turns(unit, goal, here), "hex"
+        before = service.trips.trip(unit.unit_id)
+        kept = dict(before.refused) if before is not None and before.goal != goal else {}
+        trip = service.trips.start(unit.unit_id, kind, here, goal, t.turn, estimate, basis)
+        for tile, why in kept.items():  # A tile the game refused stays refused for this unit.
+            trip.refused.setdefault(tile, why)
+        return trip
+
+    def _trip_result(
+        self,
+        t: _Turn,
+        unit: Unit,
+        goal: tuple[int, int],
+        result: str | None,
+        at: tuple[int, int] | None = None,
+    ) -> None:
+        """Close the trip when the move got there; keep a refused tile for the rest of the trip
+        (a full tile only for this turn) so it is not sent again."""
+        mv = self._mv() or self.movement
+        if mv is None:
+            return
+        trip = mv.trips.trip(unit.unit_id)
+        if trip is None:
+            return
+        if at is not None:
+            if at == trip.goal:
+                mv.trips.arrived(unit.unit_id, t.turn)
+            return
+        if result is not None:
+            reason = "stacking" if "STACKING_CONFLICT" in result else "refused"
+            mv.trips.refuse(unit.unit_id, goal, reason, t.turn)
+
+    def _trip_ring(self, t: _Turn, unit: Unit) -> None:
+        """A unit inside the muster ring has done its muster walk: it waits where it stands, so
+        the trip to the muster tile closes as arrived rather than timing out (live: 0 of 2 muster
+        trips within one turn, because the units stopped in the ring, short of the exact tile)."""
+        mv = self._mv() or self.movement
+        trip = mv.trips.trip(unit.unit_id) if mv is not None else None
+        if trip is not None and trip.kind == "muster":
+            mv.trips.arrived(unit.unit_id, t.turn)
+
+    def _trips_observe(self, units: Iterable[Unit], turn: int) -> None:
+        """Close the trips of units that stand on their goal or are gone."""
+        mv = self.movement or self._own_movement
+        if mv is None or not mv.trips.trips:
+            return
+        for u in units:
+            if u.unit_id in mv.trips.trips and mv.trips.trips[u.unit_id].kind in TRIP_KINDS:
+                mv.trips.observe(u.unit_id, (u.x, u.y), turn)
+        alive = {u.unit_id for u in units}
+        for kind in TRIP_KINDS:
+            mv.trips.sweep(alive, turn, kind)
+
+    def _passable(self, p: tuple[int, int]) -> bool:
+        """Whether a land unit can enter the tile, as far as the terrain store knows (issue 370).
+
+        Water and mountains are refused by the game, so a candidate on one wastes an order and
+        the unit ends the turn where it stood. An unread tile is kept: the game decides.
+        """
+        terrain = self.terrain or getattr(self.threat_map, "terrain", None)
+        return terrain is None or terrain.step_cost(p[0], p[1], naval=False) is not None
 
     def _stack_tiles(self, t: _Turn, unit: Unit) -> list[tuple[int, int]]:
         """Free tiles beside the unit, best first, for the unit to leave a stack for.
@@ -834,6 +1329,7 @@ class MilitaryPolicy:
                     x %= w
                 if (x, y) != here and hex_distance(unit.x, unit.y, x, y, w) == 1:
                     found.add((x, y))
+        found = {p for p in found if self._passable(p)}
         reach = 2 if unit.ranged_strength > 0 else 1
         hostile = [(th.x, th.y) for th in t.threats if th.hostile]
 
@@ -1031,6 +1527,52 @@ class MilitaryPolicy:
             ),
         )
 
+    async def _retake_from_captor(self, game: MilitaryGame, t: _Turn, civ: Any) -> bool:
+        """Attack the soldier on a hostile civilian's tile with the best of our units that can
+        hit it, when `retake_score` says go (issue 408). True if an attack landed; every weighed
+        option is logged with its numbers."""
+        s = self.settings
+        where = (civ.x, civ.y)
+        foe = self._defender_at(t, where)
+        if foe is None or where in t.dead:
+            return False
+        hp = t.target_hp.get(where, foe.hp)
+        best = None
+        for unit in t.mine:
+            if not self._available(t, unit, "attack"):
+                continue
+            target = next((g for g in unit.targets if (g.x, g.y) == where), None)
+            if target is None:
+                continue
+            live = self._live(t, target)
+            odds = assess_attack(unit, live, foe, s.weights, None, s.map_width)
+            if odds is None:
+                continue
+            base, total, go = retake_score(
+                unit, foe, hp, odds, self._followup_damage(t, unit, foe), s
+            )
+            note = {
+                "unit": unit.unit_id,
+                "total": round(total, 2),
+                "target_score": round(base.total, 2),
+                "retake_gain": s.retake_gain,
+                "dealt": round(odds.dealt),
+                "taken": round(odds.taken),
+                "hp_after": round(odds.hp_after),
+                "go": go,
+            }
+            log.info(
+                "military_retake_weigh %s", json.dumps({"turn": t.turn, "at": list(where), **note})
+            )
+            if go and (best is None or total > best[0]):
+                best = (total, unit, odds, live)
+        if best is None:
+            return False
+        _, unit, odds, live = best
+        return await self._strike(
+            game, t, unit, live, odds, f"freeing a {civ.unit} from the soldier holding it"
+        )
+
     async def _recapture(self, game: MilitaryGame, t: _Turn) -> None:
         """Move a combat unit onto a hostile civilian it can reach, to take it back.
 
@@ -1043,10 +1585,11 @@ class MilitaryPolicy:
         s = self.settings
         if not s.recapture or self.threat_map is None:
             return
-        terrain = getattr(self.threat_map, "terrain", None)
         for civ in self._hostile_civilians(t, guarded=True):
             where = (civ.x, civ.y)
             if civ.guarded:
+                if await self._retake_from_captor(game, t, civ):
+                    continue
                 self._skip_recapture(t, civ, "a soldier stands on the tile with it")
                 continue
             if where in t.dead:
@@ -1055,7 +1598,7 @@ class MilitaryPolicy:
             if t.actions >= s.max_actions:
                 self._skip_recapture(t, civ, "the action limit for the turn is used")
                 continue
-            if terrain is not None and terrain.step_cost(civ.x, civ.y, naval=False) is None:
+            if not self._passable((civ.x, civ.y)):
                 self._skip_recapture(t, civ, "the tile is water or impassable (needs embarking)")
                 continue
             strength = self.threat_map.threat_at(civ.x, civ.y, t.turn)
@@ -1121,13 +1664,13 @@ class MilitaryPolicy:
             if marching:
                 # Stop on a tile this turn's walk reaches, and only if it is safe: the target
                 # being safe says nothing of the way there.
-                line = hex_line((unit.x, unit.y), where, s.map_width)
-                reach = min(max(1, int(unit.moves)), len(line))
                 goal = None
                 stop = 0.0
-                for step in reversed(line[:reach]):  # The furthest tile that can be stood on.
-                    if terrain is not None and terrain.step_cost(*step, naval=False) is None:
-                        continue  # Water or a mountain on the straight line.
+                # The furthest tile of the walk this turn's moves reach (water and mountains are
+                # never on it).
+                for step in reversed(self._march_tiles(unit, (unit.x, unit.y), where)):
+                    if not self._passable(step):
+                        continue
                     stop = self.threat_map.threat_at(step[0], step[1], t.turn)
                     goal = step
                     break
@@ -1139,12 +1682,14 @@ class MilitaryPolicy:
                         stop=list(goal) if goal else None, threat=round(stop, 1),
                     )  # fmt: skip
                     continue
+            self._trip(t, unit, "recapture", where, (unit.x, unit.y))
             result = await self._order(t, unit, "recapture", game.move_unit(unit.unit_index, *goal))
             if result is not None and move_succeeded(result):
                 self._leave(t, unit)
                 t.acted.add(unit.unit_id)
                 at = self._reached(result, where)
                 t.placed[unit.unit_id] = at
+                self._trip_result(t, unit, where, None, at)
                 if at == where:
                     self._recaptured += 1
                     note = f"recapture: {civ.owner} {civ.unit} at {where[0]},{where[1]}"
@@ -1152,6 +1697,7 @@ class MilitaryPolicy:
                     note = f"recapture: stopped at {at[0]},{at[1]} short of {where[0]},{where[1]}"
                 self._log(t, unit, "recapture", note, where, result=result)
             else:
+                self._trip_result(t, unit, where, result or "")
                 self._refuse(t, unit, "recapture")
                 self._log(
                     t, unit, "recapture", "recapture: move refused", where, result=result or ""
@@ -1209,11 +1755,36 @@ class MilitaryPolicy:
             "map_use": {**t.map_use, "missions_released": self._released},
             "map_on": self.threat_map is not None,
         }
+        self._count_kills(t, barb_tiles)
         self._released = 0
         self._camps_gone = 0
         self._recaptured = self._captured = 0
         self._camps_ours = 0
         log.info("military_offense %s", json.dumps(line, sort_keys=True))
+
+    def _count_kills(self, t: _Turn, barb_tiles: set[tuple[int, int]]) -> None:
+        """Add this turn's kills to `kills`: the killer's type, and barbarians and camps."""
+        self._kills_counted = {k for k in self._kills_counted if k[0] == t.turn}
+        types = {u.unit_id: u.unit_type.removeprefix("UNIT_") for u in t.units}
+        for where in sorted(t.killed):
+            if (t.turn, where) in self._kills_counted:
+                continue  # Military ran twice this turn, or the tile was counted already.
+            self._kills_counted.add((t.turn, where))
+            if where in barb_tiles:
+                self.kills["BARBARIAN"] = self.kills.get("BARBARIAN", 0) + 1
+            # The last landed attack on the tile made the kill. A city strike has no unit type.
+            hits = [
+                d for d in self.decisions
+                if d.turn == t.turn and d.action == "attack" and d.target == where
+                and "refused" not in d.reason and "refused" not in d.result
+            ]  # fmt: skip
+            killer = types.get(hits[-1].unit_id) if hits else None
+            if killer:
+                self.kills[killer] = self.kills.get(killer, 0) + 1
+        if self._camps_ours:
+            self.kills["BARBARIAN_OUTPOST"] = (
+                self.kills.get("BARBARIAN_OUTPOST", 0) + self._camps_ours
+            )
 
     # ----- bookkeeping -----
 
@@ -1277,6 +1848,8 @@ class MilitaryPolicy:
         decision = MilitaryDecision(
             t.turn, unit.unit_id, unit.x, unit.y, action, reason, target, **extra
         )
+        if action in CITY_ROLES:
+            t.roles.setdefault(unit.unit_id, action)
         self._record(decision)
 
     def _available(self, t: _Turn, unit: Unit, kind: str) -> bool:
@@ -1401,8 +1974,9 @@ class MilitaryPolicy:
             ),
         )
 
-    def _reach(self, city: City) -> int:
-        """How far a spare unit is called from. Further for a city with hostile units at it.
+    def _call_cost(self, city: City) -> int:
+        """How far a spare unit is called from, in walking cost (the hex distance on flat ground
+        and with no terrain store). Further for a city with hostile units at it.
 
         Run 10 and 13: the city under attack stood short for turns while spare units sat just past
         `garrison_reach`. A city with a hostile unit within the threat radius and fewer defenders
@@ -1756,6 +2330,10 @@ class MilitaryPolicy:
         reason: str,
     ) -> bool:
         """Order one unit's attack. True if it landed."""
+        foe = self._defender_at(t, (target.x, target.y))
+        numbers = asdict(odds)
+        if foe is not None:  # The weighing behind the choice of target (issue 380).
+            numbers["target_score"] = asdict(self._target_score(t, unit, foe, odds))
         result = await self._order(
             t, unit, "attack", game.attack_unit(unit.unit_index, target.x, target.y)
         )
@@ -1768,7 +2346,7 @@ class MilitaryPolicy:
             self._refuse(t, unit, "attack")
             self._log(
                 t, unit, "attack", "attack refused",
-                target=where, odds=asdict(odds), result=result or "",
+                target=where, odds=numbers, result=result or "",
             )  # fmt: skip
             return False
         failure = attack_failed(unit, result)
@@ -1777,7 +2355,7 @@ class MilitaryPolicy:
             self._refused[unit.unit_id, "attack"] = t.turn  # Not asked to attack again this turn.
             self._log(
                 t, unit, "attack", f"attack failed: {failure}",
-                target=where, odds=asdict(odds), result=result,
+                target=where, odds=numbers, result=result,
             )  # fmt: skip
             return False
         t.acted.add(unit.unit_id)
@@ -1792,7 +2370,7 @@ class MilitaryPolicy:
                 self.settings.camp_defender_radius
             ):
                 self._camp_hit[camp] = t.turn  # The campaign is doing damage.
-        self._log(t, unit, "attack", reason, target=where, odds=asdict(odds), result=result)
+        self._log(t, unit, "attack", reason, target=where, odds=numbers, result=result)
         return True
 
     def _attack_options(self, t: _Turn, unit: Unit) -> list[tuple[AttackOdds, Target, Threat]]:
@@ -1845,8 +2423,43 @@ class MilitaryPolicy:
             kept = t.rejected.get(where)
             if kept is None or odds.rank > kept[0].rank:
                 t.rejected[where] = (odds, unit, reason)
-        found.sort(key=lambda f: (-f[0].rank, f[1].x, f[1].y))
+        found.sort(
+            key=lambda f: (
+                -self._target_score(t, unit, f[2], f[0]).total,
+                -f[0].rank,
+                f[1].x,
+                f[1].y,
+            )
+        )
         return found
+
+    def _followup_damage(self, t: _Turn, unit: Unit, foe: Threat) -> float:
+        """Expected damage that hits other than `unit`'s land on `foe` before it acts: our other
+        units that can still attack it, a city-state unit beside it (at war with the barbarians),
+        and a city strike."""
+        s = self.settings
+        where = (foe.x, foe.y)
+        guard = foe.combat_strength + s.weights.assumed_defender_bonus
+        total = 0.0
+        for u in t.mine:
+            if u.unit_id == unit.unit_id or not self._available(t, u, "attack"):
+                continue
+            if any((tg.x, tg.y) == where for tg in u.targets):
+                total += expected_damage(max(u.combat_strength, u.ranged_strength), guard)
+        for th in t.helpers:
+            near = hex_distance(th.x, th.y, *where, s.map_width) <= 1
+            if near and th.combat_strength > 0:
+                total += expected_damage(max(th.combat_strength, th.ranged_strength), guard)
+        for city in t.cities:
+            in_range = hex_distance(city.x, city.y, *where, s.map_width) <= s.city_strike_range
+            odds = self._city_strike_odds(city, foe, foe.hp) if in_range else None
+            if odds is not None and self._city_can_strike(t, city):
+                total += odds.dealt
+        return total
+
+    def _target_score(self, t: _Turn, unit: Unit, foe: Threat, odds: AttackOdds) -> TargetScore:
+        hp = t.target_hp.get((foe.x, foe.y), foe.hp)
+        return score_target(unit, foe, hp, odds, self._followup_damage(t, unit, foe), self.settings)
 
     def _log_rejections(self, t: _Turn) -> None:
         """Once per target, the best option turned down, so a quiet turn can be audited."""
@@ -1872,7 +2485,10 @@ class MilitaryPolicy:
                 home = self._nearest_city(t, unit, s.retreat_reach)
                 if home is not None:
                     await self._walk_home(game, t, unit, home, "retreat", "hurt, so going to heal")
-                    continue
+                    # A walk home that sent nothing (its move set aside) must not leave a hurt
+                    # unit without an order: it heals where it stands instead.
+                    if unit.unit_id in t.acted or not self._available(t, unit, "heal"):
+                        continue
             await self._rest(game, t, unit, "heal", "hurt, so healing where it stands")
 
     async def _rest(
@@ -1898,10 +2514,15 @@ class MilitaryPolicy:
         if not self._available(t, unit, kind):
             return False
         if self._held(t, where, unit):
-            # The city tile already holds a unit of this class: skip the refused move.
-            self._refuse(t, unit, kind)
+            # The city tile already holds a unit of this class: skip the refused move. Set aside
+            # for this turn only: the tile is read again next turn, and a longer set-aside left a
+            # hurt unit beside the city with no order until it was killed.
+            self._refused[unit.unit_id, kind] = max(
+                self._refused.get((unit.unit_id, kind), -1), t.turn
+            )
             await self._fallback(game, t, unit, city, action)
             return False
+        self._trip(t, unit, "garrison", where, (unit.x, unit.y))
         result = await self._order(t, unit, kind, game.move_unit(unit.unit_index, *where))
         if result is not None and move_succeeded(result):
             t.acted.add(unit.unit_id)
@@ -1911,8 +2532,10 @@ class MilitaryPolicy:
             t.placed[unit.unit_id] = (
                 (int(reached.group(1)), int(reached.group(2))) if reached else where
             )
+            self._trip_result(t, unit, where, None, t.placed[unit.unit_id])
             self._log(t, unit, action, reason, where, result=result)
             return True
+        self._trip_result(t, unit, where, result or "")
         self._refuse(t, unit, kind)
         self._learn_full_tile(t, result)
         self._log(t, unit, action, "move refused", where, result=result or "")
@@ -1935,6 +2558,7 @@ class MilitaryPolicy:
                     found.add((x, y))
         found -= taken
         found.discard((unit.x, unit.y))
+        found = {p for p in found if self._passable(p)}  # Not water or a mountain (issue 370).
         ordered = sorted(found, key=lambda p: (hex_distance(unit.x, unit.y, *p, width), p))
         return ordered[: s.fallback_tiles]
 
@@ -2000,14 +2624,14 @@ class MilitaryPolicy:
                 if t.at_city.get((city.x, city.y), 0) > 0:
                     break  # One land unit per tile: the game refuses a second to stack.
                 candidates = [
-                    (hex_distance(u.x, u.y, city.x, city.y, s.map_width), u.unit_id, u)
+                    (self._walk_cost((u.x, u.y), (city.x, city.y)), u.unit_id, u)
                     for u in t.mine
                     if self._available(t, u, "move")
                     and (u.x, u.y) != (city.x, city.y)
                     and u.hp >= s.weights.heal_below * u.max_hp
                     and (self._spare(t, u) or self._covering(t, u) is city)
                 ]
-                candidates = [c for c in candidates if c[0] <= self._reach(city)]
+                candidates = [c for c in candidates if c[0] <= self._call_cost(city)]
                 if not candidates:
                     break
                 unit = min(candidates, key=lambda c: c[:2])[2]
@@ -2042,6 +2666,7 @@ class MilitaryPolicy:
                     found.add((x, y))
         found -= taken
         found.discard(self._pos(t, unit))
+        found = {p for p in found if self._passable(p)}  # Not water or a mountain (issue 370).
         return sorted(found, key=lambda p: (hex_distance(unit.x, unit.y, *p, w), p))
 
     async def _step_out(
@@ -2077,14 +2702,14 @@ class MilitaryPolicy:
             if inside + self._beside(t, city) + t.en_route.get(city.city_id, 0) >= WANTED_DEFENDERS:
                 return
             candidates = [
-                (hex_distance(*self._pos(t, u), city.x, city.y, s.map_width), u.unit_id, u)
+                (self._walk_cost(self._pos(t, u), (city.x, city.y)), u.unit_id, u)
                 for u in t.mine
                 if self._available(t, u, "cover")
                 and hex_distance(*self._pos(t, u), city.x, city.y, s.map_width) > 1
                 and u.hp >= s.weights.heal_below * u.max_hp
                 and self._spare(t, u)
             ]
-            candidates = [c for c in candidates if c[0] <= self._reach(city)]
+            candidates = [c for c in candidates if c[0] <= self._call_cost(city)]
             if not candidates:
                 return
             unit = min(candidates, key=lambda c: c[:2])[2]
@@ -2175,6 +2800,7 @@ class MilitaryPolicy:
             u
             for u in t.mine
             if self._available(t, u, "move")
+            and u.unit_id not in t.roles  # One role a turn: a city's unit is not the force's.
             and u.hp >= s.weights.camp_min_hp * u.max_hp
             and self._camp_available(t, u)
         ]
@@ -2187,10 +2813,12 @@ class MilitaryPolicy:
             for u in t.mine
             if u.unit_id not in counted
             and u.unit_id not in self._recon
+            and u.unit_id not in t.roles
             and self._on_camp_mission(t, u)
             and u.hp >= s.weights.camp_min_hp * u.max_hp
             and self._camp_available(t, u)
         ]
+        first = spare
         spare = self._keep_one_garrison(t, spare)
         if t.camp_scanned:
             return
@@ -2218,6 +2846,7 @@ class MilitaryPolicy:
             and self._home_distance(t, c) <= s.camp_home_radius
         ]
         plan = self._plan_camps(t, camps, spare)
+        record_camp_force(self, t, first, spare, plan)  # Issue 416: who counted, and why not.
         if len(spare) < s.camp_min_units or not camps:
             if plan is not None:
                 self._log_hold(t, "too few units available", plan.target, plan, spare)
@@ -2232,7 +2861,7 @@ class MilitaryPolicy:
         defenders = self._assume_unseen(
             t, where, self._remember(t, where, self._camp_defenders(t, where))[0]
         )
-        force = [u for u in spare if hex_distance(u.x, u.y, *where, s.map_width) <= s.camp_reach]
+        force = [u for u in spare if self._walk_cost(self._pos(t, u), where) <= s.camp_reach]
         if not camp_force_ok(force, defenders, s.weights, s.camp_min_units, True):
             self._committed.pop(where, None)
             self._log_hold(t, "force short of the need", where, plan, spare)
@@ -2240,10 +2869,14 @@ class MilitaryPolicy:
         muster = s.camp_muster_radius
         # Issue 275: the force gathers at the rally ring, out of the camp's reach, and goes in
         # together once what is gathered meets the need. A unit never goes in alone.
-        rallied = [u for u in force if hex_distance(u.x, u.y, *where, s.map_width) <= muster]
+        rallied = [u for u in force if self._rallied(t, u, where)]
         committed = where in self._committed
-        if not committed and camp_force_ok(rallied, defenders, s.weights, s.camp_min_units,
-                                           True):  # fmt: skip
+        outgrown = plan is not None and plan.target == where and plan.needed > plan.available
+        if outgrown:
+            self._committed.pop(where, None)  # Issue 380: the need outgrew the force; regroup.
+            committed = False
+        ready = camp_force_ok(rallied, defenders, s.weights, s.camp_min_units, True)
+        if not committed and not outgrown and ready:
             committed = True
             self._committed[where] = t.turn
             t.map_use["camp_committed"] = 1
@@ -2269,7 +2902,9 @@ class MilitaryPolicy:
             self._mission[unit.unit_id] = (where, t.turn)
             if not self._available(t, unit, "move"):
                 continue
-            far = hex_distance(unit.x, unit.y, *where, s.map_width) > muster
+            far = not self._rallied(t, unit, where)
+            if not far:
+                self._trip_ring(t, unit)
             adjacent = hex_distance(unit.x, unit.y, *where, s.map_width) <= 1
             if not far and not committed and not (adjacent and not occupied):
                 t.acted.add(unit.unit_id)  # Waiting for the rest; not idle, not spare.
@@ -2278,37 +2913,178 @@ class MilitaryPolicy:
                 continue
             # Run 15: a move straight onto a camp three tiles off is refused (the game only allows
             # that capture move from beside it), so walk to the tile beside it first.
+            heading: tuple[int, int] | None = None  # The tile a far unit is walking to.
+            aims: dict[tuple[int, int], tuple[int, int]] = {}  # Order tile -> trip destination.
+            kind = "camp"
             if adjacent and not occupied:
                 goals = [where]
             elif adjacent:
                 continue  # In reach of the guards: the attack step takes it from here.
             elif far:
+                kind = "muster"
                 goals = self._muster_goals(t, unit, where)
+                heading = goals[0] if goals else None
+                # Before the force is rallied the order is the next stretch of OUR walking route
+                # to a muster tile, never a tile the game has to find its own way to (issue 399:
+                # orders to tiles across a bay from 6 tiles off were refused as "path may be
+                # blocked"). With no terrain store the muster tiles are ordered as before.
+                if self._mv() is not None and goals:
+                    aims = self._stretches(t, unit, goals)
+                    goals = list(aims)
                 t.map_use["muster_moves"] = t.map_use.get("muster_moves", 0) + 1
             else:
+                kind = "stage"
                 goals = self._stage_goals(t, unit, where)
+            gap = 0.0
+            near = [unit]
+            if committed and not far:
+                near = camp_group_near(
+                    unit, force, lambda u: self._pos(t, u), where, s.camp_group_radius,
+                    muster, s.map_width, **self._near_by_walk(t, where),
+                )  # fmt: skip
+                need = camp_attacks_needed(near, defenders, s.weights)
+                have = len(near) * s.weights.camp_strike_turns
+                gap = max(0.0, 1.0 - have / need) if need > 0 else 0.0
+                if len(near) < s.camp_min_units:
+                    gap = 1.0  # A lone unit is the whole shortfall.
+                if adjacent and not occupied:
+                    gap = 0.0  # Taking an empty camp from beside it needs no force.
+            # With the force together the camp's own barbarian guards are the fight it came for;
+            # every other hostile unit, of any nation at war with us, is risk. On the walk to the
+            # muster all of them are.
+            guards = [
+                b for b in t.threats
+                if b.hostile and (b.x, b.y) not in t.dead
+                and (b.owner_id != BARBARIAN_ID or far or gap > 0
+                     or hex_distance(b.x, b.y, *where, s.map_width) > s.camp_defender_radius)
+            ]  # fmt: skip
+            here = self._pos(t, unit)
+
+            def weigh(
+                goal: tuple[int, int], unit=unit, guards=guards, here=here, base=gap, **kw: Any
+            ) -> StepScore:
+                # The tile it stops on this turn: along the walk, by the unit's moves.
+                stop = self._step_tile(unit, here, goal)
+                mv = self._mv()
+                return camp_step_score(
+                    unit, here, stop, where, guards, t.units, lambda other: self._pos(t, other),
+                    kw.pop("gap", base), s, reach_tiles=self._hostile_reach(t),
+                    walk_cost=mv.cost_field(where) if mv is not None else None, **kw,
+                )  # fmt: skip
+
+            # Every option on one scale: advance, fight, hold, fall back (issue 380).
+            advance = [(g, weigh(g)) for g in goals]
+            advance = [(g, sc) for g, sc in advance if sc.net >= s.camp_step_min_net]
+            advance.sort(key=lambda gs: -gs[1].net)  # The goal that won is the one tried first.
+            options: dict[str, float] = {}
+            if advance:
+                options["advance"] = max(sc.net for _, sc in advance)
+            hold = weigh(here, gap=0.0, advancing=False)
+            options["hold"] = hold.net
+            # Falling back is toward the friends (one step along the line to the nearest) or
+            # onto a muster tile no nearer the camp, never deeper in.
+            mates = sorted(
+                (self._walk_cost(here, self._pos(t, u)), u.unit_id, self._pos(t, u))
+                for u in t.mine
+                if u.unit_id != unit.unit_id
+            )
+            mates = [m for m in mates if m[0] < float("inf")]  # Only friends it can walk to.
+            taken_tiles = {self._pos(t, u) for u in t.units} | {(b.x, b.y) for b in t.threats}
+            retreats = [
+                g for g in self._muster_goals(t, unit, where)
+                if self._walk_cost(g, where) >= self._walk_cost(here, where)
+            ]  # fmt: skip
+            if mates:
+                mv = self._mv()
+                route = (
+                    mv.route_tiles(here, mates[0][2])
+                    if mv is not None
+                    else straight_line(*here, *mates[0][2], s.map_width)
+                )
+                if len(route) > 2 and route[1] not in taken_tiles and self._passable(route[1]):
+                    retreats.insert(0, route[1])
+            back = [
+                (g, weigh(g, gap=0.0, advancing=False))
+                for g in dict.fromkeys(retreats)
+                if g != here
+            ]
+            if back:
+                options["fall_back"] = max(sc.net for _, sc in back)
+            fights = []
+            for spot, (odds, who, _) in t.rejected.items():
+                foe = self._defender_at(t, spot)
+                if who.unit_id == unit.unit_id and foe and spot not in t.attacked | t.dead:
+                    fights.append((self._target_score(t, unit, foe, odds).total, spot, odds, foe))
+            if fights:
+                options["attack"] = max(f[0] for f in fights)
+            # Ties go to the careful one, except where staying has no risk to avoid: then a step
+            # forward wins (live STD_T1_04: hold and advance both scored 1.0 at zero risk, and nine
+            # units stood still for ten turns).
+            order = ["attack", "hold", "fall_back", "advance"]
+            if hold.risk <= 0 and hold.exposure <= 0:
+                order = ["attack", "advance", "hold", "fall_back"]
+            choice = max((o for o in order if o in options), key=lambda o: options[o])
+            numbers = {"chosen": choice, "options": {k: round(v, 2) for k, v in options.items()}}
+            step = None
+            message = "odds are clearly good, advancing on the camp"
+            if choice == "attack":
+                _, spot, odds, foe = max(fights, key=lambda f: f[0])
+                target = self._live(t, Target(foe.unit_type, spot[0], spot[1], foe.hp))
+                if await self._strike(
+                    game, t, unit, target, odds, "camp unit fights what stands beside it"
+                ):
+                    continue
+                choice = "hold"
+            if choice == "hold":
+                t.acted.add(unit.unit_id)  # Holds the ground it stands on.
+                waiting = gap > 0
+                why = (
+                    f"waiting for the force ({len(near)} of {len(force)} near)"
+                    if waiting
+                    else "step unsafe, holding"
+                )
+                self._log(t, unit, "camp", why, where, odds={**numbers, **asdict(hold)})
+                continue
+            if choice == "fall_back":
+                best = max(back, key=lambda gs: gs[1].net)
+                goals = [best[0]]
+                step = best[1]
+                heading, kind, aims = None, "camp", {}
+                message = "falling back from the hostiles beside it"
+            else:
+                goals = [g for g, _ in advance]
+                step = advance[0][1]
+            numbers.update(asdict(step))
             result = None
             out_of_orders = False
             for goal in goals:
                 if result is not None and not self._available(t, unit, "move"):
                     out_of_orders = True  # The retries too count against the bounds.
                     break
+                # The trip is to where the unit is walking for the order sent (the muster tile a
+                # stretch heads for, the stage tile, the camp), not to the first one tried.
+                aim = aims.get(goal, goal)
+                self._trip(t, unit, kind, aim, here)
                 result = await self._order(t, unit, "move", game.move_unit(unit.unit_index, *goal))
                 if result is not None and move_succeeded(result):
                     t.acted.add(unit.unit_id)
                     t.placed[unit.unit_id] = self._reached(result, goal)
+                    self._trip_result(t, unit, aim, None, t.placed[unit.unit_id])
                     self._leave(t, unit)
-                    self._log(t, unit, "camp", "odds are clearly good, advancing on the camp",
-                              where, result=result)  # fmt: skip
+                    self._log(t, unit, "camp", message, where, odds=numbers,
+                              result=result)  # fmt: skip
                     break
                 self._learn_full_tile(t, result)  # Another unit holds it: try the next tile.
+                self._trip_result(t, unit, goal, result or "")
                 if "STACKING_CONFLICT" not in (result or ""):
                     if not far:
                         break
                     # A muster tile the game will not take us to (impassable ground, another
                     # nation's land): remember it, and try the next one now. Run 19: a unit was
-                    # refused the same unreachable tile every few turns and never arrived.
-                    self._muster_bad[goal] = t.turn + s.muster_bad_turns
+                    # refused the same unreachable tile every few turns and never arrived. A
+                    # stretch of our own route is not a muster tile to blame.
+                    if heading is None or goal == heading:
+                        self._muster_bad[goal] = t.turn + s.muster_bad_turns
             else:
                 result = result or ""
             if unit.unit_id not in t.acted and not out_of_orders:
@@ -2425,11 +3201,9 @@ class MilitaryPolicy:
         group = self._assume_unseen(t, target, self._remember(t, target, defenders)[0])
         strong = max((d.combat_strength for d in group), default=0.0)
         strong_ranged = max((d.ranged_strength for d in group), default=0.0)
-        force = [u for u in spare if hex_distance(u.x, u.y, *target, s.map_width) <= s.camp_reach]
+        force = [u for u in spare if self._walk_cost(self._pos(t, u), target) <= s.camp_reach]
         needed, have, wanted, kind = plan_camp_force(force, group, w, s)
-        walk = max(
-            (math.ceil(hex_distance(u.x, u.y, *target, s.map_width) / 2) for u in force), default=0
-        )
+        walk = max((self._walk_turns(u, target, self._pos(t, u)) for u in force), default=0)
         plan = CampPlan(
             target=target,
             distance=self._home_distance(t, target),
@@ -2612,13 +3386,16 @@ class MilitaryPolicy:
         if not self._available(t, unit, "spare"):
             return False
         t.spare_orders += 1
+        self._trip(t, unit, "recon", target, (unit.x, unit.y))
         result = await self._order(t, unit, "spare", game.move_unit(unit.unit_index, *target))
         if result is None or not move_succeeded(result):
+            self._trip_result(t, unit, target, result or "")
             self._refuse(t, unit, "spare")
             self._recon_bad[target] = t.turn + s.camp_retry_turns
             self._recon.pop(unit.unit_id, None)
             return False
         t.acted.add(unit.unit_id)
+        self._trip_result(t, unit, target, None, self._reached(result, target))
         self._leave(t, unit)
         if not self._recon:
             self._recon_started = t.turn
@@ -2645,7 +3422,7 @@ class MilitaryPolicy:
             self._released += 1  # Reported on the next offense line.
             self._note_gone(sent[0], t)
             return False
-        near = hex_distance(unit.x, unit.y, *sent[0], s.map_width) <= s.camp_reach
+        near = self._walk_cost((unit.x, unit.y), sent[0]) <= s.camp_reach
         return near and unit.hp >= s.weights.camp_leave_hp * unit.max_hp
 
     async def _scan_camps(self, game: MilitaryGame, t: _Turn, barbarians: list[Threat]) -> None:
@@ -2760,51 +3537,116 @@ class MilitaryPolicy:
             default=0,
         )
 
+    def _rallied(self, t: _Turn, unit: Unit, camp: tuple[int, int]) -> bool:
+        """Whether the unit is close enough to the camp to wait for the force: within
+        `camp_muster_walk` of walking cost, else (no terrain store) within the muster radius."""
+        here = self._pos(t, unit)
+        if self._mv() is None:
+            return hex_distance(*here, *camp, self.settings.map_width) <= (
+                self.settings.camp_muster_radius
+            )
+        return self._walk_cost(here, camp) <= self.settings.camp_muster_walk
+
+    def _near_by_walk(self, t: _Turn, camp: tuple[int, int]) -> dict[str, Any]:
+        """`camp_group_near`'s walk arguments; empty with no terrain store."""
+        if self._mv() is None:
+            return {}
+
+        def walk(unit: Unit, spot: tuple[int, int]) -> float | None:
+            cost = self._walk_cost(self._pos(t, unit), spot)
+            return None if cost == float("inf") else cost
+
+        return {"walk": walk, "rallied": lambda u: self._rallied(t, u, camp)}
+
     def _muster_goals(
         self, t: _Turn, unit: Unit, camp: tuple[int, int], tries: int = 4
     ) -> list[tuple[int, int]]:
-        """Where a far unit gathers: the first tile on its line to the camp that is within the
-        muster radius, then free tiles beside it. It stops there until the force is whole."""
+        """Where a far unit gathers: the first tile on its walking route to the camp that is
+        within the muster walk, then free tiles beside it and the rest of the ring, the ones the
+        unit reaches soonest first. It stops there until the force is whole."""
         width = self.settings.map_width
         muster = self.settings.camp_muster_radius
-        line = hex_line((unit.x, unit.y), camp, width)
-        first = next((p for p in line if hex_distance(*p, *camp, width) <= muster), camp)
+        here = self._pos(t, unit)
+        mv = self._mv()
+        walk = self.settings.camp_muster_walk
+
+        def inside(p: tuple[int, int]) -> bool:
+            if hex_distance(*p, *camp, width) > muster:
+                return False
+            return mv is None or self._walk_cost(p, camp) <= walk
+
+        route = mv.route_tiles(here, camp) if mv is not None else straight_line(*here, *camp, width)
+        first = next((p for p in route[1:] if inside(p) and self._passable(p)), camp)
         taken = {self._pos(t, u) for u in t.units if u.unit_id != unit.unit_id}
         taken |= {(th.x, th.y) for th in t.threats} | t.blocked
         taken |= {p for p, until in self._muster_bad.items() if until >= t.turn}
+        turns = mv.turn_field(here, max(1.0, unit.max_moves)) if mv is not None else None
         ring = sorted(
-            (hex_distance(unit.x, unit.y, x, y, width), x, y)
+            ((turns or {}).get((x, y), 0), hex_distance(unit.x, unit.y, x, y, width), x, y)
             for y in range(camp[1] - muster, camp[1] + muster + 1)
             for x in range(camp[0] - muster - 1, camp[0] + muster + 2)
-            if hex_distance(x, y, *camp, width) <= muster
+            if inside((x, y)) and (turns is None or (x, y) in turns)
         )
-        tiles = [first, *neighbours(*first, width), *((x, y) for _, x, y in ring)]
+        tiles = [first, *neighbours(*first, width), *((x, y) for _, _, x, y in ring)]
         free = list(
-            dict.fromkeys(p for p in tiles if p not in taken and p != camp
-                          and hex_distance(*p, *camp, width) <= muster)
-        )  # fmt: skip
+            dict.fromkeys(
+                p for p in tiles if p not in taken and p != camp and self._passable(p) and inside(p)
+            )
+        )
         return free[:tries]
+
+    def _stretches(
+        self, t: _Turn, unit: Unit, heading: list[tuple[int, int]], tries: int = 4
+    ) -> dict[tuple[int, int], tuple[int, int]]:
+        """The tile each muster goal's walk reaches this turn, de-duplicated, each with the muster
+        goal it heads for: the stretch of our own route to order, around the tiles the game said
+        are full and the trip's refusals."""
+        here = self._pos(t, unit)
+        mv = self._mv()
+        trip = mv.trips.trip(unit.unit_id) if mv is not None else None
+        avoid = {(th.x, th.y) for th in t.threats}
+        occupied = {self._pos(t, u) for u in t.units if u.unit_id != unit.unit_id} | t.blocked
+        found: dict[tuple[int, int], tuple[int, int]] = {}
+        for goal in heading:
+            stretch = self._step_tile(unit, here, goal, avoid, occupied, trip, t.turn)
+            if stretch != here:
+                found.setdefault(stretch, goal)
+        return dict(list(found.items())[:tries])
 
     def _stage_goals(
         self, t: _Turn, unit: Unit, camp: tuple[int, int], tries: int = 3
     ) -> list[tuple[int, int]]:
-        """Free tiles beside the camp, nearest the unit first. One unit per tile: the game
-        refuses a second land unit on a tile, and every unit aimed at the same stage tile left
-        the rest standing where they were (Run 15: three units, one in position)."""
+        """Free tiles beside the camp the unit can walk to, the soonest first. One unit per tile:
+        the game refuses a second land unit on a tile, and every unit aimed at the same stage tile
+        left the rest standing where they were (Run 15: three units, one in position)."""
         width = self.settings.map_width
         taken = {self._pos(t, u) for u in t.units if u.unit_id != unit.unit_id}
         taken |= {(th.x, th.y) for th in t.threats} | t.blocked
-        free = [p for p in neighbours(*camp, width) if p not in taken]
-        free.sort(key=lambda p: (hex_distance(unit.x, unit.y, *p, width), p))
+        free = [p for p in neighbours(*camp, width) if p not in taken and self._passable(p)]
+        mv = self._mv()
+        turns = mv.turn_field(self._pos(t, unit), max(1.0, unit.max_moves)) if mv else None
+        if turns is not None:
+            # A tile beside the camp across an inlet is not a goal; the soonest is by the walk.
+            free = [p for p in free if p in turns]
+            free.sort(key=lambda p: (turns[p], hex_distance(unit.x, unit.y, *p, width), p))
+        else:
+            free.sort(key=lambda p: (hex_distance(unit.x, unit.y, *p, width), p))
         return free[:tries]
 
     def _stage_tile(self, unit: Unit, camp: tuple[int, int]) -> tuple[int, int] | None:
-        """The tile next to the camp on the way there, or None if already adjacent."""
+        """The tile next to the camp on the way there, or None if already adjacent or there is
+        no walk to it."""
         width = self.settings.map_width
-        if hex_distance(unit.x, unit.y, *camp, width) <= 1:
+        here = (unit.x, unit.y)
+        if hex_distance(*here, *camp, width) <= 1:
             return None  # In reach, so the attack step takes it from here.
-        line = hex_line((unit.x, unit.y), camp, width)
-        return line[-2] if len(line) >= 2 else None
+        mv = self._mv()
+        route = mv.route_tiles(here, camp) if mv is not None else straight_line(*here, *camp, width)
+        # The last passable tile before the camp, so a lake or a ridge on the way is skipped.
+        stage = next((p for p in reversed(route[1:-1]) if self._passable(p)), None)
+        if mv is not None and mv.walk_turns(here, camp, 1.0) is None:
+            return None  # Across water with no walk to the camp.
+        return stage
 
     # ----- idle units -----
 
@@ -2883,7 +3725,6 @@ class MilitaryPolicy:
         if any(u.unit_type == "UNIT_SCOUT" for u in t.units):
             self._probe_note(t, "we have a scout, and settling sends it", sus)
             return
-        terrain = getattr(self.threat_map, "terrain", None)
         pool = [
             u
             for u in t.mine
@@ -2910,12 +3751,15 @@ class MilitaryPolicy:
             here = hex_distance(unit.x, unit.y, *goal, s.map_width)
             if here <= s.probe_stand:
                 continue  # Already looking.
-            line = hex_line((unit.x, unit.y), goal, s.map_width)
-            line = [p for p in line if hex_distance(*p, *goal, s.map_width) >= s.probe_stand]
-            line = line[: max(1, int(unit.moves))]
+            # The walk's tiles this turn's moves reach, short of where it would stand to look.
+            line = [
+                p
+                for p in self._march_tiles(unit, (unit.x, unit.y), goal)
+                if hex_distance(*p, *goal, s.map_width) >= s.probe_stand
+            ]
             stop = threat = None
             for step in reversed(line):
-                if terrain is not None and terrain.step_cost(*step, naval=False) is None:
+                if not self._passable(step):
                     continue
                 threat = self.threat_map.threat_at(step[0], step[1], t.turn)
                 if threat <= s.probe_threat:
@@ -2934,12 +3778,15 @@ class MilitaryPolicy:
             )  # fmt: skip
             return
         unit, stop = chosen
+        self._trip(t, unit, "probe", stop, (unit.x, unit.y))
         result = await self._order(t, unit, "probe", game.move_unit(unit.unit_index, *stop))
         if result is None or not move_succeeded(result):
+            self._trip_result(t, unit, stop, result or "")
             self._refuse(t, unit, "probe")
             self._probe_note(t, "the move was refused", sus, result=result or "")
             return
         t.acted.add(unit.unit_id)
+        self._trip_result(t, unit, stop, None, self._reached(result, stop))
         self._leave(t, unit)
         self._fortified.pop(unit.unit_id, None)
         self._probe_unit = unit.unit_id
@@ -3087,14 +3934,17 @@ class MilitaryPolicy:
             return False
         *_, where, stage, odds = min(options, key=lambda o: o[:3])
         t.spare_orders += 1
+        self._trip(t, unit, "hunt", stage, (unit.x, unit.y))
         result = await self._order(t, unit, "move", game.move_unit(unit.unit_index, *stage))
         if result is not None and move_succeeded(result):
             t.acted.add(unit.unit_id)
+            self._trip_result(t, unit, stage, None, self._reached(result, stage))
             self._leave(t, unit)
             self._fortified.pop(unit.unit_id, None)
             self._log(t, unit, "hunt", "spare unit, moving next to a hostile unit it can beat",
                       where, odds=asdict(odds), result=result)  # fmt: skip
             return True
+        self._trip_result(t, unit, stage, result or "")
         self._refuse(t, unit, "move")
         self._log(t, unit, "hunt", "move refused", where, result=result or "")
         return False

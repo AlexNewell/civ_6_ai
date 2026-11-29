@@ -21,7 +21,7 @@ from civ6_ai.policies.settling import (
     score_site,
 )
 from civ6_ai.state.models import Exploration, SettleSite
-from civ6_ai.state.reader import FogCount, build_exploration, hex_distance
+from civ6_ai.state.reader import FogCount, build_exploration, build_unit, hex_distance
 from fixtures.civ_state import (
     BARBARIANS,
     FakeGame,
@@ -262,6 +262,72 @@ def test_threatened_route_holds_without_an_escort():
     assert policy.decisions[0].action == "hold"
 
 
+def _route_past(kind):
+    # Issue 426 (STD_T1_03 T79): a lone settler walked to a site about 4 tiles from a horseman.
+    threat = threat_info(x=16, y=10, owner_id=BARBARIANS, unit_type=kind)
+    return make_game(
+        [settler(y=14)], cities=[alpha()], threats=[threat], sites=[site(14, 6, food=40)]
+    )
+
+
+def test_a_mounted_hostile_beyond_the_threat_radius_still_threatens_a_lone_walk():
+    on_foot = _route_past("UNIT_WARRIOR")
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), on_foot)
+    assert [a for a in on_foot.actions if a[0] == "move"]  # A warrior there leaves it clear.
+    mounted = _route_past("UNIT_BARBARIAN_HORSEMAN")
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    run(policy, mounted)
+    assert not [a for a in mounted.actions if a[0] in ("move", "found")]
+    assert policy.decisions[0].action == "hold"
+
+
+def test_path_mounted_extra_at_zero_keeps_the_flat_radius():
+    mounted = _route_past("UNIT_BARBARIAN_HORSEMAN")
+    run(SettlingPolicy(SettlingSettings(threat_radius=2, path_mounted_extra=0)), mounted)
+    assert [a for a in mounted.actions if a[0] == "move"]
+
+
+def _with_skip(game):
+    async def skip_unit(unit_index):
+        game.actions.append(("skip", unit_index))
+        return "OK:SKIPPED"
+
+    game.skip_unit = skip_unit
+    return game
+
+
+def test_a_settler_that_holds_ends_its_moves_so_a_queued_path_cannot_carry_it_on():
+    # Issue 426 (STD_T1_03 T79): the game walked a waiting settler on along its old path.
+    game = _with_skip(_route_past("UNIT_BARBARIAN_HORSEMAN"))
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), game)
+    assert [a for a in game.actions if a[0] == "skip"] == [("skip", 7)]
+
+
+def test_a_settler_that_walks_is_not_skipped():
+    game = _with_skip(_route_past("UNIT_WARRIOR"))
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), game)
+    assert not [a for a in game.actions if a[0] == "skip"]
+
+
+def _ends_after_flee(flee_to, cities):
+    # Issue 426 (STD_T1_03 T80): the settler fled onto its escort's tile, then the escort's own
+    # queued path walked it off and the settler was captured.
+    policy = SettlingPolicy()
+    policy._flee_ends = {7: flee_to}
+    escort = build_unit(unit_info(unit_id=4, unit_index=4, x=60, y=10))
+    game = _with_skip(make_game([]))
+    asyncio.run(policy._end_stays(game, [escort], cities))
+    return [a for a in game.actions if a[0] == "skip"]
+
+
+def test_the_unit_a_settler_fled_onto_ends_its_moves():
+    assert _ends_after_flee((60, 10), []) == [("skip", 4)]
+
+
+def test_a_garrison_a_settler_fled_onto_keeps_its_moves():
+    assert _ends_after_flee((60, 10), [(60, 10)]) == []
+
+
 def test_threatened_route_gathers_then_moves_with_an_escort():
     escort = unit_info(unit_id=9, unit_index=9, x=10, y=13)
     sites = [site(14, 6, food=40)]
@@ -461,7 +527,7 @@ def test_refused_moves_set_a_site_aside_for_a_while_not_for_good():
         game = make_game([settler()], cities=[alpha()], sites=sites, turn=turn)
         game.failing = {"move"}
         run(policy, game)
-        assert game.actions == [("move", 7, 14, 10)]
+        assert game.actions[0] == ("move", 7, 14, 10)  # Then terrain steps (issue 394), refused.
     skipped = make_game([settler()], cities=[alpha()], sites=sites, turn=3)
     run(policy, skipped)
     assert skipped.actions == []
@@ -1319,7 +1385,7 @@ def test_a_ship_in_a_coastal_city_is_not_the_settlers_companion():
     assert policy.decisions[-1].action == "hold"
 
 
-def test_a_refused_join_clears_when_an_engineer_blocking_the_tile_leaves():
+def test_no_join_is_ordered_onto_an_engineers_tile_until_it_leaves():
     class Refusing(ActionGame):
         async def move_unit(self, unit_index, x, y):
             self.actions.append(("move", unit_index, x, y))
@@ -1344,10 +1410,9 @@ def test_a_refused_join_clears_when_an_engineer_blocking_the_tile_leaves():
         return game.actions
 
     policy = SettlingPolicy(SettlingSettings(threat_radius=2))
-    first = play(policy, [engineer])
-    assert len(first) == 1
+    # Issue 377: the step avoids the engineer's tile, so no refused order is sent at all.
     assert play(policy, [engineer]) == []
-    assert len(play(policy, [])) == 1  # The blocker left, so the order is tried again.
+    assert len(play(policy, [])) == 1  # The blocker left, so the order is sent.
 
 
 def test_the_known_city_read_does_not_rely_on_the_stripped_end_marker():
@@ -2375,3 +2440,574 @@ def test_a_flee_after_a_refused_first_city_leaves_the_wait_count_unchanged():
     run(policy, game)
     assert [d.action for d in policy.decisions][-2:] == ["hold", "flee"]
     assert policy._waits[7] == 2
+
+
+# ----- issue 368: the escorted step follows terrain, not a straight line -----
+
+
+def _escort_pair_game(blocked, x=10, y=14, goal=(14, 6)):
+    from civ6_ai.state.reader import build_tile
+    from civ6_ai.terrain import TerrainStore
+    from fixtures.civ_state import tile
+
+    escort = unit_info(unit_id=9, unit_index=9, x=x, y=y)
+    game = make_game(
+        [settler(x=x, y=y, moves_remaining=2.0), escort],
+        cities=[alpha()],
+        threats=[barbarian(13, 10)],
+        sites=[site(*goal, food=40)],
+    )
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    if blocked is not None:
+        store = TerrainStore(map_width=74)
+        tiles = []
+        for ty in range(2, 20):
+            for tx in range(8, 20):
+                kind = blocked.get((tx, ty))
+                extra = {"terrain": "TERRAIN_COAST"} if kind == "water" else {}
+                if kind == "mountain":
+                    extra = {"terrain": "TERRAIN_GRASS_MOUNTAIN"}
+                tiles.append(
+                    build_tile(
+                        tile(x=tx, y=ty, improvement=None, units=[], is_river=False, **extra)
+                    )
+                )
+        store.learn(tiles)
+        policy.terrain = store
+    return game, policy
+
+
+def _lead_step(game):
+    moves = [a for a in game.actions if a[0] == "move"]
+    assert len(moves) == 2 and moves[0][2:] == moves[1][2:]
+    return moves[0][2:]
+
+
+def test_escort_step_with_nothing_known_is_the_straight_line():
+    game, policy = _escort_pair_game(None)
+    run(policy, game)
+    line = hex_line((10, 14), (14, 6), 74)
+    assert _lead_step(game) == line[1]
+
+
+def test_escort_step_goes_around_a_mountain_on_the_line():
+    line = hex_line((10, 14), (14, 6), 74)
+    game, policy = _escort_pair_game({line[1]: "mountain"})
+    run(policy, game)
+    assert _lead_step(game) != line[1]
+
+
+def test_escort_step_goes_around_water_on_the_line():
+    line = hex_line((10, 14), (14, 6), 74)
+    game, policy = _escort_pair_game({line[1]: "water"})
+    run(policy, game)
+    assert _lead_step(game) != line[1]
+
+
+def test_a_refused_escort_step_is_not_sent_again():
+    game, policy = _escort_pair_game({})
+
+    async def refuse(unit_index, x, y):
+        game.actions.append(("move", unit_index, x, y))
+        return "BLOCKED (impassable mountain)"
+
+    game.move_unit = refuse
+    run(policy, game)
+    first = game.actions[0][2:]
+    game.actions.clear()
+    run(policy, game)
+    assert game.actions[0][2:] != first
+
+
+def test_when_every_terrain_step_is_refused_the_pair_holds():
+    game, policy = _escort_pair_game({})
+    first_run = []
+
+    async def refuse(unit_index, x, y):
+        game.actions.append(("move", unit_index, x, y))
+        return "BLOCKED (impassable mountain)"
+
+    game.move_unit = refuse
+    for _ in range(80):
+        game.actions.clear()
+        run(policy, game)
+        first_run.append(list(game.actions))
+    assert not first_run[-1]  # Out of steps: it holds instead of resending a refused one.
+
+
+def test_with_no_terrain_a_refused_straight_line_step_is_not_resent():
+    game, policy = _escort_pair_game(None)
+
+    async def refuse(unit_index, x, y):
+        game.actions.append(("move", unit_index, x, y))
+        return "BLOCKED (impassable mountain)"
+
+    game.move_unit = refuse
+    run(policy, game)
+    game.actions.clear()
+    run(policy, game)
+    assert not game.actions
+
+
+def test_a_refused_step_stays_avoided_for_the_whole_trip_so_the_pair_does_not_bounce():
+    # Live: foreign borders refused the step, the pair moved, and the path led straight back.
+    game, policy = _escort_pair_game({})
+    refused = {(11, 13), (11, 14)}
+    here = settler(x=10, y=14)
+    trips = policy._movement().trips
+    trips.start(7, "settler", (10, 14), (14, 6), 1, None)
+    policy._last_turn = 1
+    policy._refuse(here, (11, 13), "BLOCKED (city-state border)")
+    policy._refuse(here, (11, 14), "BLOCKED (city-state border)")
+    policy._refuse(here, (9, 9), "Error: STACKING_CONFLICT")
+    assert trips.trip(7).blocked(1, ("stacking",)) == refused | {(9, 9)}  # Stacking: this turn.
+    assert trips.trip(7).blocked(2, ("stacking",)) == refused  # Not on a later turn.
+    # From a different tile the pair is still steered clear of the refused tiles.
+    from types import SimpleNamespace
+
+    policy._last_turn = 2
+    other = SimpleNamespace(unit_id=7, x=12, y=13, moves=2.0)
+    step = policy._next_step(other, (14, 6))
+    assert step not in refused
+    # A new goal starts a new trip, with no refusals of the old one.
+    trips.start(7, "settler", (12, 13), (16, 6), 2, None)
+    policy._refuse(other, (13, 12), "BLOCKED")
+    assert set(trips.trip(7).refused) == {(13, 12)}
+
+
+def test_the_escort_step_skips_a_tile_our_own_unit_holds():
+    # Issue 377: the order to a tile a friendly Warrior stood on was refused three turns running.
+    game, policy = _escort_pair_game({})
+    from types import SimpleNamespace
+
+    from civ6_ai.state.reader import build_unit
+
+    settler_unit = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0)
+    escort = build_unit(unit_info(unit_id=9, unit_index=9, x=10, y=14))
+    free = policy._next_step(settler_unit, (14, 6), units=[escort], escort=escort)
+    blocker = build_unit(unit_info(unit_id=11, unit_index=11, x=free[0], y=free[1]))
+    units = [escort, blocker]
+    step = policy._next_step(settler_unit, (14, 6), units=units, escort=escort)
+    assert step is not None and step != free
+    # Every reachable tile taken: no step, so the pair holds.
+    taken = [
+        build_unit(unit_info(unit_id=20 + i, unit_index=20 + i, x=t[0], y=t[1]))
+        for i, t in enumerate(sorted(set(policy.terrain.reach(10, 14, 2, False, 1)) - {(10, 14)}))
+    ]
+    assert policy._next_step(settler_unit, (14, 6), units=[escort, *taken], escort=escort) is None
+    # The escort's own tile is not a blocker.
+    on_escort = build_unit(unit_info(unit_id=9, unit_index=9, x=free[0], y=free[1]))
+    assert policy._next_step(settler_unit, (14, 6), units=[on_escort], escort=on_escort) == free
+
+
+def _lone_settler_game(goal=(14, 6)):
+    game = make_game(
+        [settler(x=10, y=14, moves_remaining=2.0)],
+        cities=[alpha()],
+        sites=[site(*goal, food=40)],
+    )
+    return game, SettlingPolicy(SettlingSettings())
+
+
+def _refuse_far_moves(game, limit=2):
+    from civ6_ai.state.reader import hex_distance
+
+    async def move(unit_index, x, y):
+        game.actions.append(("move", unit_index, x, y))
+        if hex_distance(10, 14, x, y, 74) > limit:
+            return "MOVING_TO|BLOCKED (tile appears passable - path may be blocked)"
+        return f"MOVING_TO|{x},{y}|from:10,14|now_at:{x},{y}"
+
+    game.move_unit = move
+
+
+def test_a_refused_long_settler_move_is_followed_by_a_terrain_step_the_same_turn():
+    game, policy = _lone_settler_game()
+    _refuse_far_moves(game)
+    run(policy, game)
+    moves = [a for a in game.actions if a[0] == "move"]
+    assert moves[0][2:] == (14, 6)  # The long order goes first, and is refused.
+    assert len(moves) >= 2 and moves[-1][2:] != (14, 6)
+
+
+def test_refused_short_settler_steps_are_not_resent():
+    game, policy = _lone_settler_game()
+    _refuse_far_moves(game, limit=0)  # Every move is refused.
+    run(policy, game)
+    sent = [a[2:] for a in game.actions if a[0] == "move"]
+    assert len(sent) == len(set(sent))
+    game.actions.clear()
+    run(policy, game)
+    again = [a[2:] for a in game.actions if a[0] == "move"]
+    assert not set(again) & set(sent[1:])
+
+
+def test_a_refused_long_move_does_not_mark_the_site_as_a_refused_tile():
+    game, policy = _lone_settler_game()
+    _refuse_far_moves(game)
+    run(policy, game)
+    trip = policy._movement().trips.trip(7)
+    assert trip is None or (14, 6) not in trip.refused
+    from types import SimpleNamespace
+
+    s = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0)
+    assert policy._next_step(s, (14, 6), stop_short=False) is not None
+    game.actions.clear()
+    run(policy, game)
+    assert game.actions[0][2:] == (14, 6)  # The site is still targeted first.
+
+
+# ----- epic 399, slice 2: settling on the movement service -----
+
+
+def _flat_store(blocked=None, width=74):
+    from civ6_ai.state.reader import build_tile
+    from civ6_ai.terrain import TerrainStore
+
+    blocked = blocked or {}
+    store = TerrainStore(map_width=width)
+    tiles = []
+    for ty in range(0, 30):
+        for tx in range(0, 30):
+            kind = blocked.get((tx, ty))
+            extra = {"terrain": "TERRAIN_COAST"} if kind == "water" else {}
+            if kind == "mountain":
+                extra = {"terrain": "TERRAIN_GRASS_MOUNTAIN"}
+            tiles.append(
+                build_tile(tile(x=tx, y=ty, improvement=None, units=[], is_river=False, **extra))
+            )
+    store.learn(tiles)
+    return store
+
+
+def _hostile(x, y, unit_type="UNIT_WARRIOR"):
+    from civ6_ai.state.models import Threat
+
+    return Threat(BARBARIANS, "Barbarians", unit_type, x, y, 100, 100, 10, 0, 3, True)
+
+
+def _danger(store, threats, walk=True):
+    from civ6_ai.movement import Movement
+    from civ6_ai.policies.settling import _Danger
+
+    return _Danger(tuple(threats), 74, (), Movement(store), walk)
+
+
+def test_danger_on_open_ground_is_the_hex_radius():
+    danger = _danger(_flat_store(), [_hostile(12, 12)])
+    for radius in (2, 3):
+        for x in range(4, 22):
+            for y in range(4, 22):
+                assert danger.near(x, y, radius) == (hex_distance(x, y, 12, 12, 74) <= radius)
+    assert danger.count_near(12, 12, 2, 2) == 1
+
+
+def test_a_hostile_walled_in_by_mountains_is_not_near_a_tile_past_them():
+    ring = {t: "mountain" for t in neighbours(12, 12, 74)}
+    danger = _danger(_flat_store(ring), [_hostile(12, 12)])
+    assert not danger.near(15, 12, 3)  # Hex distance 3, but it cannot walk out.
+    assert danger.near(13, 12, 3)  # The ring itself is struck from where it stands.
+    assert _danger(_flat_store(ring), [_hostile(12, 12)], walk=False).near(15, 12, 3)
+
+
+def test_a_route_is_checked_along_the_walk_not_the_straight_line():
+    wall = {(13, y): "water" for y in range(5, 16)}
+    store = _flat_store(wall)
+    danger = _danger(store, [_hostile(13, 10, "UNIT_GALLEY")])
+    start, end = (10, 10), (16, 10)
+    assert (13, 10) in hex_line(start, end, 74)
+    assert (13, 10) not in danger.movement.route_tiles(start, end)
+    assert not danger.on_path(start, end, 0)
+    assert _danger(store, [_hostile(13, 10, "UNIT_GALLEY")], walk=False).on_path(start, end, 0)
+
+
+def test_site_turns_are_the_walk_and_equal_the_hex_estimate_on_open_ground():
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy.terrain = _flat_store()
+    unit = settler(x=10, y=10, max_moves=2.0)
+    for x, y in [(11, 10), (12, 10), (13, 10), (10, 15), (16, 12), (10, 10)]:
+        distance = hex_distance(10, 10, x, y, 74)
+        expected = 0 if distance == 0 else -(-distance // 2)
+        assert (
+            policy._site_turns(unit, SettleSite(x, y, 30, 10, "fresh", (), 0, 0, 0), distance, ())
+            == expected
+        )
+
+
+def test_site_turns_follow_the_walk_round_a_ridge():
+    wall = {(12, y): "mountain" for y in range(2, 14)}
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy.terrain = _flat_store(wall)
+    unit = settler(x=10, y=10, max_moves=2.0)
+    target = SettleSite(14, 10, 30, 10, "fresh", (), 0, 0, 0)
+    distance = hex_distance(10, 10, 14, 10, 74)
+    assert distance == 4  # Two turns as the crow flies.
+    assert policy._site_turns(unit, target, distance, ()) > 2
+
+
+def test_site_turns_without_terrain_are_the_hex_estimate():
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    unit = settler(x=10, y=10, max_moves=2.0)
+    target = SettleSite(14, 10, 30, 10, "fresh", (), 0, 0, 0)
+    assert policy._site_turns(unit, target, 4, ()) == 2
+
+
+def test_a_settler_trip_is_logged_with_its_estimate_and_closed_on_arrival(caplog):
+    game = make_game([settler(x=10, y=14, moves_remaining=2.0)], [alpha()], sites=[site(10, 16)])
+
+    async def arrives(unit_index, x, y):
+        game.actions.append(("move", unit_index, x, y))
+        return f"MOVING_TO|{x},{y}|from:10,14|now_at:{x},{y}"
+
+    game.move_unit = arrives
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy.terrain = _flat_store()
+    with caplog.at_level(logging.INFO, logger="civ6_ai.movement"):
+        run(policy, game)
+    rows = [json.loads(r.getMessage().split("movement_trip ", 1)[1]) for r in caplog.records]
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["kind"], row["goal"], row["outcome"]) == ("settler", [10, 16], "arrived")
+    assert (row["estimated"], row["actual"], row["basis"]) == (1, 1, "walk")
+    assert policy._movement().trips.trip(7) is None
+
+
+def test_a_settler_trip_open_across_turns_is_graded_by_turns_taken():
+    game = make_game([settler(x=10, y=14, moves_remaining=2.0)], [alpha()], sites=[site(10, 20)])
+
+    async def steps(unit_index, x, y):
+        return f"MOVING_TO|{x},{y}|from:10,14|now_at:10,14"  # Never gets there.
+
+    game.move_unit = steps
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy.terrain = _flat_store()
+    run(policy, game)
+    trip = policy._movement().trips.trip(7)
+    assert trip is not None and trip.goal == (10, 20) and trip.estimated == 3
+    game.data["units"] = [settler(x=10, y=20, moves_remaining=2.0)]
+    game.data["overview"] = overview(turn=3, num_cities=1)
+    run(policy, game)
+    assert policy._movement().trips.closed[-1]["actual"] == 3
+
+
+def test_arrival_needs_the_whole_coordinate_pair():
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy._last_turn = 3
+    policy._movement().trips.start(7, "settler", (10, 14), (10, 1), 1, 2)
+    policy._note_arrival(settler(), (10, 1), "MOVING_TO|10,1|now_at:10,10")  # Not there yet.
+    assert policy._movement().trips.trip(7) is not None
+    policy._note_arrival(settler(), (10, 1), "MOVING_TO|10,1|now_at:10,1")
+    assert policy._movement().trips.trip(7) is None
+
+
+def test_stepping_onto_the_site_to_found_records_the_arrival():
+    game = make_game(
+        [settler(x=13, y=10, moves_remaining=2.0)],
+        cities=[alpha()],
+        sites=[site(14, 10, food=40)],
+    )
+
+    async def arrives(unit_index, x, y):
+        return f"MOVING_TO|{x},{y}|from:13,10|now_at:{x},{y}"
+
+    game.move_unit = arrives
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy.terrain = _flat_store()
+    policy._movement().trips.start(7, "settler", (13, 10), (14, 10), 1, 1)
+    target = SettleSite(14, 10, 30, 10, "fresh", (), 0, 0, 0)
+    policy._last_turn = 1
+    asyncio.run(policy._step_and_found(game, settler(x=13, y=10), target, [], lambda *a, **k: None))
+    assert policy._movement().trips.closed[-1]["outcome"] == "arrived"
+
+
+def test_a_ranged_hostile_across_water_counts_part_of_a_hostile():
+    from dataclasses import replace
+
+    ring = {t: "water" for t in neighbours(12, 12, 74)}
+    store = _flat_store(ring)
+    archer = replace(_hostile(12, 12, "UNIT_ARCHER"), ranged_strength=15)
+    one = _danger(store, [archer])
+    assert one.count_near(14, 12, 3) == 0.5  # In range over the water, at the set weight.
+    assert not one.near(14, 12, 3)  # One archer alone is not enough to call the tile near.
+    two = _danger(store, [archer, replace(archer, x=13, y=11)])
+    assert two.count_near(14, 12, 3) >= 1.0 and two.near(14, 12, 3)
+    assert _danger(store, [_hostile(12, 12)]).count_near(14, 12, 3) == 0  # A warrior cannot.
+    assert one.count_near(15, 12, 3) == 0  # Past its range from where it stands.
+    mountain = _flat_store({**ring, (13, 12): "mountain"})
+    assert _danger(mountain, [archer]).count_near(14, 12, 3) == 0  # No line of sight.
+
+
+def test_open_ground_ranged_hostile_counts_in_full():
+    from dataclasses import replace
+
+    archer = replace(_hostile(12, 12, "UNIT_ARCHER"), ranged_strength=15)
+    assert _danger(_flat_store(), [archer]).near(14, 12, 3)
+
+
+def test_a_settler_trip_counts_waits_once_a_turn_and_logs_them():
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    trips = policy._movement().trips
+    trips.start(7, "settler", (10, 14), (10, 20), 1, 3)
+    trips.wait(7, 2)
+    trips.wait(7, 2)
+    trips.wait(7, 3)
+    trips.arrived(7, 5)
+    assert trips.closed[-1]["waits"] == 2
+
+
+def test_a_lost_settler_trip_is_closed_when_nothing_else_runs():
+    game = make_game([], cities=[alpha()])
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy.expansion.target_cities = 1  # Target met and no scout: run returns early.
+    policy._movement().trips.start(7, "settler", (10, 14), (10, 20), 1, 3)
+    run(policy, game)
+    assert policy._movement().trips.trip(7) is None
+    assert policy._movement().trips.closed[-1]["outcome"] == "gone"
+
+
+def test_a_ranged_hostile_with_a_clear_firing_position_counts_despite_a_mountain_at_its_feet():
+    from dataclasses import replace
+
+    # A mountain stands between the archer and the tile, but it can walk to a spot with a view.
+    store = _flat_store({(13, 12): "mountain"})
+    archer = replace(_hostile(12, 12, "UNIT_ARCHER"), ranged_strength=15)
+    assert _danger(store, [archer]).count_near(14, 12, 4) >= 0.5
+    # Walled in, the only firing position is its own tile, and the mountain blocks it.
+    ring = {t: "water" for t in neighbours(12, 12, 74)}
+    walled = _flat_store({**ring, (13, 12): "mountain"})
+    assert _danger(walled, [archer]).count_near(14, 12, 3) == 0
+
+
+def test_a_direct_step_and_found_logs_its_own_trip():
+    game = make_game([settler(x=13, y=10, moves_remaining=2.0)], cities=[alpha()])
+
+    async def arrives(unit_index, x, y):
+        return f"MOVING_TO|{x},{y}|from:13,10|now_at:{x},{y}"
+
+    game.move_unit = arrives
+    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy.terrain = _flat_store()
+    policy._last_turn = 4
+    target = SettleSite(14, 10, 30, 10, "fresh", (), 0, 0, 0)
+    asyncio.run(policy._step_and_found(game, settler(x=13, y=10), target, [], lambda *a, **k: None))
+    row = policy._movement().trips.closed[-1]
+    assert (row["outcome"], row["estimated"], row["actual"]) == ("arrived", 1, 1)
+
+
+# Issue 408: STD_T1_03 T19-23, a settler led out toward a warrior and a slinger.
+def _soldier(uid, x, y, kind="UNIT_WARRIOR"):
+    from civ6_ai.state.models import Unit
+
+    return Unit(uid, uid, kind, "Warrior", x, y, 2.0, 2.0, 100, 100, 8)
+
+
+def _foe(kind, x, y, cs, rs=0):
+    from civ6_ai.state.models import Threat
+
+    return Threat(BARBARIANS, "Barbarian", kind, x, y, 100, 100, cs, rs, 3, True)
+
+
+def _t20_hostiles():
+    return [_foe("UNIT_WARRIOR", 55, 11, 8), _foe("UNIT_SLINGER", 56, 10, 5, 15)]
+
+
+def test_two_hostiles_two_to_three_tiles_from_the_route_make_the_pair_wait():
+    from civ6_ai.policies.settling import trip_danger
+
+    escort = _soldier(9, 59, 10)
+    weighed = trip_danger(
+        escort, [(58, 11), (57, 12)], _t20_hostiles(), [], SettlingSettings(map_width=None)
+    )
+    assert weighed.attackers[-1] == 2
+    assert not weighed.go and weighed.taken > weighed.capacity
+
+
+def test_a_lone_distant_hostile_lets_the_pair_go():
+    from civ6_ai.policies.settling import trip_danger
+
+    escort = _soldier(9, 59, 10)
+    weighed = trip_danger(
+        escort, [(58, 11), (57, 12)], _t20_hostiles()[:1], [], SettlingSettings(map_width=None)
+    )
+    assert weighed.go
+
+
+def test_friends_near_the_route_raise_what_can_be_absorbed():
+    from civ6_ai.policies.settling import trip_danger
+
+    s = SettlingSettings(map_width=None)
+    escort = _soldier(9, 59, 10)
+    friends = [_soldier(10 + i, 58, 10 + i) for i in range(2)]
+    alone = trip_danger(escort, [(58, 11), (57, 12)], _t20_hostiles(), [], s)
+    backed = trip_danger(escort, [(58, 11), (57, 12)], _t20_hostiles(), friends, s)
+    assert backed.friends == 2 and backed.capacity > alone.capacity and backed.go
+
+
+def test_a_flee_picks_the_tile_no_hostile_can_reach_over_the_nearer_one():
+    from civ6_ai.policies.settling import flee_tile_score
+
+    s = SettlingSettings(map_width=None)
+    reach = {(58, 11), (58, 10), (57, 11)}  # What the slinger can hit next turn.
+    near = flee_tile_score((58, 11), [reach], [], [(60, 10)], s)
+    safe = flee_tile_score((59, 12), [reach], [], [(60, 10)], s)
+    assert near.danger == 1 and safe.danger == 0 and safe.total > near.total
+
+
+def test_a_city_or_a_soldier_beside_the_tile_is_cover():
+    from civ6_ai.policies.settling import flee_tile_score
+
+    s = SettlingSettings(map_width=None)
+    bare = flee_tile_score((59, 12), [], [], [(60, 10)], s)
+    guarded = flee_tile_score((59, 12), [], [(59, 13)], [(60, 10)], s)
+    city = flee_tile_score((60, 10), [], [], [(60, 10)], s)
+    assert guarded.total > bare.total and city.cover == s.flee_city_gain
+
+
+def test_a_settler_in_a_city_waits_when_the_route_danger_is_more_than_the_escort_absorbs():
+    # Issue 408, the T19-21 layout: one escort, two hostile units 2 to 3 tiles from the route.
+    escort = unit_info(unit_id=9, unit_index=9, x=10, y=10, combat_strength=8)
+    spare = unit_info(unit_id=8, unit_index=8, x=10, y=10, combat_strength=8)
+    game = make_game(
+        [settler(), escort, spare],
+        cities=[alpha()],
+        threats=[_t("UNIT_WARRIOR", 14, 8, 8), _t("UNIT_SLINGER", 14, 12, 5)],
+        sites=[site(15, 10, food=40)],
+    )
+    policy = _policy()
+    run(policy, game)
+    moved = [a for a in game.actions if a[0] == "move_unit"]
+    assert not moved
+    assert policy.decisions[-1].action == "hold"
+
+
+def test_a_fleeing_settler_picks_a_tile_the_hostile_cannot_reach_next_turn():
+    # Issue 408: fleeing "to the nearest city" by the next step ended inside the slinger's reach.
+    game, policy = _escort_pair_game({}, x=13, y=14)
+    game.data["units"] = [settler(x=13, y=14, moves_remaining=2.0)]
+    game.data["threats"] = [barbarian(13, 12), barbarian(15, 14)]
+    run(policy, game)
+    decision = policy.decisions[-1]
+    assert decision.action == "flee"
+    assert "danger 0" in decision.reason  # A tile neither hostile can attack next turn.
+
+
+def test_flee_tiles_beyond_a_hostile_in_a_corridor_are_not_reachable():
+    # Codex on #409: a hostile on a bottleneck must not leave tiles behind it "reachable".
+    walls = {(x, y): "mountain" for x in range(8, 20) for y in range(2, 20) if y != 14}
+    game, policy = _escort_pair_game(walls, x=13, y=14)
+    policy._last_turn = 5
+    from civ6_ai.policies.settling import _Danger
+
+    settler_ = _soldier(7, 13, 14, "UNIT_SETTLER")
+
+    danger = _Danger((_foe("UNIT_WARRIOR", 14, 14, 8),), 74, movement=policy._movement())
+    _, scores = policy._safest_tile(settler_, [(10, 10)], danger, [settler_])
+    assert scores and all(f.tile[0] <= 13 for f in scores)
+
+
+def test_the_trip_projection_follows_terrain_costs_not_moves_times_turn():
+    game, policy = _escort_pair_game({}, x=10, y=14)
+    movement = policy._movement()
+    first = movement.next_step((10, 14), (14, 6), 2)
+    second = movement.next_step(first, (14, 6), 2)
+    assert second != first

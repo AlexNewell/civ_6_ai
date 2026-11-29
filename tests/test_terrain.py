@@ -117,3 +117,72 @@ def test_a_camp_behind_a_strait_is_no_threat_to_the_far_side():
 
 def test_a_camp_read_is_the_camp_improvement():
     assert CAMP_IMPROVEMENT == "IMPROVEMENT_BARBARIAN_CAMP"
+
+
+def test_step_toward_goes_around_a_mountain_and_water_and_avoids_refused_tiles():
+    t = store({(2, 5): "m", (2, 4): "w", (2, 6): "w"})
+    step = t.step_toward((0, 5), (6, 5), 2)
+    assert step is not None and step not in {(2, 5), (2, 4), (2, 6)}
+    assert t.step_toward((0, 5), (6, 5), 2, avoid={(1, 5)}) != (1, 5)
+    assert t.step_toward((0, 5), (6, 5), 2, stop_short=True) is not None
+    path = t.path_to((0, 5), (6, 5))
+    assert path[-1] == (6, 5) and (2, 5) not in path
+
+
+def test_step_toward_spends_no_more_than_the_moves():
+    t = store({(1, 5): "f", (1, 4): "f", (1, 6): "f", (1, 3): "f", (1, 7): "f"})
+    assert t.step_toward((0, 5), (6, 5), 2) is not None
+    assert t.path_to((0, 5), (0, 5)) == []
+
+
+def test_paths_never_enter_rows_beyond_the_map():
+    mountains = {(11, 9): "m", (9, 8): "m", (10, 8): "m", (11, 8): "m", (12, 8): "m", (13, 8): "m"}
+    t = store(mountains | {(x, 9): "g" for x in (9, 10, 12, 13)})
+    t.map_height = 10
+    path = t.path_to((10, 9), (12, 9))
+    assert path is None or all(y <= 9 for _, y in path)
+
+
+def test_a_goal_beyond_the_rows_read_so_far_is_still_reachable():
+    t = store({})  # Rows 0..9 are known; the map is 46 rows high.
+    t.map_height = 46
+    path = t.path_to((5, 8), (5, 14))
+    assert path is not None and path[-1] == (5, 14)
+
+
+def test_step_toward_passes_over_occupied_tiles_and_gives_none_when_all_are_taken():
+    t = store({})
+    far = t.step_toward((0, 5), (6, 5), 2)
+    assert t.step_toward((0, 5), (6, 5), 2, occupied={far}) not in (None, far)
+
+
+def test_a_taken_farthest_path_tile_gives_a_free_side_tile_as_close_to_the_goal():
+    # Issue 377 live: the only in-reach tile on the one cheapest path held our Warrior, while a
+    # side tile two steps away was just as near the goal and free.
+    t = store({})
+    start, goal = (0, 5), (6, 5)
+    far = t.step_toward(start, goal, 2)
+    step = t.step_toward(start, goal, 2, occupied={far})
+    assert step is not None and step != far
+    left = lambda tile: len(t.path_to(tile, goal))  # noqa: E731
+    assert left(step) <= left(far) + 1 and left(step) < len(t.path_to(start, goal))
+    # Not water or a mountain: a side tile of either kind is never picked.
+    walled = store({(1, 4): "w", (1, 6): "m"})
+    first = walled.step_toward(start, goal, 2)
+    pick = walled.step_toward(start, goal, 2, occupied={first})
+    assert pick is None or walled.step_cost(*pick, naval=False) is not None
+    # Every tile the unit can reach holds a unit of ours: hold.
+    reach = {tile for tile in walled.reach(0, 5, 2, False, 1)} - {start}
+    assert walled.step_toward(start, goal, 2, occupied=reach) is None
+    # A tile that makes no progress is never picked.
+    assert t.step_toward(start, start[:1] + (5,), 2, occupied=set()) is None
+
+
+def test_the_fallback_step_never_crosses_a_refused_tile():
+    # Codex on #378: a refused tile was crossed while expanding reach, so a tile three steps
+    # away by the legal route was picked with two moves.
+    t = store({})
+    step = t.step_toward((3, 5), (7, 5), 2, avoid={(4, 5)}, occupied={(4, 4), (5, 4)})
+    assert step != (5, 5)
+    if step is not None:
+        assert len(t.path_to((3, 5), step, {(4, 5)})) <= 2

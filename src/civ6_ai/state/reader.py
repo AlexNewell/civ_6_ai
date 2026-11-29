@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
 # Civ VI's Small map. Used to measure distance across the east-west wrap.
 STANDARD_MAP_WIDTH = 74
+STANDARD_MAP_HEIGHT = 46
 CITY_THREAT_RADIUS = 4  # City attacks reach 2 tiles, and most land units move 2 a turn.
 _IDLE_BUILDS = {"", "nothing", "NONE"}
 _RESOURCE_CLASSES = {"strategic", "luxury", "bonus"}
@@ -402,6 +403,7 @@ def build_empire(
         golden_threshold=overview.era_golden_threshold,
         game_speed=overview.game_speed,
         max_turns=overview.max_turns,
+        difficulty=str(getattr(overview, "difficulty", "") or ""),
         government=government.government_type,
         policy_slots=tuple(
             PolicySlot(slot.slot_index, slot.slot_type, _policy_in(slot))

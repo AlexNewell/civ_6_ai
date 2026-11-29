@@ -437,6 +437,34 @@ def test_a_unit_that_cannot_fortify_until_healed_just_fortifies():
     assert game.orders("fortify") == [("fortify", 1)]
 
 
+def _hurt_beside_a_held_city():
+    # Real log (STD_T1_04, T66-T68): a hurt warrior's home city held a garrison, so it went to a
+    # tile beside the city. The next turns it got no order at all, and was killed at 15 hp.
+    garrison = warrior(uid=2)
+    game = MilitaryGame([garrison, warrior(uid=1, x=13, y=10, health=40)], [barbarian(x=15, y=10)])
+    return game, garrison
+
+
+def test_a_hurt_unit_whose_city_is_held_still_gets_an_order_on_the_next_turn():
+    game, garrison = _hurt_beside_a_held_city()
+    policy = MilitaryPolicy()
+    run(policy, game)
+    assert [a for a in game.orders() if a[1] == 1]  # The first turn: a tile beside the city.
+    game.actions.clear()
+    game.data["units"] = [garrison, warrior(uid=1, x=11, y=10, health=30)]
+    game.data["overview"] = overview(turn=21, num_cities=1)
+    run(policy, game)
+    assert [a for a in game.orders() if a[1] == 1]  # Not left standing without an order.
+
+
+def test_a_hurt_unit_whose_walk_home_is_refused_heals_where_it_stands():
+    game = MilitaryGame([warrior(x=13, y=10, health=40)])
+    policy = MilitaryPolicy()
+    policy._refused[1, "move"] = 25  # A game refusal of a move, remembered for a few turns.
+    run(policy, game)
+    assert game.orders("heal") == [("heal", 1)]
+
+
 def test_a_unit_healing_is_forgotten_when_it_dies():
     game = MilitaryGame([warrior(health=40)])
     policy = MilitaryPolicy()

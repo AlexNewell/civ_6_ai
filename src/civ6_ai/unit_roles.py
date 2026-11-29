@@ -136,6 +136,9 @@ def _unavailable(policy: Any, t: Any, unit: Any) -> str | None:
         return "turn's order cap used"
     if t.calls.get(unit.unit_id, 0) >= s.attempts_per_unit:
         return "per-unit order cap used"
+    for kind in ("heal", "move"):
+        if policy._refused.get((unit.unit_id, kind), -1) >= t.turn:
+            return f"{kind} set aside after a refusal"
     return None
 
 

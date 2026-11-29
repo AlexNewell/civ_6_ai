@@ -2604,7 +2604,12 @@ class MilitaryPolicy:
             return weight * hostiles + hex_distance(*p, city.x, city.y, width)
 
         mv = self._mv()
-        field = mv.turn_field(here, max(1.0, unit.moves)) if mv is not None else None
+        hostile_tiles = {(th.x, th.y) for th in t.threats if th.hostile}
+        field = (
+            mv.turn_field(here, max(1.0, unit.moves), avoid=hostile_tiles)
+            if mv is not None
+            else None
+        )
         if field is not None:
             found = {p for p, turns in field.items() if turns == 1}
         else:

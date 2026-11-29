@@ -465,6 +465,36 @@ def test_a_hurt_unit_whose_walk_home_is_refused_heals_where_it_stands():
     assert game.orders("heal") == [("heal", 1)]
 
 
+def test_a_hurt_unit_beside_its_held_city_steps_out_of_reach_instead_of_fortifying():
+    # Issue 424 (STD_T1_03 T69-T70): an archer at 45 hp beside its held city fortified in place
+    # next to the enemy and died. With no terrain known, reach is the hostile's moves plus one.
+    garrison = warrior(uid=2)
+    hurt = warrior(uid=1, x=11, y=10, health=45)
+    game = MilitaryGame([garrison, hurt], [barbarian(x=14, y=10)])
+    policy = MilitaryPolicy()
+    run(policy, game)
+    moves = [a for a in game.orders("move") if a[1] == 1]
+    assert moves and not [a for a in game.orders("fortify") if a[1] == 1]
+    assert hex_distance(*moves[-1][2:], 14, 10) > 3  # Out of the barbarian's reach.
+    mine = [d for d in policy.decisions if d.unit_id == 1]
+    assert "stepped to a tile" in mine[-1].reason
+
+
+def test_a_hurt_unit_with_no_safer_tile_still_fortifies():
+    garrison = warrior(uid=2)
+    game = MilitaryGame([garrison, warrior(uid=1, x=11, y=10, health=45)], [barbarian(x=12, y=10)])
+    run(MilitaryPolicy(), game)
+    assert [a for a in game.orders() if a[1] == 1 and a[0] in ("fortify", "heal", "attack")]
+
+
+def test_the_escape_weight_at_zero_keeps_the_old_fortify():
+    garrison = warrior(uid=2)
+    game = MilitaryGame([garrison, warrior(uid=1, x=11, y=10, health=45)], [barbarian(x=14, y=10)])
+    settings = dataclasses.replace(MilitarySettings(), escape_threat_weight=0.0)
+    run(MilitaryPolicy(settings), game)
+    assert not [a for a in game.orders("move") if a[1] == 1 and hex_distance(*a[2:], 14, 10) > 3]
+
+
 def test_a_unit_healing_is_forgotten_when_it_dies():
     game = MilitaryGame([warrior(health=40)])
     policy = MilitaryPolicy()

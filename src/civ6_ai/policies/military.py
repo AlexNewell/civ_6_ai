@@ -325,6 +325,10 @@ class MilitarySettings:
     fallback_tiles: int = (
         2  # Other tiles tried for a unit whose move was refused, before it fortifies.
     )
+    # Issue 424. A hurt unit whose fallback would fortify it in place, in reach of hostiles,
+    # weighs the tiles it reaches this turn: each hostile that can hit a tile costs this much,
+    # each tile from the city costs 1, and it moves only when a tile beats staying. 0 turns it off.
+    escape_threat_weight: float = 10.0
     split_stacks: bool = True  # Move all but one unit off a tile that two of ours share.
     stack_tiles: int = 4  # Tiles tried for a unit leaving a stack, as the game may refuse some.
     defend_radius: int = 3  # A target this close to one of our cities is on our doorstep.
@@ -2562,6 +2566,63 @@ class MilitaryPolicy:
         ordered = sorted(found, key=lambda p: (hex_distance(unit.x, unit.y, *p, width), p))
         return ordered[: s.fallback_tiles]
 
+    def _hostiles_reaching(self, t: _Turn, p: tuple[int, int]) -> int:
+        """How many hostile units can attack the tile next turn (hex distances with no terrain)."""
+        s = self.settings
+        reach_of = self._hostile_reach(t)
+        count = 0
+        for h in t.threats:
+            if not h.hostile:
+                continue
+            tiles = reach_of(h)
+            if tiles is None:
+                shot = s.camp_hostile_range if h.ranged_strength > 0 else 1
+                hit = hex_distance(h.x, h.y, *p, s.map_width) <= s.camp_hostile_moves + shot
+            else:
+                hit = p in tiles
+            count += hit
+        return count
+
+    def _escape_tile(
+        self, t: _Turn, unit: Unit, city: City
+    ) -> tuple[tuple[int, int], int, int] | None:
+        """Issue 424: for a hurt unit about to fortify in reach of hostiles, the tile it reaches
+        this turn with the lowest cost (`escape_threat_weight` per hostile in reach, plus the
+        distance to the city), if that beats staying. Returns (tile, hostiles now, hostiles there).
+        """
+        s = self.settings
+        weight = s.escape_threat_weight
+        if weight <= 0 or unit.hp >= s.weights.heal_below * unit.max_hp:
+            return None
+        here = (unit.x, unit.y)
+        now = self._hostiles_reaching(t, here)
+        if now == 0:
+            return None
+        width = s.map_width
+
+        def cost(p: tuple[int, int], hostiles: int) -> float:
+            return weight * hostiles + hex_distance(*p, city.x, city.y, width)
+
+        mv = self._mv()
+        field = mv.turn_field(here, max(1.0, unit.moves)) if mv is not None else None
+        if field is not None:
+            found = {p for p, turns in field.items() if turns == 1}
+        else:
+            found = {p for p in neighbours(*here, width)}
+        taken = {self._pos(t, u) for u in t.units if u.unit_id != unit.unit_id}
+        taken |= {(th.x, th.y) for th in t.threats} | t.blocked | {(city.x, city.y)}
+        best = None
+        for p in sorted(found - taken - {here}):
+            if not self._passable(p):
+                continue
+            hostiles = self._hostiles_reaching(t, p)
+            key = (cost(p, hostiles), p)
+            if best is None or key < best[0]:
+                best = (key, p, hostiles)
+        if best is None or best[0][0] >= cost(here, now):
+            return None
+        return best[1], now, best[2]
+
     async def _fallback(
         self, game: MilitaryGame, t: _Turn, unit: Unit, city: City, action: str
     ) -> None:
@@ -2596,6 +2657,26 @@ class MilitaryPolicy:
                 self._log(t, unit, action, "fallback move refused", goal, result=result or "")
         if t.actions >= s.max_actions:
             return
+        escape = self._escape_tile(t, unit, city)
+        if escape is not None:
+            goal, now, then = escape
+            result = await self._order(t, unit, "fallback", game.move_unit(unit.unit_index, *goal))
+            if result is not None and move_succeeded(result):
+                t.acted.add(unit.unit_id)
+                self._leave(t, unit)
+                t.placed[unit.unit_id] = self._reached(result, goal)
+                self._log(
+                    t,
+                    unit,
+                    action,
+                    f"hurt, in reach of {now} hostile(s), so stepped to a tile in reach of {then}",
+                    goal,
+                    result=result,
+                )
+                return
+            self._learn_full_tile(t, result)
+            if t.actions >= s.max_actions:
+                return
         result = await self._order(t, unit, "fallback", game.fortify_unit(unit.unit_index))
         if result is not None and action_succeeded(result):
             t.acted.add(unit.unit_id)

@@ -58,6 +58,10 @@ SETTLER = "UNIT_SETTLER"
 SCOUT = "UNIT_SCOUT"
 # Decisions that leave a settler waiting with nowhere to go this turn (issue 283).
 _HELD_ACTIONS = frozenset({"hold", "no_site"})
+# A settler that waits ends its moves for the turn: a path the game queued on an earlier turn
+# (`STOPPED_MID_PATH`) otherwise carries it on alone at the end of the turn (issue 426: on T79
+# the escort gathered, the settler walked on to the site and was captured).
+_STAY_ACTIONS = frozenset({"hold", "escort_gather"})
 _WAIT_ACTIONS = frozenset({"hold", "flee", "escort_gather"})  # Turns not spent walking.
 
 # Fog rays follow civ6-mcp's strategic map query, which steps along these offsets from a city.
@@ -136,6 +140,9 @@ class SettlingSettings:
     ranged_reach_weight: float = 0.5
     flee_radius: int = 2  # A settler this close to a hostile unit runs.
     flee_mounted_extra: int = 2  # A mounted hostile unit is this many tiles further a danger.
+    # The same for a settler's walk: a route this much further from a mounted hostile unit
+    # still needs an escort (issue 426). 0 keeps the old flat `threat_radius`.
+    path_mounted_extra: int = 2
     flee_escorted_hostiles: int = 2  # An escort is no cover against this many hostile units near.
     # Issue 408 (STD_T1_03 T19-23, every run): one escort led a settler out toward two hostile
     # units 2 to 3 tiles away; it fled onto a tile one of them reached and was captured. Leaving
@@ -534,7 +541,7 @@ class SettleDecision:
 
 
 class SettlingGame(GameReads, Protocol):
-    """The reads plus the three actions this policy takes."""
+    """The reads plus the actions this policy takes (`skip_unit` is used when the game has it)."""
 
     async def move_unit(self, unit_index: int, target_x: int, target_y: int) -> str: ...
 
@@ -969,8 +976,8 @@ class _Danger:
                 return False
         return True
 
-    def near(self, x: int, y: int, radius: int) -> bool:
-        return sum(self._weight(t, x, y, radius) for t in self.threats if t.hostile) >= 1.0
+    def near(self, x: int, y: int, radius: int, mounted_extra: int = 0) -> bool:
+        return self.count_near(x, y, radius, mounted_extra) >= 1.0
 
     def count_near(self, x: int, y: int, radius: int, mounted_extra: int = 0) -> float:
         """Hostile units that can be on the tile next turn (a ranged one that can only shoot it
@@ -986,12 +993,16 @@ class _Danger:
             if t.hostile
         )
 
-    def on_path(self, start: tuple[int, int], end: tuple[int, int], radius: int) -> bool:
+    def on_path(
+        self, start: tuple[int, int], end: tuple[int, int], radius: int, mounted_extra: int = 0
+    ) -> bool:
+        """A hostile unit near the walk. A mounted one reaches `mounted_extra` further (issue
+        426: a lone settler walked to a site 4 tiles from a horseman and was captured)."""
         if self.walk and self.movement is not None:
             route = self.movement.route_tiles(start, end)[1:]  # The walk, not the straight line.
         else:
             route = straight_line(*start, *end, self.map_width)[1:]
-        return any(self.near(x, y, radius) for x, y in route)
+        return any(self.near(x, y, radius, mounted_extra) for x, y in route)
 
 
 @dataclass
@@ -1044,6 +1055,8 @@ class SettlingPolicy:
     # in a row each has found no site.
     _founded: set[int] = field(default_factory=set, init=False, repr=False)
     _held_now: set[int] = field(default_factory=set, init=False, repr=False)
+    _stay_now: dict[int, int] = field(default_factory=dict, init=False, repr=False)
+    _flee_ends: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
     _no_site_turns: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _rival_cities: list[tuple[int, int, int]] = field(default_factory=list, init=False, repr=False)
     # Every rival city seen on a visible tile, by tile, with its last seen population. The game
@@ -1079,6 +1092,8 @@ class SettlingPolicy:
         scouts = [u for u in units if u.unit_type == SCOUT and u.can_move]
         self._founded = set()
         self._held_now = set()
+        self._stay_now = {}
+        self._flee_ends = {}
         self.expansion.held_settlers = 0
         self._scout_alive = any(u.unit_type == SCOUT for u in units)
         self._fog_can = getattr(game, "execute_lua", None) is not None
@@ -1151,6 +1166,7 @@ class SettlingPolicy:
                     claimed,
                 )
         self.expansion.held_settlers = len(self._held_now)
+        await self._end_stays(game, units, city_tiles)
         self._survey(settlers, units, exploration, city_tiles, danger, turn)
         for rank, scout in enumerate(sorted(scouts, key=lambda u: u.unit_id)):
             look = self._look_points[rank % len(self._look_points)] if self._look_points else None
@@ -1329,6 +1345,30 @@ class SettlingPolicy:
             x = round(mx) % width if width else round(mx)
             placed.append((x, round(my), s.rival_city_default_pop - 2))
         return placed
+
+    async def _end_stays(self, game, units: list[Unit], city_tiles: list[tuple[int, int]]) -> None:
+        """End the moves of each settler that waits this turn (`_STAY_ACTIONS`), and of a combat
+        unit on the tile a settler fled to: its own queued path would walk it off and leave the
+        settler alone (issue 426, STD_T1_03 T80: the escort walked on and the settler was taken).
+        A city tile is left out: the city covers the settler, and its garrison keeps its moves.
+        """
+        skip = getattr(game, "skip_unit", None)
+        if skip is None:
+            return
+        stays = dict(self._stay_now)
+        for tile in set(self._flee_ends.values()) - set(city_tiles):
+            for u in units:
+                if u.is_combat and u.can_move and (u.x, u.y) == tile:
+                    stays.setdefault(u.unit_id, u.unit_index)
+        for uid, index in sorted(stays.items()):
+            try:
+                result = await skip(index)
+            except ConnectionError:
+                raise
+            except Exception:
+                log.exception("Ending the moves of waiting settler %s failed", uid)
+                continue
+            log.debug("settler %s waits, moves ended: %s", uid, result)
 
     def _forget_gone_units(self, units: Iterable[Unit], turn: int) -> None:
         """Drop what is kept per unit once the unit is gone, and any expired set-asides."""
@@ -1554,7 +1594,7 @@ class SettlingPolicy:
             if rejected is None and not escorted and danger.near(site.x, site.y, s.threat_radius):
                 rejected = HOSTILE_NEAR_SITE
             path_threat = rejected is None and danger.on_path(
-                (settler.x, settler.y), (site.x, site.y), s.threat_radius
+                (settler.x, settler.y), (site.x, site.y), s.threat_radius, s.path_mounted_extra
             )
             # Issue 288: a camp or its units may lurk in the fog beside the site.
             recent_near = rejected is None and danger.recent_near(
@@ -1649,6 +1689,13 @@ class SettlingPolicy:
         def record(action: str, reason: str, target=None, result: str = "") -> None:
             if action in _HELD_ACTIONS:
                 self._held_now.add(settler.unit_id)
+            if action in _STAY_ACTIONS:
+                self._stay_now[settler.unit_id] = settler.unit_index
+            else:
+                self._stay_now.pop(settler.unit_id, None)
+            ended = re.search(r"now_at:(-?\d+),(-?\d+)", str(result)) if action == "flee" else None
+            if ended:
+                self._flee_ends[settler.unit_id] = (int(ended.group(1)), int(ended.group(2)))
             if action in _WAIT_ACTIONS:
                 self._movement().trips.wait(settler.unit_id, turn)
             self._record(
@@ -1733,7 +1780,7 @@ class SettlingPolicy:
             return
         if settler.unit_id in self._fled:
             claim = self._fled[settler.unit_id]
-            if danger.on_path((settler.x, settler.y), claim, s.threat_radius):
+            if danger.on_path((settler.x, settler.y), claim, s.threat_radius, s.path_mounted_extra):
                 # Only that route is backed off from; another site may still be taken.
                 usable = [c for c in usable if (c.x, c.y) != claim]
                 if not usable:

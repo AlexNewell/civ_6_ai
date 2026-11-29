@@ -182,6 +182,18 @@ class ProductionWeights:
     # Border growth, a tile purchase or another build changes a city's placements, so the cached
     # adjacency is read again after this many turns (a review finding on the first version).
     holy_site_reread_turns: int = 10
+    # Issue 430: the settler is built where it arrives soonest. A city whose own settler takes
+    # more than `settler_peer_margin` turns longer than the soonest another eligible city could
+    # deliver one (that city's remaining build plus the settler at its production) has its
+    # settler score multiplied by `settler_peer_factor`. Evidence (90-turn runs, pr427): a 4.5
+    # production city set the settler on T40 and T33 and took about 18 turns, while a 12.0 and an
+    # 8.0 production city that freed up two turns later would have taken about 7. A 2-turn gap
+    # is noise (cities are rarely evenly matched), so the margin is 6. 0.3 takes the settler
+    # from about 14 to 4 (about 19 to 6 when boosted), under an ordinary option, yet it is a
+    # cost and not a filter: with nothing else on offer the city still builds it. 1.0 turns the
+    # comparison off.
+    settler_peer_margin: float = 6.0
+    settler_peer_factor: float = 0.3
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -190,6 +202,65 @@ class ProductionWeights:
                 continue
             if value < 0 or not math.isfinite(value):
                 raise ValueError(f"Weight {item.name} must be a finite number of at least 0")
+
+
+@dataclass(frozen=True)
+class SettlerPeer:
+    """A city that could build the empire's settler: eligible, and when it is free."""
+
+    city_id: int
+    name: str
+    production: float  # Per turn.
+    wait: int  # Turns until its current build ends (0 when idle).
+
+
+def settler_peers(cities: Iterable[City], ctx: "ProductionContext") -> tuple[SettlerPeer, ...]:
+    """The cities eligible to build a settler: safe, fed, grown, and not already building one."""
+    out = []
+    for c in cities:
+        if (
+            is_pressed(c, ctx)
+            or c.city_id in ctx.threatened
+            or is_starving(c)
+            or c.pop < _SETTLER_MIN_POP
+            or c.production <= 0
+            or (c.building is not None and canonical(c.building) == "UNIT_SETTLER")
+        ):
+            continue
+        out.append(
+            SettlerPeer(c.city_id, c.name, c.production, 0 if c.is_idle else c.build_turns_left)
+        )
+    return tuple(out)
+
+
+def faster_settler_peer(
+    city_id: int, cost: float, peers: Iterable[SettlerPeer]
+) -> tuple[SettlerPeer, int] | None:
+    """The other city that would deliver a settler soonest, with its ETA in turns, or None.
+
+    ETA is the turns left on its current build plus the settler's cost over its production,
+    rounded up. `cost` is empire-wide, so the option in the city being chosen gives it.
+    """
+    best: tuple[SettlerPeer, int] | None = None
+    for p in peers:
+        if p.city_id == city_id or p.production <= 0:
+            continue
+        eta = p.wait + math.ceil(cost / p.production)
+        if best is None or eta < best[1]:
+            best = (p, eta)
+    return best
+
+
+def settler_peer_factor(
+    city_id: int, turns: int, cost: float, peers: Iterable[SettlerPeer], w: ProductionWeights
+) -> float:
+    """Issue 430: the settler score multiplier, below 1 when another city is clearly sooner."""
+    if w.settler_peer_factor >= 1.0:
+        return 1.0
+    best = faster_settler_peer(city_id, cost, peers)
+    if best is not None and turns - best[1] > w.settler_peer_margin:
+        return w.settler_peer_factor
+    return 1.0
 
 
 @dataclass(frozen=True)
@@ -248,6 +319,8 @@ class ProductionContext:
     # Issue 283: settlers on the map that settling held this turn (no site, or no safe route and
     # no escort). While one waits, another settler could do no more than it.
     held_settlers: int = 0
+    # Issue 430: cities that could build a settler (`SettlerPeer`), for comparing delivery times.
+    settler_peers: tuple["SettlerPeer", ...] = field(default=(), compare=False)
     idle_builders: int = 0  # Builders that found no job on offer the last time they ran (1.45).
     spare_jobs: int | None = None  # Jobs no builder holds; None when not known this turn.
     # Each city's growth plan (`growth.py`). Empty: food and housing items score the old way.
@@ -732,7 +805,10 @@ def _unit_score(
             or not ctx.sites_ok
         ):
             return 0.0
-        return (_BEHIND_SETTLER_SCORE if boosted else 14.0) * w.expansion
+        base = (_BEHIND_SETTLER_SCORE if boosted else 14.0) * w.expansion
+        return base * settler_peer_factor(
+            city.city_id, option.turns, option.cost, ctx.settler_peers, w
+        )
     if kind == "UNIT_BUILDER":
         wanted = max(1, ctx.num_cities) - ctx.builders
         if ctx.builders > 0:
@@ -1913,6 +1989,7 @@ class CityProductionPolicy:
             context,
             sites_ok=self.expansion.sites_ok(empire.turn),
             held_settlers=self.expansion.held_settlers,
+            settler_peers=settler_peers(cities, context),
             scouts_built=self.scouts_built,
             growth=growth,
         )

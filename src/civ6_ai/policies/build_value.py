@@ -54,6 +54,7 @@ from civ6_ai.policies.production import (
     _yield_value,
     canonical,
     defence_strength,
+    faster_settler_peer,
     hostiles_near,
     is_pressed,
     under_threat,
@@ -224,6 +225,9 @@ class DecisionInputs:
     pressed: bool = False
     holy_site_adjacency: int = 0  # 0: not read, or none fits.
     camp_in_reach: bool = False  # A camp force is short and this city is in reach of the camp.
+    # Issue 430: this city's settler turns, and the soonest other eligible city's id, name, ETA.
+    settler_turns: int | None = None
+    settler_peer: list[Any] | None = None
     growth: dict[str, Any] | None = None  # stance, housing_gap, food_gap, gap.
     reading: dict[str, Any] | None = None  # Threat map: threat, fog, cover, damage, net, turns.
 
@@ -618,6 +622,12 @@ def decision_record(
         for o in offered
         if id(o) not in kept
     ]
+    settler = next((o for o in offered if o.item == "UNIT_SETTLER"), None)
+    peer = (
+        None
+        if settler is None
+        else faster_settler_peer(city.city_id, settler.cost, ctx.settler_peers)
+    )
     plan = ctx.growth.get(city.city_id)
     reading = ctx.readings.get(city.city_id)
     turns_left = getattr(reading, "turns", None)
@@ -652,6 +662,8 @@ def decision_record(
         under_threat=under_threat(city, ctx),
         pressed=is_pressed(city, ctx),
         holy_site_adjacency=ctx.holy_site_adjacency,
+        settler_turns=None if settler is None else settler.turns,
+        settler_peer=None if peer is None else [peer[0].city_id, peer[0].name, peer[1]],
         camp_in_reach=ctx.camp_units > 0
         and (
             ctx.camp_target is None

@@ -70,6 +70,7 @@ from civ6_ai.policies.production import (
     ProductionContext,
     ProductionWeights,
     build_context,
+    camp_demand_gate,
     camp_unit_value,
     canonical,
     defence_strength,
@@ -519,6 +520,7 @@ class GoldPolicy:
                     sites_ok=self.expansion.sites_ok(empire.turn),
                     held_settlers=self.expansion.held_settlers,
                 )
+                context = camp_demand_gate(context, self.weights)  # Issue 416, as production.
             ranked = rank_production(city, options, context, self.weights)
             if context.camp_units > 0:
                 if city in threatened:

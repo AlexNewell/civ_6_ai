@@ -122,6 +122,14 @@ class ProductionWeights:
     # Issue 275: while a camp's force is short, at most this share of the cities (rounded down, at
     # least one) build units for it, so districts and settlers keep running in the rest.
     camp_share: float = 0.5
+    # Issue 416: build and buy units for a camp force only while the camp blocks expansion (a
+    # settler held, or no safe site). With demand on whenever a force was short, the force was
+    # rarely used: on STD_T1_01 four camp units were built while the plan's available count stayed
+    # 1 of 19. Off (a local experiment, production and gold), score at T90 rose 202 to 257
+    # (STD_T1_04) and 258 to 321 (STD_T1_01), with STD_T1_03 unchanged; idle camp and spare
+    # unit-turns fell by more than half. Costs: more units lost on STD_T1_04 and the T83 camp on
+    # STD_T1_01. True restores demand whenever a camp force is short, as for a working camp mission.
+    camp_demand_when_open: bool = False
     # Turns a one-city empire holds back builders to put the first settler first. 0 turns it off.
     builder_hold_turns: int = _FIRST_SETTLER_TURNS
     # Issue 299: score of a Monument in a city with no culture building and no threat, in place of
@@ -312,6 +320,16 @@ def _counted_as(item: str) -> tuple[str, ...]:
     if stats is not None and stats[4] != "RECON":
         return ("army",)
     return ()
+
+
+def camp_demand_gate(ctx: "ProductionContext", weights: "ProductionWeights") -> "ProductionContext":
+    """Issue 416: drop camp demand while the camp does not block expansion, unless the weights
+    keep it. Call after `sites_ok` and `held_settlers` are set: they decide the blocking."""
+    if weights.camp_demand_when_open or ctx.camp_units <= 0:
+        return ctx
+    if ctx.held_settlers > 0 or not ctx.sites_ok:
+        return ctx
+    return replace(ctx, camp_units=0)
 
 
 def build_context(
@@ -1898,6 +1916,7 @@ class CityProductionPolicy:
             scouts_built=self.scouts_built,
             growth=growth,
         )
+        context = camp_demand_gate(context, self.weights)
         if self.weights.wonder_races:
             # Issue 328: the race inputs are read only when the setting is on. The difficulty
             # comes from the overview `build_empire` already holds. Rival progress per wonder is

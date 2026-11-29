@@ -2142,3 +2142,23 @@ def test_walls_are_worth_the_damage_they_save_not_the_damage_they_take():
     melee = walls_score(walls_ctx(damage=20.0, wall_damage=3.0))
     siege = walls_score(walls_ctx(damage=20.0, wall_damage=20.0))
     assert melee > siege
+
+
+def test_issue_416_camp_demand_is_dropped_while_the_camp_does_not_block_expansion():
+    from dataclasses import replace
+
+    from civ6_ai.policies.production import ProductionContext, ProductionWeights, camp_demand_gate
+
+    w = ProductionWeights()
+    open_ctx = replace(
+        ProductionContext(turn=30, num_cities=2), camp_units=3, held_settlers=0, sites_ok=True
+    )
+    assert camp_demand_gate(open_ctx, w).camp_units == 0
+    held = replace(open_ctx, held_settlers=1)
+    assert camp_demand_gate(held, w).camp_units == 3
+    assert camp_demand_gate(held, w).camp_blocks
+    no_site = replace(open_ctx, sites_ok=False)
+    assert camp_demand_gate(no_site, w).camp_units == 3
+    kept = ProductionWeights(camp_demand_when_open=True)
+    assert camp_demand_gate(open_ctx, kept).camp_units == 3
+    assert camp_demand_gate(replace(open_ctx, camp_units=0), w).camp_units == 0

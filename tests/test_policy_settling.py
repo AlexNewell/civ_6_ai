@@ -262,6 +262,31 @@ def test_threatened_route_holds_without_an_escort():
     assert policy.decisions[0].action == "hold"
 
 
+def _route_past(kind):
+    # Issue 426 (STD_T1_03 T79): a lone settler walked to a site about 4 tiles from a horseman.
+    threat = threat_info(x=16, y=10, owner_id=BARBARIANS, unit_type=kind)
+    return make_game(
+        [settler(y=14)], cities=[alpha()], threats=[threat], sites=[site(14, 6, food=40)]
+    )
+
+
+def test_a_mounted_hostile_beyond_the_threat_radius_still_threatens_a_lone_walk():
+    on_foot = _route_past("UNIT_WARRIOR")
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), on_foot)
+    assert [a for a in on_foot.actions if a[0] == "move"]  # A warrior there leaves it clear.
+    mounted = _route_past("UNIT_BARBARIAN_HORSEMAN")
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    run(policy, mounted)
+    assert not [a for a in mounted.actions if a[0] in ("move", "found")]
+    assert policy.decisions[0].action == "hold"
+
+
+def test_path_mounted_extra_at_zero_keeps_the_flat_radius():
+    mounted = _route_past("UNIT_BARBARIAN_HORSEMAN")
+    run(SettlingPolicy(SettlingSettings(threat_radius=2, path_mounted_extra=0)), mounted)
+    assert [a for a in mounted.actions if a[0] == "move"]
+
+
 def test_threatened_route_gathers_then_moves_with_an_escort():
     escort = unit_info(unit_id=9, unit_index=9, x=10, y=13)
     sites = [site(14, 6, food=40)]

@@ -136,6 +136,9 @@ class SettlingSettings:
     ranged_reach_weight: float = 0.5
     flee_radius: int = 2  # A settler this close to a hostile unit runs.
     flee_mounted_extra: int = 2  # A mounted hostile unit is this many tiles further a danger.
+    # The same for a settler's walk: a route this much further from a mounted hostile unit
+    # still needs an escort (issue 426). 0 keeps the old flat `threat_radius`.
+    path_mounted_extra: int = 2
     flee_escorted_hostiles: int = 2  # An escort is no cover against this many hostile units near.
     # Issue 408 (STD_T1_03 T19-23, every run): one escort led a settler out toward two hostile
     # units 2 to 3 tiles away; it fled onto a tile one of them reached and was captured. Leaving
@@ -969,8 +972,8 @@ class _Danger:
                 return False
         return True
 
-    def near(self, x: int, y: int, radius: int) -> bool:
-        return sum(self._weight(t, x, y, radius) for t in self.threats if t.hostile) >= 1.0
+    def near(self, x: int, y: int, radius: int, mounted_extra: int = 0) -> bool:
+        return self.count_near(x, y, radius, mounted_extra) >= 1.0
 
     def count_near(self, x: int, y: int, radius: int, mounted_extra: int = 0) -> float:
         """Hostile units that can be on the tile next turn (a ranged one that can only shoot it
@@ -986,12 +989,16 @@ class _Danger:
             if t.hostile
         )
 
-    def on_path(self, start: tuple[int, int], end: tuple[int, int], radius: int) -> bool:
+    def on_path(
+        self, start: tuple[int, int], end: tuple[int, int], radius: int, mounted_extra: int = 0
+    ) -> bool:
+        """A hostile unit near the walk. A mounted one reaches `mounted_extra` further (issue
+        426: a lone settler walked to a site 4 tiles from a horseman and was captured)."""
         if self.walk and self.movement is not None:
             route = self.movement.route_tiles(start, end)[1:]  # The walk, not the straight line.
         else:
             route = straight_line(*start, *end, self.map_width)[1:]
-        return any(self.near(x, y, radius) for x, y in route)
+        return any(self.near(x, y, radius, mounted_extra) for x, y in route)
 
 
 @dataclass
@@ -1554,7 +1561,7 @@ class SettlingPolicy:
             if rejected is None and not escorted and danger.near(site.x, site.y, s.threat_radius):
                 rejected = HOSTILE_NEAR_SITE
             path_threat = rejected is None and danger.on_path(
-                (settler.x, settler.y), (site.x, site.y), s.threat_radius
+                (settler.x, settler.y), (site.x, site.y), s.threat_radius, s.path_mounted_extra
             )
             # Issue 288: a camp or its units may lurk in the fog beside the site.
             recent_near = rejected is None and danger.recent_near(
@@ -1733,7 +1740,7 @@ class SettlingPolicy:
             return
         if settler.unit_id in self._fled:
             claim = self._fled[settler.unit_id]
-            if danger.on_path((settler.x, settler.y), claim, s.threat_radius):
+            if danger.on_path((settler.x, settler.y), claim, s.threat_radius, s.path_mounted_extra):
                 # Only that route is backed off from; another site may still be taken.
                 usable = [c for c in usable if (c.x, c.y) != claim]
                 if not usable:

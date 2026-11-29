@@ -2572,7 +2572,7 @@ class MilitaryPolicy:
         reach_of = self._hostile_reach(t)
         count = 0
         for h in t.threats:
-            if not h.hostile:
+            if not h.hostile or (h.x, h.y) in t.dead:  # Killed earlier this turn.
                 continue
             tiles = reach_of(h)
             if tiles is None:
@@ -2604,7 +2604,7 @@ class MilitaryPolicy:
             return weight * hostiles + hex_distance(*p, city.x, city.y, width)
 
         mv = self._mv()
-        hostile_tiles = {(th.x, th.y) for th in t.threats if th.hostile}
+        hostile_tiles = {(th.x, th.y) for th in t.threats if th.hostile} - t.dead
         field = (
             mv.turn_field(here, max(1.0, unit.moves), avoid=hostile_tiles)
             if mv is not None

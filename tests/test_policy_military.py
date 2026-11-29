@@ -487,6 +487,16 @@ def test_a_hurt_unit_with_no_safer_tile_still_fortifies():
     assert [a for a in game.orders() if a[1] == 1 and a[0] in ("fortify", "heal", "attack")]
 
 
+def test_a_hostile_killed_this_turn_does_not_count_for_the_escape():
+    policy = MilitaryPolicy()
+    foe = Threat(BARBARIANS, "Barbarians", "UNIT_WARRIOR", 14, 10, 100, 100, 8, 0, 1, True)
+    t = types.SimpleNamespace(threats=(foe,), dead={(14, 10)})
+    policy._hostile_reach = lambda turn: lambda h: None
+    assert policy._hostiles_reaching(t, (11, 10)) == 0
+    t.dead = set()
+    assert policy._hostiles_reaching(t, (11, 10)) == 1
+
+
 def test_the_escape_weight_at_zero_keeps_the_old_fortify():
     garrison = warrior(uid=2)
     game = MilitaryGame([garrison, warrior(uid=1, x=11, y=10, health=45)], [barbarian(x=14, y=10)])

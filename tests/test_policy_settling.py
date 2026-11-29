@@ -21,7 +21,7 @@ from civ6_ai.policies.settling import (
     score_site,
 )
 from civ6_ai.state.models import Exploration, SettleSite
-from civ6_ai.state.reader import FogCount, build_exploration, hex_distance
+from civ6_ai.state.reader import FogCount, build_exploration, build_unit, hex_distance
 from fixtures.civ_state import (
     BARBARIANS,
     FakeGame,
@@ -307,6 +307,25 @@ def test_a_settler_that_walks_is_not_skipped():
     game = _with_skip(_route_past("UNIT_WARRIOR"))
     run(SettlingPolicy(SettlingSettings(threat_radius=2)), game)
     assert not [a for a in game.actions if a[0] == "skip"]
+
+
+def _ends_after_flee(flee_to, cities):
+    # Issue 426 (STD_T1_03 T80): the settler fled onto its escort's tile, then the escort's own
+    # queued path walked it off and the settler was captured.
+    policy = SettlingPolicy()
+    policy._flee_ends = {7: flee_to}
+    escort = build_unit(unit_info(unit_id=4, unit_index=4, x=60, y=10))
+    game = _with_skip(make_game([]))
+    asyncio.run(policy._end_stays(game, [escort], cities))
+    return [a for a in game.actions if a[0] == "skip"]
+
+
+def test_the_unit_a_settler_fled_onto_ends_its_moves():
+    assert _ends_after_flee((60, 10), []) == [("skip", 4)]
+
+
+def test_a_garrison_a_settler_fled_onto_keeps_its_moves():
+    assert _ends_after_flee((60, 10), [(60, 10)]) == []
 
 
 def test_threatened_route_gathers_then_moves_with_an_escort():

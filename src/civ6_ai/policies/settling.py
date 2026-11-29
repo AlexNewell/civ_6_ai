@@ -1056,6 +1056,7 @@ class SettlingPolicy:
     _founded: set[int] = field(default_factory=set, init=False, repr=False)
     _held_now: set[int] = field(default_factory=set, init=False, repr=False)
     _stay_now: dict[int, int] = field(default_factory=dict, init=False, repr=False)
+    _flee_ends: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
     _no_site_turns: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _rival_cities: list[tuple[int, int, int]] = field(default_factory=list, init=False, repr=False)
     # Every rival city seen on a visible tile, by tile, with its last seen population. The game
@@ -1092,6 +1093,7 @@ class SettlingPolicy:
         self._founded = set()
         self._held_now = set()
         self._stay_now = {}
+        self._flee_ends = {}
         self.expansion.held_settlers = 0
         self._scout_alive = any(u.unit_type == SCOUT for u in units)
         self._fog_can = getattr(game, "execute_lua", None) is not None
@@ -1164,7 +1166,7 @@ class SettlingPolicy:
                     claimed,
                 )
         self.expansion.held_settlers = len(self._held_now)
-        await self._end_stays(game)
+        await self._end_stays(game, units, city_tiles)
         self._survey(settlers, units, exploration, city_tiles, danger, turn)
         for rank, scout in enumerate(sorted(scouts, key=lambda u: u.unit_id)):
             look = self._look_points[rank % len(self._look_points)] if self._look_points else None
@@ -1344,12 +1346,21 @@ class SettlingPolicy:
             placed.append((x, round(my), s.rival_city_default_pop - 2))
         return placed
 
-    async def _end_stays(self, game) -> None:
-        """End the moves of each settler that waits this turn (`_STAY_ACTIONS`)."""
+    async def _end_stays(self, game, units: list[Unit], city_tiles: list[tuple[int, int]]) -> None:
+        """End the moves of each settler that waits this turn (`_STAY_ACTIONS`), and of a combat
+        unit on the tile a settler fled to: its own queued path would walk it off and leave the
+        settler alone (issue 426, STD_T1_03 T80: the escort walked on and the settler was taken).
+        A city tile is left out: the city covers the settler, and its garrison keeps its moves.
+        """
         skip = getattr(game, "skip_unit", None)
         if skip is None:
             return
-        for uid, index in sorted(self._stay_now.items()):
+        stays = dict(self._stay_now)
+        for tile in set(self._flee_ends.values()) - set(city_tiles):
+            for u in units:
+                if u.is_combat and u.can_move and (u.x, u.y) == tile:
+                    stays.setdefault(u.unit_id, u.unit_index)
+        for uid, index in sorted(stays.items()):
             try:
                 result = await skip(index)
             except ConnectionError:
@@ -1682,6 +1693,9 @@ class SettlingPolicy:
                 self._stay_now[settler.unit_id] = settler.unit_index
             else:
                 self._stay_now.pop(settler.unit_id, None)
+            ended = re.search(r"now_at:(-?\d+),(-?\d+)", str(result)) if action == "flee" else None
+            if ended:
+                self._flee_ends[settler.unit_id] = (int(ended.group(1)), int(ended.group(2)))
             if action in _WAIT_ACTIONS:
                 self._movement().trips.wait(settler.unit_id, turn)
             self._record(

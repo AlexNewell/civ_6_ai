@@ -2485,7 +2485,10 @@ class MilitaryPolicy:
                 home = self._nearest_city(t, unit, s.retreat_reach)
                 if home is not None:
                     await self._walk_home(game, t, unit, home, "retreat", "hurt, so going to heal")
-                    continue
+                    # A walk home that sent nothing (its move set aside) must not leave a hurt
+                    # unit without an order: it heals where it stands instead.
+                    if unit.unit_id in t.acted or not self._available(t, unit, "heal"):
+                        continue
             await self._rest(game, t, unit, "heal", "hurt, so healing where it stands")
 
     async def _rest(
@@ -2511,8 +2514,12 @@ class MilitaryPolicy:
         if not self._available(t, unit, kind):
             return False
         if self._held(t, where, unit):
-            # The city tile already holds a unit of this class: skip the refused move.
-            self._refuse(t, unit, kind)
+            # The city tile already holds a unit of this class: skip the refused move. Set aside
+            # for this turn only: the tile is read again next turn, and a longer set-aside left a
+            # hurt unit beside the city with no order until it was killed.
+            self._refused[unit.unit_id, kind] = max(
+                self._refused.get((unit.unit_id, kind), -1), t.turn
+            )
             await self._fallback(game, t, unit, city, action)
             return False
         self._trip(t, unit, "garrison", where, (unit.x, unit.y))

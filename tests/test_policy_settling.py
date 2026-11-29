@@ -21,7 +21,7 @@ from civ6_ai.policies.settling import (
     score_site,
 )
 from civ6_ai.state.models import Exploration, SettleSite
-from civ6_ai.state.reader import FogCount, build_exploration, hex_distance
+from civ6_ai.state.reader import FogCount, build_exploration, build_unit, hex_distance
 from fixtures.civ_state import (
     BARBARIANS,
     FakeGame,
@@ -260,6 +260,72 @@ def test_threatened_route_holds_without_an_escort():
     run(policy, game)
     assert not [a for a in game.actions if a[0] in ("move", "found")]
     assert policy.decisions[0].action == "hold"
+
+
+def _route_past(kind):
+    # Issue 426 (STD_T1_03 T79): a lone settler walked to a site about 4 tiles from a horseman.
+    threat = threat_info(x=16, y=10, owner_id=BARBARIANS, unit_type=kind)
+    return make_game(
+        [settler(y=14)], cities=[alpha()], threats=[threat], sites=[site(14, 6, food=40)]
+    )
+
+
+def test_a_mounted_hostile_beyond_the_threat_radius_still_threatens_a_lone_walk():
+    on_foot = _route_past("UNIT_WARRIOR")
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), on_foot)
+    assert [a for a in on_foot.actions if a[0] == "move"]  # A warrior there leaves it clear.
+    mounted = _route_past("UNIT_BARBARIAN_HORSEMAN")
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    run(policy, mounted)
+    assert not [a for a in mounted.actions if a[0] in ("move", "found")]
+    assert policy.decisions[0].action == "hold"
+
+
+def test_path_mounted_extra_at_zero_keeps_the_flat_radius():
+    mounted = _route_past("UNIT_BARBARIAN_HORSEMAN")
+    run(SettlingPolicy(SettlingSettings(threat_radius=2, path_mounted_extra=0)), mounted)
+    assert [a for a in mounted.actions if a[0] == "move"]
+
+
+def _with_skip(game):
+    async def skip_unit(unit_index):
+        game.actions.append(("skip", unit_index))
+        return "OK:SKIPPED"
+
+    game.skip_unit = skip_unit
+    return game
+
+
+def test_a_settler_that_holds_ends_its_moves_so_a_queued_path_cannot_carry_it_on():
+    # Issue 426 (STD_T1_03 T79): the game walked a waiting settler on along its old path.
+    game = _with_skip(_route_past("UNIT_BARBARIAN_HORSEMAN"))
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), game)
+    assert [a for a in game.actions if a[0] == "skip"] == [("skip", 7)]
+
+
+def test_a_settler_that_walks_is_not_skipped():
+    game = _with_skip(_route_past("UNIT_WARRIOR"))
+    run(SettlingPolicy(SettlingSettings(threat_radius=2)), game)
+    assert not [a for a in game.actions if a[0] == "skip"]
+
+
+def _ends_after_flee(flee_to, cities):
+    # Issue 426 (STD_T1_03 T80): the settler fled onto its escort's tile, then the escort's own
+    # queued path walked it off and the settler was captured.
+    policy = SettlingPolicy()
+    policy._flee_ends = {7: flee_to}
+    escort = build_unit(unit_info(unit_id=4, unit_index=4, x=60, y=10))
+    game = _with_skip(make_game([]))
+    asyncio.run(policy._end_stays(game, [escort], cities))
+    return [a for a in game.actions if a[0] == "skip"]
+
+
+def test_the_unit_a_settler_fled_onto_ends_its_moves():
+    assert _ends_after_flee((60, 10), []) == [("skip", 4)]
+
+
+def test_a_garrison_a_settler_fled_onto_keeps_its_moves():
+    assert _ends_after_flee((60, 10), [(60, 10)]) == []
 
 
 def test_threatened_route_gathers_then_moves_with_an_escort():

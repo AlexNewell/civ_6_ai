@@ -817,7 +817,7 @@ Role logging (PR 417, merged) left play identical: 60 turns on three saves (c904
 
 Unit-turns T30-T60 doing little, without scouts, on main: STD_T1_04 70%, STD_T1_01 61%, STD_T1_03 30%. Most of it is one garrison per city (71 of 233 and 80 of 190). Of 16 military builds T20-T60 on STD_T1_04 and STD_T1_01, camp demand won 8, an empty city 6, threat 1 and the army floor 1. An earlier figure of 57% spare on issue 416 misread a field and was corrected there.
 
-**Production camp demand off (local experiment 0225b2c; gold unchanged).** At T60: scores 108 to 118, 147 to 152 and 56 to 56 (STD_T1_04, 01, 03); empire yield-turns +3.2%, +1.7%, 0%; STD_T1_04 has 3 cities against 4.
+**Production camp demand off (local experiment 0225b2c).** The experiment changed the shared build context, so it also stopped gold from buying camp units. An earlier version of this line said gold was unchanged. At T60: scores 108 to 118, 147 to 152 and 56 to 56 (STD_T1_04, 01, 03); empire yield-turns +3.2%, +1.7%, 0%; STD_T1_04 has 3 cities against 4.
 
 
 
@@ -831,3 +831,18 @@ Unit-turns T30-T60 doing little, without scouts, on main: STD_T1_04 70%, STD_T1_
 Empire yield-turns T1-T60: 0.0%, -0.4%, 0.0%. Idle camp plus spare unit-turns T30-T60: STD_T1_04 93 to 92, STD_T1_01 35 to 34.
 
 Verdict: PR 418 is parked. The switch-off gains a mean 17% of score at T90 but misses the loss guardrail on STD_T1_04 and STD_T1_03 and gives up the STD_T1_01 camp, so it waits for a decision. Another player took the STD_T1_04 camp on T48 in the switch-off run, which may be part of its gain. One run per save and variant.
+
+## Loop 9: camp demand only while the camp blocks expansion (issue 416, 2026-11-29)
+
+The owner chose to switch camp demand off for now (2026-11-28). PR 420 makes both production and gold skip camp demand while expansion is open: no settler is held and a safe site is known. When the camp blocks expansion, they still build for it. `ProductionWeights.camp_demand_when_open` turns the old behaviour back on.
+
+| T90, e303154 | main 2f5b559 | PR 420 |
+|---|---|---|
+| STD_T1_04 score / cities / unit drops (lower bound) / builders lost | 202 / 4 / 6 / 2 | 261 / 5 / 10 / 1 |
+| STD_T1_01 score / cities / camp by us | 258 / 5 / T83 | 330 / 6 / none |
+| STD_T1_03 score / builders lost | 101 / 1 | 101 / 2 |
+| Military builds set, STD_T1_04 / STD_T1_01 / STD_T1_03 | 10 / 10 / 14 | 8 / 6 / 12 |
+
+Military builds are counted from `production_set` events, a different count from the loop 8 table. The PR matched the off experiment at T60 on all three saves. At T90 it is a little ahead on STD_T1_04 and STD_T1_01, because gold still buys for a camp that blocks expansion.
+
+Verdict: merged on the owner's decision. Mean score change +19%, with no captures and no lost cities. The losses are the ones loop 8 recorded, so they stay open on issue 416. Whether garrisons count as idle is still open: the owner sees garrisoning every city as valid under external pressure or for policy bonuses, so it needs a posture signal and not a flat count (issue 321).

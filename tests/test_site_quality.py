@@ -26,7 +26,7 @@ from fixtures.civ_state import FakeGame, city_info, tile
 
 PLAIN = SettleSite(10, 10, 20, 10, "none", (), 0, 0, 0)
 RICH = SettleSite(10, 10, 20, 10, "fresh", ("L:SILK", "S:IRON"), 3, 1, 1)
-SETTINGS = SettlingSettings()
+SETTINGS = SettlingSettings.legacy_site_weights()
 
 
 @pytest.mark.parametrize("site", [PLAIN, RICH, replace(RICH, water="coast")])
@@ -197,3 +197,35 @@ def test_logged_quality_score_is_unpenalised(caplog):
     line = next(r.getMessage() for r in caplog.records if "settle_decision" in r.getMessage())
     c = json.loads(line.split("settle_decision ", 1)[1])["candidates"][0]
     assert c["quality_score"] == sum(w for _, w in c["breakdown"].values())
+
+
+OSTIA = SettleSite(65, 18, 47, 20, "coast", ("L:WINE", "L:SILK"), 0, 4, 0)
+
+
+def test_new_weights_charge_overlap_and_capital_distance():
+    """Issue 432, the Ostia case: 9 tiles shared with Rome, 4 tiles from it, now cost points."""
+    new, old = SettlingSettings(), SettlingSettings.legacy_site_weights()
+    rome = [(67, 22)]
+    after = score_site_breakdown(OSTIA, new, rome, rome[0])
+    assert after["overlap"] == (9, -9 * new.overlap_penalty)
+    assert after["capital_distance"] == (4, -2 * new.capital_distance_weight)
+    assert new.overlap_penalty > 0 and new.capital_distance_weight > 0
+    before = score_site_breakdown(OSTIA, old, rome, rome[0])
+    assert breakdown_total(before) - breakdown_total(after) == pytest.approx(11.0)
+    assert breakdown_total(before) == score_site(OSTIA, old)
+
+
+def test_new_weights_leave_the_first_city_alone():
+    """No own city and no capital: nothing to overlap or be far from."""
+    after = score_site_breakdown(OSTIA, SettlingSettings())
+    assert breakdown_total(after) == score_site(OSTIA, SettlingSettings())
+
+
+def test_legacy_preset_is_the_old_weights_and_overridable():
+    old = SettlingSettings.legacy_site_weights(food_weight=3.0)
+    assert (old.overlap_penalty, old.capital_distance_weight, old.food_weight) == (0, 0, 3.0)
+    base = SettlingSettings()
+    assert (old.production_weight, old.luxury_weight) == (
+        base.production_weight,
+        base.luxury_weight,
+    )

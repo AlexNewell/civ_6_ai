@@ -56,6 +56,18 @@ from civ6_ai.policies.growth_caps import (
     yield_needs,
 )
 from civ6_ai.policies.military import MilitaryWeights, camp_matchup
+from civ6_ai.policies.settler_plan import (
+    SETTLER,
+    Reservation,
+    build_append_query,
+    build_queue_query,
+    keep_reservation,
+    parse_append,
+    parse_queue,
+    plan_line,
+    queue_grew,
+    soonest_peer,
+)
 from civ6_ai.replacements import READ_TRIES, apply_replacements, read_replacements
 from civ6_ai.state import City, Empire, ProductionChoice, Unit
 from civ6_ai.state import read_cities as _read_cities
@@ -197,6 +209,23 @@ class ProductionWeights:
     # comparison off.
     settler_peer_margin: float = 3.0
     settler_peer_factor: float = 0.3
+    # Issue 434: the empire decides once a turn that a settler is wanted and gives it to the city
+    # that delivers soonest, queued behind that city's current build (never abandoning work).
+    # 0 turns the whole plan off (scores then follow issue 430 alone).
+    settler_queue: bool = True
+    # While a reservation stands (the game's queue could not be written), the other cities'
+    # settler scores are multiplied by this. Like `settler_peer_factor` it is a cost, not a
+    # filter: 0.3 puts a 14 under an ordinary building yet a city with nothing else still builds.
+    settler_reserve_factor: float = 0.3
+    # The reserved city's own settler score is multiplied by this once it is idle, so that the
+    # slot it held is taken that turn (a ready settler at 14 can lose to a Campus at 15).
+    settler_reserve_boost: float = 1.5
+    # A reservation older than this many turns is dropped; a long build should not hold the
+    # others back for good (12 turns is about two typical builds).
+    settler_reserve_turns: int = 12
+    # Failed append requests in a row after which the queue is no longer tried (the reservation
+    # still works): each try costs two game calls.
+    settler_append_tries: int = 3
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -324,6 +353,8 @@ class ProductionContext:
     held_settlers: int = 0
     # Issue 430: cities that could build a settler (`SettlerPeer`), for comparing delivery times.
     settler_peers: tuple["SettlerPeer", ...] = field(default=(), compare=False)
+    # Issue 434: the city a settler is reserved for (None: no reservation), for the score.
+    settler_reserved: int | None = None
     idle_builders: int = 0  # Builders that found no job on offer the last time they ran (1.45).
     spare_jobs: int | None = None  # Jobs no builder holds; None when not known this turn.
     # Each city's growth plan (`growth.py`). Empty: food and housing items score the old way.
@@ -777,6 +808,27 @@ def _growth_adjusted(
     return value + (factor - 1.0) * food_part
 
 
+def settler_block(ctx: ProductionContext, w: ProductionWeights, boosted: bool = False) -> str:
+    """Why no settler is wanted by the empire right now; "" when one is (issue 434 macro gate).
+
+    The empire-wide conditions of the settler score: the ceiling on cities, the in-flight cap
+    (settlers alive, being built or queued), a settler held with nowhere to go, no safe site.
+    """
+    cap = settler_cap(ctx.turn, ctx.num_cities, ctx.sites_ok, w.target_cities)
+    in_flight_cap = 2 if boosted and ctx.num_cities + 2 <= cap else 1
+    if ctx.num_cities + ctx.settlers >= cap:
+        return "at the city cap"
+    if ctx.settlers >= in_flight_cap:
+        return "a settler is already in flight"
+    # Issue 283: a settler already waits with nowhere to go, so another adds nothing.
+    if ctx.held_settlers > 0:
+        return "a settler is held"
+    # Run 11: a settler with no site was built five times and disbanded four.
+    if not ctx.sites_ok:
+        return "no safe site"
+    return ""
+
+
 def _unit_score(
     option: ProductionChoice, city: City, ctx: ProductionContext, w: ProductionWeights
 ) -> float:
@@ -793,25 +845,22 @@ def _unit_score(
             and city.garrison_unit is not None
             and ctx.army >= ctx.num_cities
         )
-        cap = settler_cap(ctx.turn, ctx.num_cities, ctx.sites_ok, w.target_cities)
-        in_flight_cap = 2 if boosted and ctx.num_cities + 2 <= cap else 1
         if (
             threatened
             or is_starving(city)
             or city.pop < _SETTLER_MIN_POP
-            or ctx.num_cities + ctx.settlers >= cap
-            or ctx.settlers >= in_flight_cap
-            # Issue 283: a settler already waits with nowhere to go, so another adds nothing.
-            or ctx.held_settlers > 0
-            # Run 11: a settler with no site was built five times and disbanded four. Only the
-            # boost used to read this; now no fresh survey site means no settler at all.
-            or not ctx.sites_ok
+            or settler_block(ctx, w, boosted)
         ):
             return 0.0
         base = (_BEHIND_SETTLER_SCORE if boosted else 14.0) * w.expansion
-        return base * settler_peer_factor(
-            city.city_id, option.turns, option.cost, ctx.settler_peers, w
-        )
+        base *= settler_peer_factor(city.city_id, option.turns, option.cost, ctx.settler_peers, w)
+        if ctx.settler_reserved is not None:
+            base *= (
+                w.settler_reserve_boost
+                if ctx.settler_reserved == city.city_id
+                else w.settler_reserve_factor
+            )
+        return base
     if kind == "UNIT_BUILDER":
         wanted = max(1, ctx.num_cities) - ctx.builders
         if ctx.builders > 0:
@@ -1967,6 +2016,16 @@ class CityProductionPolicy:
         # Issue 375: best Holy Site adjacency per city, read once from the district advisor.
         self._holy_adjacency: dict[int, tuple[int, int]] = {}  # City -> (turn read, adjacency).
         self._holy_turn = 0
+        # Issue 434: the settler plan. A reservation (city, ETA, turn) kept when the game's queue
+        # could not be written; the cities with a settler queued behind their current build (ids
+        # mod 65536, as the game reports them) and how many entries that is; failed appends in a
+        # row; the settler's cost as last seen in an option list; the turn of the last plan.
+        self._reservation: Reservation | None = None
+        self._queued_ids: frozenset[int] = frozenset()
+        self._queued_total = 0
+        self._append_fails = 0
+        self._settler_cost: float | None = None
+        self._plan_turn = 0
 
     async def run(self, game: ProductionGame) -> None:
         unfinished = await self.assign(game)
@@ -1992,7 +2051,13 @@ class CityProductionPolicy:
             context,
             sites_ok=self.expansion.sites_ok(empire.turn),
             held_settlers=self.expansion.held_settlers,
-            settler_peers=settler_peers(cities, context),
+            settler_peers=tuple(
+                p
+                for p in settler_peers(cities, context)
+                if p.city_id % 65536 not in self._queued_ids
+            ),
+            settlers=context.settlers + self._queued_total,
+            settler_reserved=self._reservation.city_id if self._reservation else None,
             scouts_built=self.scouts_built,
             growth=growth,
         )
@@ -2031,7 +2096,8 @@ class CityProductionPolicy:
         ]
         resuming = [c for c in cities if self._can_resume(c, marked, short or frozenset())]
         idle = [c for c in cities if c.is_idle and c not in resuming]
-        if not switching and not idle and not resuming and not repairing:
+        nothing = not switching and not idle and not resuming and not repairing
+        if nothing and not self.weights.settler_queue:
             return []
         empire, units = await _read_empire(game), await _read_units(game)
         reads = PlacementReads(game, self.refusals.watched())
@@ -2122,6 +2188,10 @@ class CityProductionPolicy:
                 context = self._context(empire, units, building.values(), cities)
             elif city.is_idle:
                 idle.append(city)
+        context = await self._plan_settler(game, empire, units, cities, building, context)
+        # A city with a settler queued behind its build keeps its queue: choosing for it would
+        # replace the queue (civ6-mcp sets production exclusively).
+        idle = [c for c in idle if c.city_id % 65536 not in self._queued_ids]
         unfinished = []
         for city in sorted(idle, key=lambda c: (not under_threat(c, context), c.city_id)):
             options = await _read_production(game, city.city_id)
@@ -2145,6 +2215,177 @@ class CityProductionPolicy:
                     context = replace(context, scouts_built=self.scouts_built)
                 self._note(city, f"production: chose {picked.item}")
         return unfinished
+
+    async def _read_queues(self, game: Any) -> dict[int, Any] | None:
+        """Each city's queue (settler entries), or None when there is no connection or it failed."""
+        conn = getattr(game, "conn", None)
+        if conn is None:
+            return None
+        try:
+            return parse_queue(await conn.execute_write(build_queue_query(SETTLER)))
+        except ConnectionError:
+            raise
+        except Exception:
+            log.exception("Reading the production queues failed")
+            return None
+
+    def _set_queued(self, queues: dict[int, Any] | None) -> None:
+        if queues is None:
+            return
+        self._queued_ids = frozenset(i for i, q in queues.items() if q.queued > 0)
+        self._queued_total = sum(q.queued for q in queues.values())
+
+    async def _plan_settler(
+        self,
+        game: Any,
+        empire: Empire,
+        units: list[Unit],
+        cities: list[City],
+        building: dict[int, str],
+        context: ProductionContext,
+    ) -> ProductionContext:
+        """Issue 434: decide once that a settler is wanted, give it to the soonest city, queue it.
+
+        Macro: `settler_block` (the empire-wide conditions of the settler score). Micro: the
+        eligible city with the soonest delivery (its build turns left plus the settler turns).
+        Commit: an idle city takes it by the ordinary ranking; a busy one gets it appended to its
+        queue behind the current build; when that cannot be confirmed a reservation scales the
+        other cities' scores down and boosts the reserved one. A busy city never switches.
+        """
+        w = self.weights
+        if not w.settler_queue:
+            return context
+        turn = empire.turn
+        if turn < self._plan_turn:  # A loaded save is a new game.
+            self._reservation, self._queued_ids = None, frozenset()
+            self._queued_total, self._append_fails, self._settler_cost = 0, 0, None
+        self._plan_turn = turn
+
+        def rebuild() -> ProductionContext:
+            return self._context(empire, units, building.values(), cities)
+
+        def log_plan(wanted, why, city, eta, mode, size=None) -> None:
+            log.info(plan_line(turn, wanted, why, city, eta, mode, size))
+
+        def boosted_empire(ctx: ProductionContext) -> bool:
+            behind = ctx.num_cities < expected_cities(ctx.turn, w.target_cities)
+            return behind and ctx.sites_ok and ctx.army >= ctx.num_cities
+
+        if (
+            self._queued_ids
+            or self._reservation is not None
+            or not settler_block(context, w, boosted_empire(context))
+        ):
+            self._set_queued(await self._read_queues(game))
+            context = rebuild()
+        block = settler_block(context, w, boosted_empire(context))
+        res = self._reservation
+        by_id = {c.city_id: c for c in cities}
+        if res is not None:
+            held = by_id.get(res.city_id)
+            if res.city_id % 65536 in self._queued_ids or (
+                held is not None and canonical(held.building or "") == SETTLER
+            ):
+                log.info("settler reservation for city %d fulfilled", res.city_id)
+                res = None
+        peers = context.settler_peers
+        if block or not peers:
+            why = block or "no eligible city"
+            if res is not None:
+                log.info("settler reservation for city %d dropped: %s", res.city_id, why)
+            self._reservation = None
+            log_plan(False, why, None, None, "none")
+            return rebuild()
+        cost = self._settler_cost
+        if cost is None:
+            cost = await self._learn_settler_cost(game, peers[0].city_id)
+        if cost is None:
+            self._reservation = None
+            log_plan(True, "settler cost unknown", None, None, "none")
+            return rebuild()
+        best = soonest_peer(peers, cost)
+        if best is None:
+            self._reservation = None
+            log_plan(False, "no eligible city", None, None, "none")
+            return rebuild()
+        res, dropped = keep_reservation(
+            res, peers, best[1], cost, turn, w.settler_peer_margin, w.settler_reserve_turns
+        )
+        if dropped:
+            log.info("settler reservation dropped: %s", dropped)
+        peer, eta = best
+        if res is not None:
+            peer = next(p for p in peers if p.city_id == res.city_id)
+            eta = res.eta
+        city = by_id[peer.city_id]
+        if city.is_idle:  # The ordinary ranking picks it (boosted while reserved).
+            self._reservation = res
+            log_plan(True, "", city.name, eta, "reserved" if res is not None else "idle")
+            return rebuild()
+        # Busy: the settler must be what this city would pick next, or it is left alone.
+        options = await _read_production(game, city.city_id)
+        offered = next((o for o in options if canonical(o.item) == SETTLER), None)
+        if offered is not None:
+            self._settler_cost = offered.cost
+        plain = replace(context, settler_reserved=None)
+        top = rank_production(city, options, plain, w) if offered is not None else []
+        if not top or canonical(top[0].item) != SETTLER or score(top[0], city, plain, w) <= 0:
+            self._reservation = None
+            log_plan(True, "settler is not the city's next pick", city.name, eta, "none")
+            return rebuild()
+        mode, size = "reserved", None
+        conn = getattr(game, "conn", None)
+        if conn is not None and self._append_fails < w.settler_append_tries:
+            queued, size = await self._append(conn, city)
+            if queued:
+                mode, res = "queued", None
+                self._append_fails = 0
+                self._queued_ids |= {city.city_id % 65536}
+                self._queued_total += 1
+            else:
+                self._append_fails += 1
+        if mode == "reserved":
+            res = res or Reservation(city.city_id, eta, turn)
+        self._reservation = res
+        log_plan(True, "", city.name, eta, mode, size)
+        return rebuild()
+
+    async def _learn_settler_cost(self, game: Any, city_id: int) -> float | None:
+        options = await _read_production(game, city_id)
+        offered = next((o for o in options if canonical(o.item) == SETTLER), None)
+        if offered is not None:
+            self._settler_cost = offered.cost
+        return self._settler_cost
+
+    async def _append(self, conn: Any, city: City) -> tuple[bool, int | None]:
+        """Append a settler behind the city's build, confirmed only when a second read sees the
+        queue grown. Returns (confirmed, queue size read back)."""
+        try:
+            request = parse_append(await conn.execute_write(build_append_query(city.city_id)))
+            if not request.ok:
+                log.info("%s: settler append refused: %s", city.name, request.reason)
+                return False, None
+            queues = parse_queue(await conn.execute_write(build_queue_query(SETTLER)))
+            after = queues.get(city.city_id % 65536)
+        except ConnectionError:
+            raise
+        except Exception:
+            log.exception("Appending a settler to %s failed", city.name)
+            return False, None
+        size = after.size if after is not None else None
+        if not queue_grew(request, after):
+            log.info(
+                "%s: settler append not confirmed (queue %s -> %s)", city.name, request.before, size
+            )
+            return False, size
+        log.info(
+            "%s: settler queued behind %s (queue %s -> %s)",
+            city.name,
+            city.building,
+            request.before,
+            size,
+        )
+        return True, size
 
     async def _with_holy_site(
         self,

@@ -1684,14 +1684,7 @@ class SettlingPolicy:
                 and danger.recent_near(site.x, site.y, s.threat_radius)
             )
             path_threat = path_threat or fog_risk
-            potential = self._potential.get((site.x, site.y))
-            breakdown = score_site_breakdown(
-                site,
-                s,
-                [c[:2] for c in self._own_cities],
-                capital,
-                potential_total(potential, s.district_potential_top_n) if potential else None,
-            )
+            breakdown = score_site_breakdown(site, s, [c[:2] for c in self._own_cities], capital)
             found.append(
                 CandidateLog(
                     site.x,
@@ -1712,7 +1705,6 @@ class SettlingPolicy:
                     fog_risk,
                     breakdown,
                     breakdown_total(breakdown),
-                    loggable(potential) if potential else None,
                 )
             )
         found.sort(key=lambda c: (-c.net_score, c.distance, c.x, c.y))

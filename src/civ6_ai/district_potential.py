@@ -116,6 +116,10 @@ def _valid(
     """Could a `kind` district stand on this tile (terrain, coast and what is on it)."""
     if tile.district or _is_natural_wonder(tile):
         return False
+    # A visible luxury or strategic resource cannot be cleared for a district (as in
+    # `placement.py`); a bonus resource can. Fogged tiles show none, so they pass.
+    if tile.resource_class in ("luxury", "strategic"):
+        return False
     if kind == "HARBOR":
         if tile.terrain not in _WATER_DISTRICT_TERRAINS:
             return False

@@ -151,3 +151,43 @@ def test_chosen_site_gets_potential_even_when_not_in_raw_top(monkeypatch):
     monkeypatch.setattr(settling, "read_area", None)
     again = asyncio.run(policy._attach_potential(game, _expl(*sites), cands, 7))
     assert {(c.x, c.y) for c in again if c.district_potential is not None} == got
+
+
+def test_a_previous_turns_potential_is_not_logged_as_current(caplog, monkeypatch):
+    # Codex P2 on PR 438: `_candidates` used last turn's cache; a failed read must log null.
+    import json
+
+    from tests.test_policy_settling import make_game, run, settler
+    from tests.test_policy_settling import site as settle_site
+
+    from civ6_ai.policies import settling
+
+    async def failing_read(*a, **k):
+        raise RuntimeError("no map")
+
+    monkeypatch.setattr(settling, "read_area", failing_read)
+    policy = SettlingPolicy()
+    policy._potential = {(14, 10): best_placements((14, 10), grid(), (), W)}
+    policy._potential_turn = 1  # Read on turn 1; the decision below is turn 2.
+    caplog.set_level("INFO")
+    run(policy, make_game([settler()], sites=[settle_site(14, 10)], turn=2))
+    line = next(r.getMessage() for r in caplog.records if "settle_decision" in r.getMessage())
+    candidate = json.loads(line.split("settle_decision ", 1)[1])["candidates"][0]
+    assert candidate["district_potential"] is None
+    assert "district_potential" not in candidate["breakdown"]
+
+
+def test_visible_luxury_and_strategic_tiles_are_not_placements():
+    # Codex P2 on PR 438: a revealed iron tile beside mountains is not a valid Campus tile.
+    from civ6_ai.terrain import neighbours
+
+    ring = [p for p in neighbours(12, 10, W) if p != (11, 10)][:4]
+    over = {p: tile(*p, terrain="TERRAIN_GRASS_MOUNTAIN") for p in ring}
+    plain = best_placements(SITE, grid_with(over), (), W)
+    assert plain["CAMPUS"] == (4, (12, 10))
+    for cls, name in (("strategic", "IRON"), ("luxury", "WINE")):
+        res = tile(12, 10, resource=name, resource_class=cls)
+        got = best_placements(SITE, grid_with({**over, (12, 10): res}), (), W)
+        assert got["CAMPUS"][1] != (12, 10)
+    bonus = tile(12, 10, resource="WHEAT", resource_class="bonus")
+    assert best_placements(SITE, grid_with({**over, (12, 10): bonus}), (), W)["CAMPUS"][0] == 4

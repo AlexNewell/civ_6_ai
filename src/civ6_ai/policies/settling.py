@@ -89,6 +89,10 @@ _SEA_UNITS = (
 _MAX_SCOUT_TRIES = 3
 
 
+# The site weights before issue 432: only overlap and capital distance differ from the defaults.
+LEGACY_SITE_WEIGHTS = {"overlap_penalty": 0.0, "capital_distance_weight": 0.0}
+
+
 @dataclass(frozen=True)
 class SettlingSettings:
     """Every tunable of the policy. The defaults are provisional until E.5 reports."""
@@ -109,7 +113,11 @@ class SettlingSettings:
     far_penalty: float = 6.0
     far_min_safe_rate: float = 8.0
     travel_turn_cost: float = 6.0  # Score given up for each turn spent walking to a site.
-    # Site score. The weights follow the ones civ6-mcp ranks its list with, minus its hidden terms.
+    # Site score. The base weights follow the ones civ6-mcp ranks its list with, minus its hidden
+    # terms. Issue 432 checked them against how founded cities performed
+    # (`docs/research/site-weights.md`, `scripts/fit_site_weights.py`): the data (about 15 to 25
+    # cities) does not support moving any of them, so they stay. `legacy_site_weights()` keeps
+    # the pre-432 set for A/B runs.
     food_weight: float = 2.0
     production_weight: float = 2.0
     luxury_weight: float = 4.0
@@ -117,16 +125,25 @@ class SettlingSettings:
     defense_weight: float = 1.0
     fresh_water_bonus: float = 5.0
     coast_bonus: float = 3.0
-    # Issue 324: site-quality factors the owner named. Measured and logged only: every weight is 0
-    # so the chosen site never changes until a later issue uses them. Each acts on its raw value
-    # (see `score_site_breakdown`); the negative factors are subtracted.
+    # Issue 324: site-quality factors the owner named; each acts on its raw value (see
+    # `score_site_breakdown`) and the negative factors are subtracted. The ring, water grade and
+    # centre resource weights are still 0: the live scan does not compute rings or the centre
+    # resource, and the data cannot place a value on them.
     inner_ring_weight: float = 0.0  # Per food+production point on the six tiles around the centre.
     outer_ring_weight: float = 0.0  # Per food+production point two and three tiles out.
     water_grade_weight: float = 0.0  # Per grade: fresh 2, coast 1, none 0.
     centre_resource_penalty: float = 0.0  # Off when a luxury or strategic lies under the centre.
-    capital_distance_weight: float = 0.0  # Off per tile the capital is from the ideal distance.
+    # Issue 432, on (the owner approved both). The fit leans the right way for overlap (about -0.5
+    # to -1 yield per shared tile over a city's first 20 turns, food scale -0.5 to -2 points) but
+    # its interval includes 0, and it leans the wrong way for capital distance; it also cannot see
+    # the cost a shared tile puts on the older city. So both are small and set from the Ostia case
+    # on STD_T1_04 ((65,18): overlap 9 tiles, 4 from the capital, the weakest city all game):
+    # overlap 9 x 1.0 = -9 and distance |4 - 6| x 1.0 = -2 take 11 points off its 144. That does
+    # not flip that choice (the next site scored 59 net) but it does move later ones (replay in
+    # the note). Raise them if the live check shows more overlapped cities.
+    capital_distance_weight: float = 1.0  # Off per tile the capital is from the ideal distance.
     capital_ideal_distance: int = 6  # Close enough to link and defend, far enough to share little.
-    overlap_penalty: float = 0.0  # Off per workable tile (radius 3) an own city already covers.
+    overlap_penalty: float = 1.0  # Off per workable tile (radius 3) an own city already covers.
     # Safety.
     threat_radius: int = 3  # A tile this close to a hostile unit is unsafe to stand on.
     # Epic #399: a hostile unit counts as "this close" only if it can walk there (terrain costs,
@@ -276,6 +293,12 @@ class SettlingSettings:
     scout_wait_turns: int = 2  # A scout waits this long for a hostile unit on its route, then goes.
     automate_retry_turns: int = 3  # Before an idle scout is handed to the game's explorer again.
     map_width: int | None = STANDARD_MAP_WIDTH
+
+    @classmethod
+    def legacy_site_weights(cls, **overrides) -> "SettlingSettings":
+        """The site weights as they were before issue 432 (overlap and capital distance logged
+        only, weight 0), for A/B runs and the replay: `SettlingSettings.legacy_site_weights()`."""
+        return cls(**{**LEGACY_SITE_WEIGHTS, **overrides})
 
 
 def _unpack(city: tuple) -> tuple[int, int, int, bool]:
@@ -1520,8 +1543,12 @@ class SettlingPolicy:
         # The first own city listed stands for the capital in the distance component (logged only).
         capital = self._own_cities[0][:2] if self._own_cities else None
         walk_avoid = self._trip_blocked(settler, turn)
+        own_tiles = [c[:2] for c in self._own_cities]
         for site in exploration.settle_sites:
-            site_score = score_site(site, s)
+            # Issue 432: the score is the sum of the breakdown, so overlap and capital distance
+            # count once their weights are set.
+            breakdown = score_site_breakdown(site, s, own_tiles, capital)
+            site_score = breakdown_total(breakdown)
             distance = hex_distance(settler.x, settler.y, site.x, site.y, s.map_width)
             turns = self._site_turns(settler, site, distance, walk_avoid)
             # The first city can't be picky: a rival's pull is only counted once we have a city.
@@ -1606,7 +1633,6 @@ class SettlingPolicy:
                 and danger.recent_near(site.x, site.y, s.threat_radius)
             )
             path_threat = path_threat or fog_risk
-            breakdown = score_site_breakdown(site, s, [c[:2] for c in self._own_cities], capital)
             found.append(
                 CandidateLog(
                     site.x,
@@ -1655,7 +1681,11 @@ class SettlingPolicy:
             ),
             None,
         )
-        here_score = score_site(here, s) if here else None
+        here_score = None
+        if here:
+            own = [c[:2] for c in self._own_cities]
+            capital_tile = own[0] if own else None
+            here_score = breakdown_total(score_site_breakdown(here, s, own, capital_tile))
         reserved = [t for uid, t in sorted(self._site_claims.items()) if uid != settler.unit_id]
         # Live: barbarians shadowed an escorted settler for turns, so every site near it was
         # "hostile unit near the site" and it never founded. A settler with a combat unit on its

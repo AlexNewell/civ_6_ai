@@ -730,7 +730,7 @@ def test_marginal_site_loses_score_but_a_safe_one_does_not():
     game = make_game(
         [settler()], cities=[alpha()], sites=[site(15, 10, food=40), site(13, 10, food=40)]
     )
-    policy = SettlingPolicy()
+    policy = SettlingPolicy(SettlingSettings.legacy_site_weights())
     run(policy, game)
     by_site = {(c.x, c.y): c for c in policy.decisions[0].candidates}
     assert by_site[15, 10].loyalty_penalty == 5 and by_site[15, 10].rejected is None
@@ -871,7 +871,9 @@ def test_a_few_site_points_do_not_beat_a_materially_safer_site(real_safe_rate):
         cities=[alpha()],
         sites=[site(14, 10, food=40), site(4, 10, food=36)],
     )
-    policy = SettlingPolicy(SettlingSettings(loyalty_new_city_drag=DRAG, loyalty_reject_safe=0.0))
+    policy = SettlingPolicy(
+        SettlingSettings.legacy_site_weights(loyalty_new_city_drag=DRAG, loyalty_reject_safe=0.0)
+    )
     run(policy, game)
     by_site = {(c.x, c.y): c for c in policy.decisions[0].candidates}
     near, far = by_site[14, 10], by_site[4, 10]
@@ -1028,7 +1030,7 @@ def test_far_site_is_taken_when_safe_and_marked_down():
     # Run 11: sites 9 to 14 tiles out with no rival near were refused as too far.
     far = site(10, 19, food=40)  # 9 tiles south of Alpha at (10, 10)
     game = make_game([settler()], cities=[alpha()], sites=[far])
-    policy = SettlingPolicy()
+    policy = SettlingPolicy(SettlingSettings.legacy_site_weights())
     run(policy, game)
     cand = policy.decisions[0].candidates[0]
     assert cand.rejected is None
@@ -1709,7 +1711,7 @@ def test_robust_rate_flags_uxmal_but_passes_a_site_our_own_pull_holds():
 
 
 def _fog_policy(site_xy, own, rivals, fog, scout_alive=True):
-    policy = SettlingPolicy(SettlingSettings(map_width=84))
+    policy = SettlingPolicy(SettlingSettings.legacy_site_weights(map_width=84))
     policy._own_cities = own
     policy._rival_cities = rivals
     policy._fog = {site_xy: fog} if fog else {}
@@ -2558,7 +2560,7 @@ def test_a_settler_trip_open_across_turns_is_graded_by_turns_taken():
         return f"MOVING_TO|{x},{y}|from:10,14|now_at:10,14"  # Never gets there.
 
     game.move_unit = steps
-    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy = SettlingPolicy(SettlingSettings.legacy_site_weights(map_width=74))
     policy.terrain = _flat_store()
     run(policy, game)
     trip = policy._movement().trips.trip(7)

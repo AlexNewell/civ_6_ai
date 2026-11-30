@@ -17,6 +17,7 @@ import asyncio
 import sys
 from typing import Any
 
+from civ6_ai.district_potential import best_placements, potential_total
 from civ6_ai.policies.settling import SettlingSettings, score_site_breakdown
 from civ6_ai.site_quality import enrich_site, format_breakdown
 from civ6_ai.state.models import SettleSite
@@ -34,7 +35,7 @@ async def report_site(
     """The report for one tile. The survey's totals are used when it lists the tile."""
     exploration = await read_exploration(game)
     listed = next((s for s in exploration.settle_sites if (s.x, s.y) == (x, y)), None)
-    tiles = await read_area(game, x, y, 3)
+    tiles = await read_area(game, x, y, 4)  # Radius 4: the outer tiles' neighbours count too.
     centre = next((t for t in tiles if (t.x, t.y) == (x, y)), None)
     water = "none"
     if centre is not None and centre.fresh_water:
@@ -44,11 +45,22 @@ async def report_site(
     base = listed or SettleSite(x, y, 0, 0, water, (), 0, 0, 0)
     site = enrich_site(base, tiles, map_width)
     capital = own_cities[0] if own_cities else None
+    settings = SettlingSettings(map_width=map_width)
+    best = best_placements((x, y), tiles, own_cities, map_width)
     breakdown = score_site_breakdown(
-        site, SettlingSettings(map_width=map_width), own_cities, capital
+        site,
+        settings,
+        own_cities,
+        capital,
+        potential_total(best, settings.district_potential_top_n),
+    )
+    per_type = "\n".join(
+        f"    {kind:16} " + ("no valid tile" if v is None else f"{v[0]} at {v[1]}")
+        for kind, v in best.items()
     )
     note = "" if listed else " (not on the survey list: food, production, defence read as 0)"
-    return f"site ({x}, {y}){note}\n{format_breakdown(breakdown)}"
+    head = f"site ({x}, {y}){note}\n{format_breakdown(breakdown)}"
+    return f"{head}\n  district potential per type\n{per_type}"
 
 
 async def run(args: argparse.Namespace) -> int:

@@ -4,8 +4,13 @@ import asyncio
 from dataclasses import replace
 
 from civ6_ai.district_potential import best_placements, loggable, potential_total
-from civ6_ai.policies.settling import SettlingPolicy, SettlingSettings, score_site_breakdown
-from civ6_ai.state.models import SettleSite, Tile
+from civ6_ai.policies.settling import (
+    CandidateLog,
+    SettlingPolicy,
+    SettlingSettings,
+    score_site_breakdown,
+)
+from civ6_ai.state.models import Exploration, SettleSite, Tile
 
 W = None  # No wrap: the fixtures are small and away from the edge.
 SITE = (10, 10)
@@ -106,10 +111,43 @@ class _BadGame:
         raise RuntimeError("no map")
 
 
-def test_failed_read_leaves_no_potential():
-    from civ6_ai.state.models import Exploration
+def _cand(x, y, net, quality):
+    return CandidateLog(x, y, net, 3, 3, net, None, False, quality_score=quality)
 
+
+def _expl(*xy):
+    return Exploration((), (), tuple(SettleSite(x, y, 5, 5, "fresh", (), 1, 0, 0) for x, y in xy))
+
+
+def test_failed_read_leaves_no_potential():
     policy = SettlingPolicy()
-    expl = Exploration((), (), (SettleSite(10, 10, 5, 5, "fresh", (), 1, 0, 0),))
-    asyncio.run(policy._read_potential(_BadGame(), expl, 5))
-    assert policy._potential == {}
+    out = asyncio.run(
+        policy._attach_potential(_BadGame(), _expl((10, 10)), [_cand(10, 10, 5, 5)], 5)
+    )
+    assert out[0].district_potential is None
+    assert "district_potential" not in out[0].breakdown
+
+
+def test_chosen_site_gets_potential_even_when_not_in_raw_top(monkeypatch):
+    from civ6_ai.policies import settling
+
+    async def fake_read(game, x, y, radius):
+        return grid()
+
+    monkeypatch.setattr(settling, "read_area", fake_read)
+    # Five sites: the chosen one (net top) has the lowest raw quality.
+    sites = [(10, 10), (20, 10), (30, 10), (40, 10), (50, 10)]
+    cands = [
+        _cand(x, 10, net, q)
+        for (x, _), net, q in zip(sites, (90, 50, 40, 30, 20), (10, 80, 70, 60, 50), strict=True)
+    ]
+    policy = SettlingPolicy(settings=replace(SettlingSettings(), district_potential_sites=4))
+    game = type("G", (), {"get_map_area": lambda self, *a: None})()
+    out = asyncio.run(policy._attach_potential(game, _expl(*sites), cands, 7))
+    got = {(c.x, c.y) for c in out if c.district_potential is not None}
+    assert (10, 10) in got and len(got) == 4
+    assert all("district_potential" in c.breakdown for c in out if (c.x, c.y) in got)
+    # A second call the same turn reads nothing again.
+    monkeypatch.setattr(settling, "read_area", None)
+    again = asyncio.run(policy._attach_potential(game, _expl(*sites), cands, 7))
+    assert {(c.x, c.y) for c in again if c.district_potential is not None} == got

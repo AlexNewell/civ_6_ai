@@ -131,10 +131,11 @@ class SettlingSettings:
     # Issue 433: the best adjacency per district type at the site (`district_potential.py`), the
     # sum of the `district_potential_top_n` largest types. Logged only: weight 0 until #432's
     # calibration of the site weights shows what it is worth. Read (one radius-4 map read each)
-    # for the `district_potential_sites` best-scoring sites per turn only, to keep calls down.
+    # for a few sites per turn only (`_attach_potential`), to keep calls down.
     district_potential_weight: float = 0.0
     district_potential_top_n: int = 3  # A city builds a few of the six; the best three count.
-    district_potential_sites: int = 3
+    district_potential_top_sites: int = 3  # Top this many by net score and by quality are read,
+    district_potential_sites: int = 5  # and at most this many in all (the chosen one is first).
     # Safety.
     threat_radius: int = 3  # A tile this close to a hostile unit is unsafe to stand on.
     # Epic #399: a hostile unit counts as "this close" only if it can walk there (terrain costs,
@@ -1522,29 +1523,62 @@ class SettlingPolicy:
         )
         return robust, share, needs
 
-    async def _read_potential(self, game: Any, exploration: Exploration, turn: int) -> None:
-        """Read the best-scoring sites' tiles once per turn and keep their district potential.
+    async def _attach_potential(
+        self, game: Any, exploration: Exploration, candidates: list[CandidateLog], turn: int
+    ) -> list[CandidateLog]:
+        """Give the sites the decision turns on their district potential (issue 433).
 
-        Log only (weight 0): a failed or missing read leaves the site without the component.
+        The sites read are the top `district_potential_top_sites` by final `net_score` (the
+        ranking the decision uses, usable sites first, so the chosen site is always among them)
+        and the top by quality score, at most `district_potential_sites` in all, net-ranked first.
+        Each is read once per turn. Log only (weight 0): a failed or missing read leaves the
+        site without the component.
         """
         s = self.settings
-        if turn == self._potential_turn or not hasattr(game, "get_map_area"):
-            return
-        self._potential_turn = turn
-        self._potential = {}
-        top = sorted(exploration.settle_sites, key=lambda c: (-score_site(c, s), c.x, c.y))
+        if not candidates or not hasattr(game, "get_map_area"):
+            return candidates
+        if turn != self._potential_turn:
+            self._potential_turn = turn
+            self._potential = {}
+        by_net = sorted(candidates, key=lambda c: (c.rejected is not None, -c.net_score))
+        by_quality = sorted(candidates, key=lambda c: -c.quality_score)
+        wanted: list[tuple[int, int]] = []
+        for c in (
+            by_net[: s.district_potential_top_sites] + by_quality[: s.district_potential_top_sites]
+        ):
+            if (c.x, c.y) not in wanted and len(wanted) < s.district_potential_sites:
+                wanted.append((c.x, c.y))
         cities = [c[:2] for c in self._own_cities]
-        for site in top[: s.district_potential_sites]:
-            try:
-                tiles = await read_area(game, site.x, site.y, SITE_RADIUS + 1)
-            except ConnectionError:
-                raise
-            except Exception:
-                log.exception("District potential read failed at %d,%d", site.x, site.y)
+        capital = self._own_cities[0][:2] if self._own_cities else None
+        sites = {(site.x, site.y): site for site in exploration.settle_sites}
+        out = list(candidates)
+        for i, c in enumerate(candidates):
+            xy = (c.x, c.y)
+            if xy not in wanted or xy not in sites:
                 continue
-            self._potential[(site.x, site.y)] = best_placements(
-                (site.x, site.y), tiles, cities, s.map_width
+            if xy not in self._potential:
+                try:
+                    tiles = await read_area(game, c.x, c.y, SITE_RADIUS + 1)
+                except ConnectionError:
+                    raise
+                except Exception:
+                    log.exception("District potential read failed at %d,%d", c.x, c.y)
+                    self._potential[xy] = None
+                    continue
+                self._potential[xy] = best_placements(xy, tiles, cities, s.map_width)
+            best = self._potential[xy]
+            if best is None:
+                continue
+            breakdown = score_site_breakdown(
+                sites[xy], s, cities, capital, potential_total(best, s.district_potential_top_n)
             )
+            out[i] = replace(
+                c,
+                breakdown=breakdown,
+                quality_score=breakdown_total(breakdown),
+                district_potential=loggable(best),
+            )
+        return out
 
     def _candidates(
         self,
@@ -1708,7 +1742,6 @@ class SettlingPolicy:
             None,
         )
         here_score = score_site(here, s) if here else None
-        await self._read_potential(game, exploration, turn)
         reserved = [t for uid, t in sorted(self._site_claims.items()) if uid != settler.unit_id]
         # Live: barbarians shadowed an escorted settler for turns, so every site near it was
         # "hostile unit near the site" and it never founded. A settler with a combat unit on its
@@ -1728,6 +1761,7 @@ class SettlingPolicy:
             reserved,
             escorted,
         )
+        candidates = await self._attach_potential(game, exploration, candidates, turn)
         usable = [c for c in candidates if c.rejected is None]
         if not escorted:
             # A site refused only because a hostile unit is near it is open to an escorted

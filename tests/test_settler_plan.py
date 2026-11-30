@@ -13,8 +13,10 @@ from civ6_ai.policies.production import (
     ProductionContext,
     ProductionWeights,
     SettlerPeer,
+    faster_settler_peer,
     score,
     settler_block,
+    settler_peer_factor,
 )
 from civ6_ai.policies.settler_plan import (
     AppendRequest,
@@ -280,7 +282,146 @@ def test_parsing_and_success_requires_the_queue_to_grow():
 
 def test_plan_line_is_one_structured_line():
     line = plan_line(42, True, "", "Rome", 7, "queued", 2)
-    assert line == "settler_plan turn=42 wanted=true why=- city=Rome eta=7 mode=queued queue=2"
+    assert (
+        line == "settler_plan turn=42 wanted=true why=- city=Rome eta=7 walk=- mode=queued queue=2"
+    )
     assert "wanted=false why=no safe site" in plan_line(
         5, False, "no safe site", None, None, "none", None
     )
+
+
+# ---- Walk-inclusive delivery (issue 434 revision) ----------------------------------------------
+
+
+class FakeMovement:
+    """Stands in for the shared movement service: walking turns by the city's start tile."""
+
+    def __init__(self, turns_by_x):
+        self.turns_by_x = turns_by_x
+        self.asked: list[tuple] = []
+
+    def estimate(self, start, goal, moves):
+        self.asked.append((start, goal, moves))
+        return self.turns_by_x[start[0]], "walk"
+
+
+def far_capital_cities():
+    # Alpha (capital, x=10) frees in 2 turns at 12 production; Beta (x=30) in 3 at 8.
+    return [
+        fx.city_info(
+            city_id=ALPHA,
+            name="Alpha",
+            production=12.0,
+            production_turns_left=2,
+            currently_building="BUILDING_LIBRARY",
+        ),
+        fx.city_info(
+            city_id=BETA,
+            name="Beta",
+            x=30,
+            y=20,
+            production=8.0,
+            production_turns_left=3,
+            currently_building="BUILDING_LIBRARY",
+        ),
+    ]
+
+
+def test_nearer_secondary_city_beats_the_capital_when_its_walk_is_long(caplog):
+    caplog.set_level(logging.INFO)
+    conn = FakeConn()
+    p = policy()
+    p.expansion.best_site = (35, 20)
+    p.movement = FakeMovement({10: 20, 30: 3})  # Alpha 2+7+20 = 29; Beta 3+10+3 = 16.
+    run(p.assign(make(conn, cities=far_capital_cities())))
+    assert conn.queued == {BETA % 65536}
+    line = plan_lines(caplog)[-1]
+    assert "city=Beta" in line and "eta=16" in line and "walk=3" in line
+    assert p.movement.asked[0][2] == ProductionWeights().settler_moves
+
+
+def test_capital_still_wins_with_equal_walks():
+    conn = FakeConn()
+    p = policy()
+    p.expansion.best_site = (35, 20)
+    p.movement = FakeMovement({10: 3, 30: 3})  # Alpha 12, Beta 16.
+    run(p.assign(make(conn, cities=far_capital_cities())))
+    assert conn.queued == {ALPHA % 65536}
+
+
+def test_unknown_best_site_falls_back_to_build_turns_and_says_so(caplog):
+    caplog.set_level(logging.INFO)
+    conn = FakeConn()
+    p = policy()
+    p.movement = FakeMovement({10: 20, 30: 3})  # No best site: never asked.
+    run(p.assign(make(conn, cities=far_capital_cities())))
+    assert conn.queued == {ALPHA % 65536}
+    assert p.movement.asked == []
+    line = plan_lines(caplog)[-1]
+    assert "walk=-" in line and "walk unknown" in line
+
+
+def test_peer_factor_counts_the_walk_on_both_sides():
+    w = ProductionWeights()
+    own = SettlerPeer(1, "Own", 8.0, 0, 3)
+    far_capital = SettlerPeer(2, "Rome", 12.0, 2, 20)  # 2 + 7 + 20 = 29.
+    assert faster_settler_peer(1, 80, [own, far_capital]) == (far_capital, 29)
+    # Own settler 8 turns + 3 walk = 11 against 29: not slower, so no discount.
+    assert settler_peer_factor(1, 8, 80, [own, far_capital], w) == 1.0
+    near = SettlerPeer(3, "Near", 12.0, 0, 0)  # 7.
+    assert settler_peer_factor(1, 8, 80, [own, near], w) == w.settler_peer_factor
+
+
+# ---- Codex findings on a36e950 ------------------------------------------------------------------
+
+
+def test_settler_cost_is_read_afresh_before_comparing_cities():
+    # Waits/production 1/4 and 16/12: cost 80 favours the first (21 v 23), cost 110 the second
+    # (29 v 26). The cached cost was 80; the game now says 110.
+    menu = [lq.ProductionOption("UNIT", "UNIT_SETTLER", 110, 8, -1), MENU[1]]
+    conn = FakeConn()
+    p = policy()
+    p._settler_cost = 80.0
+    two = [
+        fx.city_info(
+            city_id=ALPHA,
+            name="Alpha",
+            production=4.0,
+            production_turns_left=1,
+            currently_building="BUILDING_LIBRARY",
+        ),
+        fx.city_info(
+            city_id=BETA,
+            name="Beta",
+            x=30,
+            y=20,
+            production=12.0,
+            production_turns_left=16,
+            currently_building="BUILDING_LIBRARY",
+        ),
+    ]
+    game = ScriptedGame(production=menu, cities=two)
+    game.conn = conn
+    run(p.assign(game))
+    assert conn.queued == {BETA % 65536}
+
+
+def test_a_city_that_just_took_a_long_build_no_longer_counts_as_free():
+    class RefusesSettlerInAlpha(ScriptedGame):
+        async def set_city_production(self, city_id, item_type, item_name, x=None, y=None):
+            if city_id == ALPHA and item_name == "UNIT_SETTLER":
+                return "ERR:CANNOT_PRODUCE|UNIT_SETTLER"
+            return await super().set_city_production(city_id, item_type, item_name, x, y)
+
+    idle = [
+        fx.city_info(city_id=ALPHA, name="Alpha", production=40.0, currently_building="nothing"),
+        fx.city_info(
+            city_id=BETA, name="Beta", x=30, y=20, production=4.0, currently_building="nothing"
+        ),
+    ]
+    game = RefusesSettlerInAlpha(production=MENU, cities=idle)
+    run(policy(science=3.0).assign(game))  # A Library worth more than a discounted settler.
+    picked = {c[0]: c[2] for c in game.set_calls if c[2] != "UNIT_SETTLER" or c[0] == BETA}
+    # Alpha took the Library (9 turns), so it would deliver after 9 + 2 = 11 turns, not 2:
+    # Beta's own settler (8 turns) is no longer slower, and Beta builds it.
+    assert picked[BETA] == "UNIT_SETTLER"

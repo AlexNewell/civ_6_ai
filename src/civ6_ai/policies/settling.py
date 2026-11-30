@@ -1440,6 +1440,8 @@ class SettlingPolicy:
         state.safe_sites = len(sites)
         state.rejected = rejected
         state.best_site_score = max((c.site_score for c in sites), default=None)
+        top = max(sites, key=lambda c: c.site_score, default=None)
+        state.best_site = (top.x, top.y) if top is not None else None
         state.settlers_on_map = sum(
             1 for u in units if u.unit_type == SETTLER and u.unit_id not in self._founded
         )

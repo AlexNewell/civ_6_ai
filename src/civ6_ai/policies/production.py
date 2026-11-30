@@ -226,6 +226,9 @@ class ProductionWeights:
     # Failed append requests in a row after which the queue is no longer tried (the reservation
     # still works): each try costs two game calls.
     settler_append_tries: int = 3
+    # Moves a settler has per turn, for the walk from a city to the best site. The game gives a
+    # Settler 2; the walk itself comes from the shared movement service (issue 399).
+    settler_moves: float = 2.0
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -244,9 +247,14 @@ class SettlerPeer:
     name: str
     production: float  # Per turn.
     wait: int  # Turns until its current build ends (0 when idle).
+    walk: int = 0  # Turns for the settler to walk from here to the best site (0: not known).
 
 
-def settler_peers(cities: Iterable[City], ctx: "ProductionContext") -> tuple[SettlerPeer, ...]:
+def settler_peers(
+    cities: Iterable[City],
+    ctx: "ProductionContext",
+    walk: Callable[[City], int] | None = None,
+) -> tuple[SettlerPeer, ...]:
     """The cities eligible to build a settler: safe, fed, grown, and not already building one."""
     out = []
     for c in cities:
@@ -260,7 +268,13 @@ def settler_peers(cities: Iterable[City], ctx: "ProductionContext") -> tuple[Set
         ):
             continue
         out.append(
-            SettlerPeer(c.city_id, c.name, c.production, 0 if c.is_idle else c.build_turns_left)
+            SettlerPeer(
+                c.city_id,
+                c.name,
+                c.production,
+                0 if c.is_idle else c.build_turns_left,
+                walk(c) if walk is not None else 0,
+            )
         )
     return tuple(out)
 
@@ -271,13 +285,14 @@ def faster_settler_peer(
     """The other city that would deliver a settler soonest, with its ETA in turns, or None.
 
     ETA is the turns left on its current build plus the settler's cost over its production,
-    rounded up. `cost` is empire-wide, so the option in the city being chosen gives it.
+    rounded up, plus the walk to the best site (issue 434). `cost` is empire-wide, so the option
+    in the city being chosen gives it.
     """
     best: tuple[SettlerPeer, int] | None = None
     for p in peers:
         if p.city_id == city_id or p.production <= 0:
             continue
-        eta = p.wait + math.ceil(cost / p.production)
+        eta = p.wait + math.ceil(cost / p.production) + p.walk
         if best is None or eta < best[1]:
             best = (p, eta)
     return best
@@ -289,8 +304,10 @@ def settler_peer_factor(
     """Issue 430: the settler score multiplier, below 1 when another city is clearly sooner."""
     if w.settler_peer_factor >= 1.0:
         return 1.0
+    peers = tuple(peers)
     best = faster_settler_peer(city_id, cost, peers)
-    if best is not None and turns - best[1] > w.settler_peer_margin:
+    own_walk = next((p.walk for p in peers if p.city_id == city_id), 0)
+    if best is not None and turns + own_walk - best[1] > w.settler_peer_margin:
         return w.settler_peer_factor
     return 1.0
 
@@ -2026,6 +2043,25 @@ class CityProductionPolicy:
         self._append_fails = 0
         self._settler_cost: float | None = None
         self._plan_turn = 0
+        self.movement: Any = None  # The shared `movement.Movement` (#399), or None (no walk).
+        self._walks: dict[tuple[int, tuple[int, int]], int | None] = {}
+        self._walk_turn = 0
+
+    def _walk_to_best_site(self, city: City, turn: int) -> int | None:
+        """Turns for a settler to walk from `city` to the best known settle site, by the shared
+        movement service (its terrain walk, else its hex estimate); None when there is no site
+        or no service. Read once per city and turn."""
+        site = self.expansion.best_site
+        if site is None or self.movement is None:
+            return None
+        if turn != self._walk_turn:
+            self._walks, self._walk_turn = {}, turn
+        key = (city.city_id, site)
+        if key not in self._walks:
+            self._walks[key] = self.movement.estimate(
+                (city.x, city.y), site, max(1.0, self.weights.settler_moves)
+            )[0]
+        return self._walks[key]
 
     async def run(self, game: ProductionGame) -> None:
         unfinished = await self.assign(game)
@@ -2053,7 +2089,9 @@ class CityProductionPolicy:
             held_settlers=self.expansion.held_settlers,
             settler_peers=tuple(
                 p
-                for p in settler_peers(cities, context)
+                for p in settler_peers(
+                    cities, context, lambda c: self._walk_to_best_site(c, empire.turn) or 0
+                )
                 if p.city_id % 65536 not in self._queued_ids
             ),
             settlers=context.settlers + self._queued_total,
@@ -2210,6 +2248,16 @@ class CityProductionPolicy:
                 unfinished.append(city.name)
             else:
                 context = context.after_choosing(picked.item)
+                # The city is no longer free: its settler would come after this build (a review
+                # finding). A picked settler leaves the peers (it is in flight now).
+                context = replace(
+                    context,
+                    settler_peers=tuple(
+                        replace(p, wait=picked.turns) if p.city_id == city.city_id else p
+                        for p in context.settler_peers
+                        if not (p.city_id == city.city_id and canonical(picked.item) == SETTLER)
+                    ),
+                )
                 if canonical(picked.item) == "UNIT_SCOUT":
                     self.scouts_built += 1
                     context = replace(context, scouts_built=self.scouts_built)
@@ -2264,8 +2312,12 @@ class CityProductionPolicy:
         def rebuild() -> ProductionContext:
             return self._context(empire, units, building.values(), cities)
 
-        def log_plan(wanted, why, city, eta, mode, size=None) -> None:
-            log.info(plan_line(turn, wanted, why, city, eta, mode, size))
+        walk_known = self.expansion.best_site is not None and self.movement is not None
+
+        def log_plan(wanted, why, city, eta, mode, size=None, walk=None) -> None:
+            if wanted and city is not None and not walk_known:
+                why = why or "walk unknown, build turns only"
+            log.info(plan_line(turn, wanted, why, city, eta, mode, size, walk))
 
         def boosted_empire(ctx: ProductionContext) -> bool:
             behind = ctx.num_cities < expected_cities(ctx.turn, w.target_cities)
@@ -2296,9 +2348,9 @@ class CityProductionPolicy:
             self._reservation = None
             log_plan(False, why, None, None, "none")
             return rebuild()
-        cost = self._settler_cost
-        if cost is None:
-            cost = await self._learn_settler_cost(game, peers[0].city_id)
+        # Read the cost afresh each time the plan runs (it changes with the game), so delivery
+        # times and the reservation check never use a stale one.
+        cost = await self._learn_settler_cost(game, peers[0].city_id)
         if cost is None:
             self._reservation = None
             log_plan(True, "settler cost unknown", None, None, "none")
@@ -2320,7 +2372,14 @@ class CityProductionPolicy:
         city = by_id[peer.city_id]
         if city.is_idle:  # The ordinary ranking picks it (boosted while reserved).
             self._reservation = res
-            log_plan(True, "", city.name, eta, "reserved" if res is not None else "idle")
+            log_plan(
+                True,
+                "",
+                city.name,
+                eta,
+                "reserved" if res is not None else "idle",
+                walk=peer.walk if walk_known else None,
+            )
             return rebuild()
         # Busy: the settler must be what this city would pick next, or it is left alone.
         options = await _read_production(game, city.city_id)
@@ -2331,7 +2390,14 @@ class CityProductionPolicy:
         top = rank_production(city, options, plain, w) if offered is not None else []
         if not top or canonical(top[0].item) != SETTLER or score(top[0], city, plain, w) <= 0:
             self._reservation = None
-            log_plan(True, "settler is not the city's next pick", city.name, eta, "none")
+            log_plan(
+                True,
+                "settler is not the city's next pick",
+                city.name,
+                eta,
+                "none",
+                walk=peer.walk if walk_known else None,
+            )
             return rebuild()
         mode, size = "reserved", None
         conn = getattr(game, "conn", None)
@@ -2347,7 +2413,7 @@ class CityProductionPolicy:
         if mode == "reserved":
             res = res or Reservation(city.city_id, eta, turn)
         self._reservation = res
-        log_plan(True, "", city.name, eta, mode, size)
+        log_plan(True, "", city.name, eta, mode, size, peer.walk if walk_known else None)
         return rebuild()
 
     async def _learn_settler_cost(self, game: Any, city_id: int) -> float | None:

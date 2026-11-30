@@ -32,11 +32,12 @@ class Reservation:
     turn: int  # The turn it was made.
 
 
-def delivery_eta(wait: int, production: float, cost: float) -> int | None:
-    """Turns until a settler arrives: the current build's turns left plus the settler's own."""
+def delivery_eta(wait: int, production: float, cost: float, walk: int = 0) -> int | None:
+    """Turns until a settler is founded: the current build's turns left, the settler's own build
+    turns, and the walk from the city to the best site (0 when that is not known)."""
     if production <= 0:
         return None
-    return wait + math.ceil(cost / production)
+    return wait + math.ceil(cost / production) + walk
 
 
 def soonest_peer(peers: Iterable[Any], cost: float) -> tuple[Any, int] | None:
@@ -46,7 +47,7 @@ def soonest_peer(peers: Iterable[Any], cost: float) -> tuple[Any, int] | None:
     """
     best: tuple[Any, int] | None = None
     for p in sorted(peers, key=lambda p: p.city_id):
-        eta = delivery_eta(p.wait, p.production, cost)
+        eta = delivery_eta(p.wait, p.production, cost, getattr(p, "walk", 0))
         if eta is not None and (best is None or eta < best[1]):
             best = (p, eta)
     return best
@@ -72,7 +73,7 @@ def keep_reservation(
     mine = next((p for p in peers if p.city_id == reservation.city_id), None)
     if mine is None:
         return None, "city no longer eligible"
-    own = delivery_eta(mine.wait, mine.production, cost)
+    own = delivery_eta(mine.wait, mine.production, cost, getattr(mine, "walk", 0))
     if own is None:
         return None, "city has no production"
     if own - best_eta > margin:
@@ -214,10 +215,12 @@ def plan_line(
     eta: int | None,
     mode: str,
     queue_size: int | None,
+    walk: int | None = None,
 ) -> str:
     """The one structured line logged each turn."""
     return (
         f"settler_plan turn={turn} wanted={str(wanted).lower()} why={why or '-'} "
-        f"city={city or '-'} eta={eta if eta is not None else '-'} mode={mode} "
+        f"city={city or '-'} eta={eta if eta is not None else '-'} "
+        f"walk={walk if walk is not None else '-'} mode={mode} "
         f"queue={queue_size if queue_size is not None else '-'}"
     )

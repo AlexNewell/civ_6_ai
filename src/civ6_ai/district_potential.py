@@ -114,7 +114,9 @@ def _valid(
     kind: str, tile: Tile, tiles: Mapping[tuple[int, int], Tile], map_width: int | None
 ) -> bool:
     """Could a `kind` district stand on this tile (terrain, coast and what is on it)."""
-    if tile.district or _is_natural_wonder(tile):
+    # Ice is impassable, so it holds no district on land or water. Floodplains, forest, jungle,
+    # marsh and oasis are cleared or built over; volcanoes and other wonders count as wonders.
+    if tile.district or _is_natural_wonder(tile) or tile.feature == "FEATURE_ICE":
         return False
     # A visible luxury or strategic resource cannot be cleared for a district (as in
     # `placement.py`); a bonus resource can. Fogged tiles show none, so they pass.

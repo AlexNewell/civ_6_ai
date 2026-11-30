@@ -208,3 +208,26 @@ def test_foreign_owned_tiles_are_not_placements_but_still_neighbours():
     assert best_placements(SITE, grid_with(mine), (), W, own_owner=0)["CAMPUS"] == (4, (12, 10))
     free = {**over, (12, 10): tile(12, 10, owner_id=-1)}
     assert best_placements(SITE, grid_with(free), (), W, own_owner=0)["CAMPUS"] == (4, (12, 10))
+
+
+def test_ice_covered_tiles_are_not_placements():
+    # Codex P2 on PR 438: an ice-covered coast tile beside land is no Harbor site; ice also
+    # blocks land districts (it is impassable), though it still counts as a neighbour.
+    ice_coast = {(11, 10): tile(11, 10, terrain="TERRAIN_COAST", feature="FEATURE_ICE")}
+    got = best_placements(SITE, grid_with(ice_coast), (), W)
+    assert got["HARBOR"] is None
+    clear = {(11, 10): tile(11, 10, terrain="TERRAIN_COAST")}
+    assert best_placements(SITE, grid_with(clear), (), W)["HARBOR"] == (2, (11, 10))
+    ice_land = {(11, 10): tile(11, 10, terrain="TERRAIN_TUNDRA", feature="FEATURE_ICE")}
+    for kind, best in best_placements(SITE, grid_with(ice_land), (), W).items():
+        assert best is None or best[1] != (11, 10), kind
+
+
+def test_other_features_that_can_hold_a_district():
+    # Floodplains, forest, jungle, marsh and oasis are cleared or built over; they stay valid.
+    for feature in ("FEATURE_FLOODPLAINS", "FEATURE_FOREST", "FEATURE_JUNGLE", "FEATURE_MARSH"):
+        over = {(11, 10): tile(11, 10, feature=feature, river=True)}
+        got = best_placements(SITE, grid_with(over), (), W)
+        assert got["COMMERCIAL_HUB"] == (2, (11, 10)), feature
+    volcano = {(11, 10): tile(11, 10, feature="FEATURE_VOLCANO", river=True)}
+    assert best_placements(SITE, grid_with(volcano), (), W)["COMMERCIAL_HUB"][1] != (11, 10)

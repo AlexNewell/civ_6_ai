@@ -134,11 +134,14 @@ def best_placements(
     tiles: Iterable[Tile],
     own_cities: Iterable[tuple[int, int]] = (),
     map_width: int | None = STANDARD_MAP_WIDTH,
+    own_owner: int | None = None,
 ) -> dict[str, tuple[int, tuple[int, int]] | None]:
     """Per district type, `(best adjacency, (x, y))` at any valid tile one to three from `site`,
     or None when no tile is valid. Ties go to the lowest (x, y), so the answer is repeatable.
 
-    A tile within `SITE_RADIUS` of another of `own_cities` is that city's, and is skipped.
+    A tile within `SITE_RADIUS` of another of `own_cities` is that city's, and is skipped. With
+    `own_owner` (our player id) known, a visible tile owned by anyone else cannot be built on and
+    is skipped too, though it still gives adjacency to its neighbours. Unowned is owner -1.
     """
     by_xy = {(t.x, t.y): t for t in tiles}
     others = [c for c in own_cities if c != site]
@@ -148,6 +151,8 @@ def best_placements(
         if not 1 <= hex_distance(*site, *xy, map_width) <= SITE_RADIUS:
             continue
         if any(hex_distance(*xy, *c, map_width) <= SITE_RADIUS for c in others):
+            continue
+        if own_owner is not None and tile.owner_id not in (None, -1, own_owner):
             continue
         for kind in DISTRICT_TYPES:
             if not _valid(kind, tile, by_xy, map_width):

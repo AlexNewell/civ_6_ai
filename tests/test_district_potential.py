@@ -157,10 +157,9 @@ def test_a_previous_turns_potential_is_not_logged_as_current(caplog, monkeypatch
     # Codex P2 on PR 438: `_candidates` used last turn's cache; a failed read must log null.
     import json
 
-    from tests.test_policy_settling import make_game, run, settler
-    from tests.test_policy_settling import site as settle_site
-
     from civ6_ai.policies import settling
+    from test_policy_settling import make_game, run, settler
+    from test_policy_settling import site as settle_site
 
     async def failing_read(*a, **k):
         raise RuntimeError("no map")
@@ -191,3 +190,21 @@ def test_visible_luxury_and_strategic_tiles_are_not_placements():
         assert got["CAMPUS"][1] != (12, 10)
     bonus = tile(12, 10, resource="WHEAT", resource_class="bonus")
     assert best_placements(SITE, grid_with({**over, (12, 10): bonus}), (), W)["CAMPUS"][0] == 4
+
+
+def test_foreign_owned_tiles_are_not_placements_but_still_neighbours():
+    # Codex P2 on PR 438: a visible foreign-owned tile beside mountains is not a site for us.
+    from civ6_ai.terrain import neighbours
+
+    ring = [p for p in neighbours(12, 10, W) if p != (11, 10)][:4]
+    over = {p: tile(*p, terrain="TERRAIN_GRASS_MOUNTAIN", owner_id=3) for p in ring}
+    over[(12, 10)] = tile(12, 10, owner_id=3)  # A rival's grassland ringed by their mountains.
+    tiles = grid_with(over)
+    assert best_placements(SITE, tiles, (), W)["CAMPUS"] == (4, (12, 10))  # Owner unknown.
+    got = best_placements(SITE, tiles, (), W, own_owner=0)
+    assert got["CAMPUS"][1] != (12, 10)
+    # Unowned (-1) and our own tiles still count, and the rival's mountains still give adjacency.
+    mine = {**over, (12, 10): tile(12, 10, owner_id=0)}
+    assert best_placements(SITE, grid_with(mine), (), W, own_owner=0)["CAMPUS"] == (4, (12, 10))
+    free = {**over, (12, 10): tile(12, 10, owner_id=-1)}
+    assert best_placements(SITE, grid_with(free), (), W, own_owner=0)["CAMPUS"] == (4, (12, 10))

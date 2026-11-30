@@ -1072,6 +1072,7 @@ class SettlingPolicy:
     # Issue 433: site -> its district potential, read this turn (cleared each turn).
     _potential: dict = field(default_factory=dict, init=False, repr=False)
     _potential_turn: int = field(default=-1, init=False, repr=False)
+    _player_id: int | None = field(default=None, init=False, repr=False)
     # Settlers that founded a city this turn (so they are no longer on the map), and how many turns
     # in a row each has found no site.
     _founded: set[int] = field(default_factory=set, init=False, repr=False)
@@ -1138,7 +1139,9 @@ class SettlingPolicy:
                 turn = (await game.get_game_overview()).turn
                 self._movement().trips.sweep({u.unit_id for u in units}, turn, "settler")
             return
-        turn = (await game.get_game_overview()).turn
+        overview = await game.get_game_overview()
+        turn = overview.turn
+        self._player_id = getattr(overview, "player_id", None)  # Foreign tiles, issue 433.
         try:
             threats = await read_threats(game)
             exploration = await read_exploration(game)
@@ -1565,7 +1568,9 @@ class SettlingPolicy:
                     log.exception("District potential read failed at %d,%d", c.x, c.y)
                     self._potential[xy] = None
                     continue
-                self._potential[xy] = best_placements(xy, tiles, cities, s.map_width)
+                self._potential[xy] = best_placements(
+                    xy, tiles, cities, s.map_width, self._player_id
+                )
             best = self._potential[xy]
             if best is None:
                 continue

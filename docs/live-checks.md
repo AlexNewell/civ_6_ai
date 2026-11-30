@@ -875,3 +875,35 @@ The three main saves came out identical (104, 279, 330). In the replay: 127 to 1
 
 **Queued paths.** A unit given a move it can't finish keeps the path in the game. It walks on at the end of any turn in which it gets no new order. Two of the three faults in PR 427 were this. Any "hold" decision for a unit with an earlier multi-turn move needs to end its moves.
 
+
+## Loop 11: where settlers are built, the settler wait cap, site weights (2026-11-30)
+
+Baselines: the PR 427 runs on c5cfe57, which has the same code as main c146c74 (`runs/archive/pr427`). STD_T1_01 330, STD_T1_03 104, STD_T1_04 279 at T90. Two repeats were identical.
+
+**PR 431 (#430), draft: build the settler in the city that delivers it soonest.** A slow city's settler score is multiplied by 0.3 when another eligible city could deliver one more than 3 turns sooner (its turns left on the current build plus cost over production). A city never drops a build in progress. Head fcbec3f:
+
+| Save | Score T90 | Cities | Unit drops (lower bound) |
+|---|---|---|---|
+| STD_T1_04 | 279 to 239 | 4th city T66 to T58 | 5 to 7 |
+| STD_T1_03 | 104 to 104 (identical) | identical | 6 to 6 |
+| STD_T1_01 | 330 to 325 | 5th T83 to T88, 6 to 5 cities | 5 to 6 |
+
+- STD_T1_04 worked as designed: Ostia took a Builder on T40 and Rome built the settler from T42. The game then diverged on wonders (Stonehenge against the Oracle). The owner judged that outside this PR's topic.
+- STD_T1_03 never applied it, because the capital was pressed on T33.
+- STD_T1_01 moved a 12-turn settler to a city estimated at 8 turns and lost a city by T90.
+- Kept as a draft. The settler is not reserved for the faster city, so #434 adds an empire-level "settler now" decision, an assignment to the soonest city, and a queue after its current build.
+
+**PR 320 (#319), merged with main (efbbf9d): cap settler waiting.** Identical to main on STD_T1_01 and STD_T1_03, and on STD_T1_04 to T42. That run was paused there and resumed from a save, so T43-90 is not an A/B. The cap never fired: the slow trips are escort-leads moves, which it doesn't count as waiting. The owner keeps it open.
+
+**Site score review (#340) and PR 435 (#432), draft: weights calibrated on founded cities, overlap and capital distance on.**
+- The base site weights (food 2, production 2, luxury 4, strategic 3, defense 1, fresh water 5, coast 3) were copied from civ6-mcp's ranking on 2026-11-05.
+- Fitted on 90 distinct founded cities (24 with a 20-turn yield window), only food predicts a city's realised yield. Overlap leans negative but is uncertain, and capital distance can't be estimated, because almost every city sits 4 tiles out.
+- The PR set overlap and capital distance to 1 point per tile. Head e7a9ef1:
+
+| Save | Score T90 | Yield per founded city, first 30 turns | Cities |
+|---|---|---|---|
+| STD_T1_04 | 279 to 279 | 18.1 to 18.1 | same sites and turns |
+| STD_T1_03 | 104 to 101 | 12.3 to 11.5 | same sites; builders lost 0 to 2 |
+| STD_T1_01 | 330 to 232 | 23.4 to 22.8 | 4th city (67,21) T60 to (67,19) T54; cities 5 and 6 never came |
+
+On STD_T1_01, moving the 4th city away from the western sites left (59,25) and (60,24) failing the loyalty check from T62 on. A site's value includes the loyalty support it gives the next ring of sites, which neither the fit nor the overlap cost sees. District potential is filed as #433.

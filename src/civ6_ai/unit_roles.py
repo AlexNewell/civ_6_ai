@@ -32,6 +32,7 @@ import json
 import logging
 from typing import Any
 
+from civ6_ai.role_plan import log_plan
 from civ6_ai.state.reader import hex_distance
 
 log = logging.getLogger(__name__)
@@ -359,6 +360,7 @@ def log_unit_roles(policy: Any, t: Any) -> None:
         if not line["units"] and "gone" not in line:
             return  # No combat unit now or before: nothing to say.
         log.info("military_roles %s", json.dumps(line, sort_keys=True, separators=(",", ":")))
+        log_plan(policy, t, line["units"])  # Issue 448: the allocator's plan beside it.
     except Exception:  # Logging must never change play.
         log.warning("military_roles failed", exc_info=True)
 

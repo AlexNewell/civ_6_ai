@@ -65,6 +65,7 @@ from civ6_ai.policies.settling import (
     spare_garrison_tiles,
     units_reserved_for_settling,
 )
+from civ6_ai.role_plan import replan_after_reread, start_plan
 from civ6_ai.state import City, GameReads, Threat, Unit, read_area
 from civ6_ai.state import read_cities as _read_cities
 from civ6_ai.state import read_threats as _read_threats
@@ -1054,6 +1055,13 @@ class MilitaryPolicy:
     _roles_seen: dict[int, tuple[str, int, int]] = field(
         default_factory=dict, init=False, repr=False
     )
+    # Issue 448: the role allocator's plan this turn and each unit's job key last turn (log only).
+    _role_plan: Any = field(default=None, init=False, repr=False)
+    # Read-only sources the allocator's scout need uses, set by the bot builder: a callable giving
+    # the settling survey's fog by site, and the world rankings holder (unmet civs).
+    settling_fog: Any = field(default=None, init=False, repr=False)
+    rankings: Any = field(default=None, init=False, repr=False)
+    _role_prev: dict[int, str] = field(default_factory=dict, init=False, repr=False)
 
     def blocker_policies(self) -> Mapping[str, Any]:
         """Policies to pass to `BlockerResolver`, which takes over the promotion blocker."""
@@ -1100,6 +1108,7 @@ class MilitaryPolicy:
         mine = [u for u in mine if u.unit_id not in reserved]
         t = _Turn(turn, tuple(units), cities, threats, mine, reserved)
         self._count_defenders(t)
+        start_plan(self, t)  # Issue 448 slice 1: the role allocator, log only. Reads nothing new.
         self._note_civilians(t)
         if await self._split_stacks(game, t):
             # The moved units stand elsewhere now, with targets seen from their new tiles.
@@ -1108,6 +1117,7 @@ class MilitaryPolicy:
             t.threats = await _read_threats(game)  # A move may reveal a new target.
             t.mine = [u for u in units if is_land_military(u) and u.unit_id not in t.reserved]
             self._count_defenders(t)
+            replan_after_reread(self, t, "stack split")  # The re-read above is the only one.
         await self._attack(game, t)
         await self._recapture(game, t)
         await self._heal(game, t)

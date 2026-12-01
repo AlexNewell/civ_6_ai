@@ -1,0 +1,646 @@
+{
+ "camp": {
+  "x": 55,
+  "y": 7,
+  "guards": [
+   25,
+   25
+  ],
+  "city_distance": 5
+ },
+ "source": "runs/archive/pr445-v3/STD_T1_03_20261201T165903Z_bot.log military_roles T56-T64 (PR 445 head 28e07d1)",
+ "turns": [
+  {
+   "turn": 56,
+   "cities": [
+    {
+     "id": 65536,
+     "x": 59,
+     "y": 10,
+     "net": 0.0
+    },
+    {
+     "id": 131073,
+     "x": 58,
+     "y": 14,
+     "net": 0.0
+    }
+   ],
+   "units": [
+    {
+     "id": 131073,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 9,
+     "mv": 3.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "cover",
+     "act": "none"
+    },
+    {
+     "id": 524290,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 720901,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 59,
+     "y": 10,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 786435,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 58,
+     "y": 13,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "spare",
+     "act": "skip"
+    }
+   ]
+  },
+  {
+   "turn": 57,
+   "cities": [
+    {
+     "id": 65536,
+     "x": 59,
+     "y": 10,
+     "net": 0.0
+    },
+    {
+     "id": 131073,
+     "x": 58,
+     "y": 14,
+     "net": 0.0
+    }
+   ],
+   "units": [
+    {
+     "id": 131073,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 9,
+     "mv": 3.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "cover",
+     "act": "none"
+    },
+    {
+     "id": 524290,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 720901,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 59,
+     "y": 10,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "fortify"
+    },
+    {
+     "id": 786435,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 58,
+     "y": 13,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "none"
+    }
+   ]
+  },
+  {
+   "turn": 59,
+   "cities": [
+    {
+     "id": 65536,
+     "x": 59,
+     "y": 10,
+     "net": 0.0
+    },
+    {
+     "id": 131073,
+     "x": 58,
+     "y": 14,
+     "net": 0.0
+    },
+    {
+     "id": 196610,
+     "x": 55,
+     "y": 11,
+     "net": 0.0
+    }
+   ],
+   "units": [
+    {
+     "id": 524290,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 720901,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 59,
+     "y": 10,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 786435,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 58,
+     "y": 13,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "none"
+    },
+    {
+     "id": 851972,
+     "type": "ARCHER",
+     "hp": 47,
+     "x": 55,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "heal_retreat",
+     "act": "heal"
+    }
+   ]
+  },
+  {
+   "turn": 60,
+   "cities": [
+    {
+     "id": 65536,
+     "x": 59,
+     "y": 10,
+     "net": 4.3
+    },
+    {
+     "id": 131073,
+     "x": 58,
+     "y": 14,
+     "net": 0.0
+    },
+    {
+     "id": 196610,
+     "x": 55,
+     "y": 11,
+     "net": 0.0
+    }
+   ],
+   "units": [
+    {
+     "id": 524290,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 720901,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 59,
+     "y": 10,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 786435,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 58,
+     "y": 13,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "none"
+    },
+    {
+     "id": 851972,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 55,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "fortify"
+    }
+   ]
+  },
+  {
+   "turn": 61,
+   "cities": [
+    {
+     "id": 65536,
+     "x": 59,
+     "y": 10,
+     "net": 0.0
+    },
+    {
+     "id": 131073,
+     "x": 58,
+     "y": 14,
+     "net": 0.0
+    },
+    {
+     "id": 196610,
+     "x": 55,
+     "y": 11,
+     "net": 0.0
+    }
+   ],
+   "units": [
+    {
+     "id": 131073,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 9,
+     "mv": 3.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "garrison"
+    },
+    {
+     "id": 524290,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "stack",
+     "act": "stack"
+    },
+    {
+     "id": 786435,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 58,
+     "y": 13,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "cover"
+    },
+    {
+     "id": 851972,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 55,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 1048576,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 57,
+     "y": 14,
+     "mv": 0.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "stack",
+     "act": "stack"
+    }
+   ]
+  },
+  {
+   "turn": 62,
+   "cities": [
+    {
+     "id": 65536,
+     "x": 59,
+     "y": 10,
+     "net": 0.0
+    },
+    {
+     "id": 131073,
+     "x": 58,
+     "y": 14,
+     "net": 0.0
+    },
+    {
+     "id": 196610,
+     "x": 55,
+     "y": 11,
+     "net": 0.0
+    }
+   ],
+   "units": [
+    {
+     "id": 131073,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 59,
+     "y": 10,
+     "mv": 3.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "fortify"
+    },
+    {
+     "id": 524290,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 786435,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 57,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "cover"
+    },
+    {
+     "id": 851972,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 55,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 1048576,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 57,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "fortify"
+    }
+   ]
+  },
+  {
+   "turn": 63,
+   "cities": [
+    {
+     "id": 65536,
+     "x": 59,
+     "y": 10,
+     "net": 0.0
+    },
+    {
+     "id": 131073,
+     "x": 58,
+     "y": 14,
+     "net": 0.0
+    },
+    {
+     "id": 196610,
+     "x": 55,
+     "y": 11,
+     "net": 0.0
+    }
+   ],
+   "units": [
+    {
+     "id": 131073,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 59,
+     "y": 10,
+     "mv": 3.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 524290,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 786435,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 56,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "fortify"
+    },
+    {
+     "id": 851972,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 55,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 1048576,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 57,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "none"
+    }
+   ]
+  },
+  {
+   "turn": 64,
+   "cities": [
+    {
+     "id": 65536,
+     "x": 59,
+     "y": 10,
+     "net": 27.8
+    },
+    {
+     "id": 131073,
+     "x": 58,
+     "y": 14,
+     "net": 0.0
+    },
+    {
+     "id": 196610,
+     "x": 55,
+     "y": 11,
+     "net": 3.2
+    }
+   ],
+   "units": [
+    {
+     "id": 524290,
+     "type": "WARRIOR",
+     "hp": 100,
+     "x": 58,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 20,
+     "rs": 0,
+     "role": "garrison",
+     "act": "none"
+    },
+    {
+     "id": 720901,
+     "type": "ARCHER",
+     "hp": 78,
+     "x": 62,
+     "y": 8,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "attack",
+     "act": "attack"
+    },
+    {
+     "id": 786435,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 56,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "attack",
+     "act": "attack"
+    },
+    {
+     "id": 851972,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 55,
+     "y": 11,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "attack",
+     "act": "attack"
+    },
+    {
+     "id": 1048576,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 57,
+     "y": 14,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "cover",
+     "act": "none"
+    },
+    {
+     "id": 1114119,
+     "type": "ARCHER",
+     "hp": 100,
+     "x": 59,
+     "y": 10,
+     "mv": 2.0,
+     "cs": 15,
+     "rs": 25,
+     "role": "garrison",
+     "act": "none"
+    }
+   ]
+  }
+ ]
+}

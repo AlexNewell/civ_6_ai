@@ -390,6 +390,8 @@ def build_orchestrator(
     secondary.movement = movement
     settling.movement = movement  # Settler trips, steps, site walks and danger (slice 2).
     military.movement = movement  # Camp approach and every move-to-goal order (slice 3).
+    military.settling_fog = lambda: settling._fog  # Allocator scout need (#448), read only.
+    military.rankings = rankings
     victory_watch = VictoryWatch()
     diplomacy = DiplomacyPolicy(threats=victory_watch.threat_ids)
     # The boost judgement's inputs and nudges (#344). Both are used only when

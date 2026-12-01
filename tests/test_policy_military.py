@@ -3440,3 +3440,21 @@ def test_a_unit_that_reaches_the_muster_ring_closes_its_muster_trip():
     assert policy._mv().trips.trip(1) is None
     row = policy._mv().trips.closed[-1]
     assert row["outcome"] == "arrived" and row["kind"] == "muster"
+
+
+# ----- the role allocator, log only (issue 448 slice 1) -----
+
+
+def test_the_role_plan_is_logged_each_turn_and_makes_no_game_read(caplog):
+    from civ6_ai.role_plan import take_stats
+
+    take_stats()  # Reset what earlier tests left.
+    game = MilitaryGame([warrior(health=40), warrior(uid=5)])
+    with caplog.at_level(logging.INFO):
+        run(MilitaryPolicy(), game)
+    assert "role_plan failed" not in caplog.text
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("role_plan ")]
+    assert any('"phase":"end"' in m and '"extra_reads":0' in m for m in lines)
+    stats = take_stats()
+    assert stats is not None and stats["plans"] == 1 and stats["extra_reads"] == 0
+    assert take_stats() is None  # Taken once.

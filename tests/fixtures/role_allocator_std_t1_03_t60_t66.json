@@ -1,0 +1,24 @@
+{
+ "source": "STD_T1_03 live run of PR 449 head 3a61269 (log-only), military_roles T60 and T66; recon inputs are a stress case (the allocator's own inputs were not logged): every city's area 40% unread with 2 unsurveyed sites, a suspected camp, unmet civs and exposure 0.3.",
+ "camp": {"x": 55, "y": 7, "guards": [25, 25], "city_distance": 4},
+ "turns": [
+  {"turn": 60,
+   "cities": [{"id": 65536, "x": 59, "y": 10}, {"id": 131073, "x": 58, "y": 14}, {"id": 196610, "x": 55, "y": 11}],
+   "settlers": [{"id": 983043, "x": 59, "y": 10, "route_threat": 6.0}],
+   "units": [
+    {"id": 131073, "type": "WARRIOR", "hp": 100, "x": 58, "y": 9, "mv": 3.0},
+    {"id": 524290, "type": "WARRIOR", "hp": 100, "x": 58, "y": 14, "mv": 2.0},
+    {"id": 786436, "type": "ARCHER", "hp": 100, "x": 58, "y": 13, "mv": 2.0},
+    {"id": 851968, "type": "ARCHER", "hp": 100, "x": 55, "y": 11, "mv": 2.0}]},
+  {"turn": 66,
+   "cities": [{"id": 65536, "x": 59, "y": 10}, {"id": 131073, "x": 58, "y": 14}, {"id": 196610, "x": 55, "y": 11}, {"id": 262147, "x": 61, "y": 8}],
+   "settlers": [],
+   "units": [
+    {"id": 131073, "type": "WARRIOR", "hp": 89, "x": 59, "y": 10, "mv": 3.0},
+    {"id": 524290, "type": "WARRIOR", "hp": 100, "x": 58, "y": 14, "mv": 2.0},
+    {"id": 720901, "type": "ARCHER", "hp": 100, "x": 59, "y": 9, "mv": 2.0},
+    {"id": 786436, "type": "ARCHER", "hp": 100, "x": 56, "y": 11, "mv": 2.0},
+    {"id": 851968, "type": "ARCHER", "hp": 100, "x": 55, "y": 11, "mv": 2.0},
+    {"id": 1048579, "type": "ARCHER", "hp": 100, "x": 57, "y": 14, "mv": 2.0}]}
+ ]
+}

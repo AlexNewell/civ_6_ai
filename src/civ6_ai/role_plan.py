@@ -153,7 +153,7 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     hostile = [h for h in t.threats if h.hostile and (h.x, h.y) not in t.dead]  # Alive now.
 
     def reach(src: tuple[int, int], goal: tuple[int, int]) -> float | None:
-        """Walk turns of a hostile to a tile by the movement service (hex estimate with no terrain)."""
+        """Walk turns of a hostile to a tile (the service; a hex estimate with no terrain)."""
         if mv is None:  # No terrain: the hex distance over its moves stands in.
             far = hex_distance(*src, *goal, w)
             return float(-(-far // max(1, int(s.camp_hostile_moves))))

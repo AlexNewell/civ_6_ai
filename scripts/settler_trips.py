@@ -1,0 +1,635 @@
+"""Measure real settler trips against the planner's estimate, by delay cause (epic #440, slice 1).
+
+Offline only: reads the archived settle logs (`<base>_settle.jsonl`, one decision per settler per
+turn) and, when present, the threat map (`<base>_threatmap.jsonl`) and bot log (`<base>_bot.log`).
+Nothing here talks to the game or changes bot behaviour.
+
+A trip starts at a settler's first decision that has a target; its first estimate is the `turns` of
+that target's candidate. The trip ends when the settler founds a city (actual = found turn minus
+first decision turn), is lost or disbanded, or the run ends while it is still walking (censored).
+Each decision turn is given a category (walk, escort_move, escort_gather, flee, refused move,
+terrain step, hold by reason). The extra turns (actual minus estimate) are then attributed:
+
+* the first `estimate` walking turns on the final target are the expected walk and cost nothing;
+* a walking turn beyond that is "slower than estimated" (plain move), or an escort_move / terrain
+  step excess, by its category;
+* a walking turn spent on a target that was later replaced is a retarget cost;
+* hold, escort_gather, flee, refused and no_site turns are delays under their own name;
+* if the settler was faster than the estimate, the shortfall is a negative "faster" entry.
+
+Runs that replay the same save with the same code give identical trips, so trips are de-duplicated
+by (save, unit id, first decision turn, outcome and site).
+
+    settler_trips.py [runs folder ...]      (default: ./runs and its archive/*/ folders)
+"""
+
+import argparse
+import json
+import math
+import re
+import statistics
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+WALKING = {"walk", "escort_move", "terrain_step"}
+NEAR_HOSTILE = 6  # A hostile this many tiles from the settler counts as "near".
+HEAT_RADIUS = 1  # "Near the route": within this many tiles of a route cell.
+
+
+# ---------------------------------------------------------------- hex geometry
+
+
+def _cube(x: int, y: int) -> tuple[float, float, float]:
+    """Cube coordinates for the game's odd-row offset grid."""
+    q = x - (y - (y & 1)) // 2
+    return (q, -q - y, y)
+
+
+def _offset(q: float, r: float) -> tuple[int, int]:
+    return (int(q + (r - (int(r) & 1)) // 2), int(r))
+
+
+def _round_cube(c: tuple[float, float, float]) -> tuple[float, float, float]:
+    rx, ry, rz = round(c[0]), round(c[1]), round(c[2])
+    dx, dy, dz = abs(rx - c[0]), abs(ry - c[1]), abs(rz - c[2])
+    if dx > dy and dx > dz:
+        rx = -ry - rz
+    elif dy > dz:
+        ry = -rx - rz
+    else:
+        rz = -rx - ry
+    return (rx, ry, rz)
+
+
+def hex_distance(a: tuple[int, int], b: tuple[int, int]) -> int:
+    ca, cb = _cube(*a), _cube(*b)
+    return int(max(abs(ca[0] - cb[0]), abs(ca[1] - cb[1]), abs(ca[2] - cb[2])))
+
+
+def hex_line(a: tuple[int, int], b: tuple[int, int]) -> list[tuple[int, int]]:
+    """The straight line of tiles from a to b, both included."""
+    n = hex_distance(a, b)
+    ca, cb = _cube(*a), _cube(*b)
+    if n == 0:
+        return [a]
+    out = []
+    for i in range(n + 1):
+        t = i / n
+        c = _round_cube(tuple(ca[k] + (cb[k] - ca[k]) * t + 1e-6 for k in range(3)))
+        out.append(_offset(c[0], c[2]))
+    return out
+
+
+# ---------------------------------------------------------------- row categories
+
+
+def hold_cause(reason: str) -> str:
+    r = reason.lower()
+    if "escort could not move" in r:
+        return "hold: escort could not move"
+    if "escort joins first" in r:
+        return "hold: waiting for an escort to join"
+    if "stays inside" in r or "waits inside" in r:
+        return "hold: hostiles near the city"
+    if "every step towards the site was refused" in r:
+        return "hold: every step refused"
+    if "no escort is free" in r:
+        return "hold: hostile on route, no escort free"
+    if "would not hold" in r:
+        return "hold: escort too weak"
+    if "fleeing to a city was refused" in r:
+        return "hold: flee refused"
+    if "no reachable tile is safer" in r:
+        return "hold: no safer tile"
+    return "hold: other"
+
+
+def row_category(row: dict) -> str:
+    """What this decision turn was spent on."""
+    action = row.get("action", "")
+    reason = str(row.get("reason") or "")
+    result = str(row.get("result") or "")
+    if action == "hold":
+        return hold_cause(reason)
+    if action == "flee":
+        return "flee"
+    if action == "no_site":
+        return "no_site"
+    if action == "escort_gather":
+        return "refused move" if result.startswith("Error") else "escort_gather"
+    if action == "escort_move":
+        return "refused move" if result.startswith("Error") else "escort_move"
+    if action == "move":
+        if reason.startswith("move refused"):
+            return "refused move"
+        if "long move was refused" in reason:
+            return "terrain_step"
+        if result.startswith("Error"):
+            return "refused move"
+        return "walk"
+    return action or "other"
+
+
+def is_walking(category: str) -> bool:
+    return category in WALKING
+
+
+# ---------------------------------------------------------------- trip reconstruction
+
+
+def _target(row: dict) -> tuple[int, int] | None:
+    t = row.get("target")
+    return (int(t[0]), int(t[1])) if t else None
+
+
+def _estimate(row: dict, target: tuple[int, int] | None) -> int | None:
+    if target is None:
+        return None
+    for c in row.get("candidates") or []:
+        if (c.get("x"), c.get("y")) == target:
+            return c.get("turns")
+    return None
+
+
+def _path_threat(row: dict, target: tuple[int, int] | None) -> bool | None:
+    if target is None:
+        return None
+    for c in row.get("candidates") or []:
+        if (c.get("x"), c.get("y")) == target:
+            return bool(c.get("path_threat"))
+    return None
+
+
+def _hostiles_near(row: dict) -> int:
+    return sum(
+        1 for t in row.get("threats") or [] if t.get("distance_to_settler", 99) <= NEAR_HOSTILE
+    )
+
+
+def build_trips(rows: list[dict], run_end: int | None = None) -> list[dict]:
+    """One trip per settler unit that had a target, from a run's settle decisions (any order).
+
+    `run_end` is the run's last turn; a trip with no ending whose last decision is within a turn
+    of it is censored, otherwise the settler vanished (lost).
+    """
+    by_unit: dict[int, dict[int, dict]] = defaultdict(dict)
+    for row in rows:
+        if row.get("unit_id") is None:
+            continue
+        by_unit[row["unit_id"]][row["turn"]] = row  # one decision per turn, the last wins
+    last_turn_seen = max((r["turn"] for r in rows), default=0)
+    end = run_end if run_end is not None else last_turn_seen
+    trips = []
+    for unit, turns in by_unit.items():
+        seq = [turns[t] for t in sorted(turns)]
+        start = next((i for i, r in enumerate(seq) if _target(r) is not None), None)
+        if start is None:
+            continue
+        seq = seq[start:]
+        trips.append(_trip(unit, seq, end))
+    return trips
+
+
+def _trip(unit: int, seq: list[dict], end: int) -> dict:
+    first = seq[0]
+    first_turn = first["turn"]
+    target0 = _target(first)
+    est = _estimate(first, target0)
+    terminal = None
+    for i, r in enumerate(seq):
+        if r["action"] in ("found", "disband"):
+            terminal = r
+            seq_walk = seq[:i]
+            break
+    else:
+        seq_walk = seq
+    last = seq[-1]
+    if terminal is not None and terminal["action"] == "found":
+        outcome = "founded"
+        end_turn = terminal["turn"]
+    elif terminal is not None:
+        outcome = "disbanded"
+        end_turn = terminal["turn"]
+    elif last["turn"] >= end - 1:
+        outcome = "censored"
+        end_turn = last["turn"] + 1
+    else:
+        outcome = "lost"
+        end_turn = last["turn"] + 1
+    elapsed = end_turn - first_turn
+    # Targets over the trip; a change after the first is a retarget.
+    targets = []
+    for r in seq_walk:
+        t = _target(r)
+        if t is not None and (not targets or targets[-1] != t):
+            targets.append(t)
+    final_target = targets[-1] if targets else target0
+    final_start = 0
+    for i, r in enumerate(seq_walk):
+        if _target(r) == final_target:
+            final_start = i
+            break
+    cats = [row_category(r) for r in seq_walk]
+    causes, walk_budget = Counter(), est or 0
+    for i, cat in enumerate(cats):
+        if i < final_start:
+            causes["retarget" if is_walking(cat) else cat] += 1
+        elif is_walking(cat):
+            if walk_budget > 0:
+                walk_budget -= 1
+            else:
+                causes["slower than estimated" if cat == "walk" else cat] += 1
+        else:
+            causes[cat] += 1
+    if walk_budget > 0 and outcome == "founded":
+        causes["faster than estimated"] = -walk_budget
+    return {
+        "unit_id": unit,
+        "first_turn": first_turn,
+        "end_turn": end_turn,
+        "outcome": outcome,
+        "site": (terminal["x"], terminal["y"]) if outcome == "founded" else None,
+        "start": (first.get("x"), first.get("y")),
+        "first_target": target0,
+        "estimate": est,
+        "elapsed": elapsed,
+        "error": (elapsed - est) if (est is not None and outcome == "founded") else None,
+        "retargets": max(0, len(targets) - 1),
+        "turns": [
+            (r["turn"], r["action"], row_category(r), str(r.get("reason") or "")) for r in seq_walk
+        ],
+        "causes": dict(causes),
+        "walk_first": bool(first["action"] == "found"),
+        "path_threat": _path_threat(first, target0),
+        "hostiles_near": _hostiles_near(first),
+        "hostiles_max": max((_hostiles_near(r) for r in seq_walk), default=0),
+        "escort_first": first["action"] in ("escort_move", "escort_gather"),
+        "escort_any": any(r["action"] in ("escort_move", "escort_gather") for r in seq_walk),
+        "route_threat": None,
+        "route_threat_near": None,
+    }
+
+
+# ---------------------------------------------------------------- threat-map join
+
+
+def route_threat(heat: dict[tuple[int, int], float], a, b) -> tuple[float, float]:
+    """Highest threat-map value on the straight route a to b, and within HEAT_RADIUS of it."""
+    line = hex_line(a, b)
+    on = max((heat.get(c, 0.0) for c in line), default=0.0)
+    near = on
+    if heat:
+        cells = set(line)
+        for (x, y), v in heat.items():
+            if v > near and any(hex_distance((x, y), c) <= HEAT_RADIUS for c in cells):
+                near = v
+    return on, near
+
+
+def load_heat(path: Path, turns: set[int]) -> dict[int, dict[tuple[int, int], float]]:
+    out: dict[int, dict[tuple[int, int], float]] = {}
+    if not path.exists() or not turns:
+        return out
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("turn") in turns:
+                out[rec["turn"]] = {(c[0], c[1]): c[2] for c in rec.get("heat") or []}
+    return out
+
+
+def attach_threat(trips: list[dict], heat_by_turn: dict[int, dict]) -> None:
+    for t in trips:
+        heat = heat_by_turn.get(t["first_turn"])
+        if heat is not None and t["first_target"] is not None and None not in t["start"]:
+            t["route_threat"], t["route_threat_near"] = route_threat(
+                heat, t["start"], t["first_target"]
+            )
+
+
+# ---------------------------------------------------------------- files
+
+
+def run_end_turn(turn_log: Path) -> int | None:
+    if not turn_log.exists():
+        return None
+    last = None
+    for line in turn_log.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r'\{"turn": (\d+)', line)
+        if m:
+            last = int(m.group(1))
+    return last
+
+
+def save_of(name: str) -> str:
+    m = re.match(r"(.+?)_\d{8}T\d{6}Z", name)
+    return m.group(1) if m else name
+
+
+def read_rows(path: Path) -> list[dict]:
+    rows = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def classify_lost(trip: dict, log: Path) -> str:
+    """Captured if the bot log says so, else lost (gone without a trace)."""
+    if not log.exists():
+        return "lost"
+    uid = str(trip["unit_id"])
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        low = line.lower()
+        if uid in line and ("captur" in low or "killed" in low):
+            return "captured"
+    return "lost"
+
+
+def settle_files(roots: list[Path]) -> list[Path]:
+    files = []
+    for root in roots:
+        files += sorted(root.glob("*_settle.jsonl"))
+        files += sorted(root.glob("archive/*/*_settle.jsonl"))
+    return files
+
+
+def collect(roots: list[Path]) -> tuple[list[dict], dict]:
+    """All trips across the runs, de-duplicated, plus counts of what was read."""
+    trips, seen, info = [], {}, {"runs": 0, "raw": 0, "dup": 0, "no_walk": 0}
+    per_save_runs: dict[str, int] = Counter()
+    for file in settle_files(roots):
+        base = file.name[: -len("_settle.jsonl")]
+        rows = read_rows(file)
+        if not rows:
+            continue
+        info["runs"] += 1
+        save = save_of(base)
+        per_save_runs[save] += 1
+        run = build_trips(rows, run_end_turn(file.with_name(base + ".jsonl")))
+        for t in run:
+            t["run"], t["save"] = base, save
+            if t["outcome"] == "lost":
+                t["outcome"] = classify_lost(t, file.with_name(base + "_bot.log"))
+        attach_threat(
+            run,
+            load_heat(file.with_name(base + "_threatmap.jsonl"), {t["first_turn"] for t in run}),
+        )
+        for t in run:
+            info["raw"] += 1
+            if t["walk_first"]:
+                info["no_walk"] += 1
+                continue
+            key = (save, t["unit_id"], t["first_turn"], t["outcome"], t["site"])
+            if key in seen:
+                seen[key]["copies"] += 1
+                info["dup"] += 1
+                continue
+            t["copies"] = 1
+            seen[key] = t
+            trips.append(t)
+    info["per_save_runs"] = dict(per_save_runs)
+    return trips, info
+
+
+# ---------------------------------------------------------------- statistics
+
+
+def pearson(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) < 3:
+        return None
+    mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    sx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    sy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if sx == 0 or sy == 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / (sx * sy)
+
+
+def summarise(trips: list[dict]) -> dict:
+    """Error and cause figures for one group of trips."""
+    done = [t for t in trips if t["outcome"] == "founded" and t["estimate"] is not None]
+    out = {"n": len(done), "outcomes": Counter(t["outcome"] for t in trips)}
+    if not done:
+        return out
+    est = [t["estimate"] for t in done]
+    act = [t["elapsed"] for t in done]
+    err = [t["error"] for t in done]
+    out.update(
+        est_mean=statistics.fmean(est),
+        est_median=statistics.median(est),
+        act_mean=statistics.fmean(act),
+        act_median=statistics.median(act),
+        mae=statistics.fmean(abs(e) for e in err),
+        bias=statistics.fmean(err),
+        within1=sum(1 for e in err if abs(e) <= 1) / len(err),
+    )
+    delay = Counter()
+    for t in done:
+        for cause, n in t["causes"].items():
+            delay[cause] += n
+    positive = sum(n for n in delay.values() if n > 0)
+    out["delay_turns"] = dict(delay)
+    out["delay_share"] = {c: n / positive for c, n in delay.items() if n > 0 and positive}
+    out["correlations"] = correlations(done)
+    return out
+
+
+def correlations(done: list[dict]) -> dict:
+    def col(key, conv=float):
+        rows = [(t["error"], conv(t[key])) for t in done if t.get(key) is not None]
+        return pearson([r[1] for r in rows], [r[0] for r in rows]), len(rows)
+
+    return {
+        "route_threat": col("route_threat"),
+        "route_threat_near": col("route_threat_near"),
+        "path_threat": col("path_threat"),
+        "hostiles_near": col("hostiles_near"),
+        "escort_first": col("escort_first"),
+        "estimate": col("estimate"),
+    }
+
+
+def group_means(done: list[dict], key) -> dict:
+    groups = defaultdict(list)
+    for t in done:
+        k = key(t)
+        if k is not None:
+            groups[k].append(t["error"])
+    return {
+        k: (len(v), statistics.fmean(v))
+        for k, v in sorted(groups.items(), key=lambda kv: str(kv[0]))
+    }
+
+
+# ---------------------------------------------------------------- report
+
+
+def offset_maes(done: list[dict]) -> dict:
+    """What a slice-2 model could gain: MAE of the estimate alone, with the median error added, and
+    with the median error of each route-threat bucket added (in-sample, so an upper bound)."""
+
+    def mae(adjust) -> float:
+        return statistics.fmean(abs(t["error"] - adjust(t)) for t in done)
+
+    def bucket(t):
+        v = t["route_threat"]
+        return None if v is None else (0 if v == 0 else (1 if v < 30 else 2))
+
+    med = statistics.median(t["error"] for t in done)
+    by_bucket = {}
+    for k in {bucket(t) for t in done}:
+        by_bucket[k] = statistics.median(t["error"] for t in done if bucket(t) == k)
+    return {
+        "estimate alone": mae(lambda t: 0),
+        "plus median error": mae(lambda t: med),
+        "plus median error per route-threat bucket": mae(lambda t: by_bucket[bucket(t)]),
+    }
+
+
+def fmt(v, spec=".1f") -> str:
+    return "-" if v is None else format(v, spec)
+
+
+def table(trips: list[dict]) -> str:
+    saves = sorted({t["save"] for t in trips})
+    lines = [
+        "| group | trips | est mean/med | actual mean/med | MAE | bias | within 1 |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for name, group in [
+        *((s, [t for t in trips if t["save"] == s]) for s in saves),
+        ("ALL", trips),
+    ]:
+        s = summarise(group)
+        if not s["n"]:
+            continue
+        lines.append(
+            f"| {name} | {s['n']} | {s['est_mean']:.1f} / {s['est_median']:.0f} | "
+            f"{s['act_mean']:.1f} / {s['act_median']:.0f} | {s['mae']:.2f} | "
+            f"{s['bias']:+.2f} | {s['within1']:.0%} |"
+        )
+    return "\n".join(lines)
+
+
+def cause_table(trips: list[dict]) -> str:
+    saves = sorted({t["save"] for t in trips})
+    groups = [*((s, [t for t in trips if t["save"] == s]) for s in saves), ("ALL", trips)]
+    sums = {name: summarise(g) for name, g in groups}
+    causes = sorted(
+        {c for s in sums.values() for c in s.get("delay_share", {})},
+        key=lambda c: -sums["ALL"].get("delay_turns", {}).get(c, 0),
+    )
+    head = "| cause | " + " | ".join(n for n, _ in groups) + " |"
+    lines = [head, "|---|" + "---|" * len(groups)]
+    for c in causes:
+        cells = [f"{sums[n].get('delay_share', {}).get(c, 0):.0%}" for n, _ in groups]
+        lines.append(f"| {c} | " + " | ".join(cells) + " |")
+    faster = [sums[n].get("delay_turns", {}).get("faster than estimated", 0) for n, _ in groups]
+    lines.append(
+        "| (turns saved: faster than estimated) | " + " | ".join(str(f) for f in faster) + " |"
+    )
+    return "\n".join(lines)
+
+
+def worst(trips: list[dict], n: int = 10) -> str:
+    done = [t for t in trips if t["outcome"] == "founded" and t["error"] is not None]
+    lines = [
+        "| run | unit | first turn | site | estimate | actual | error | retargets | main causes |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for t in sorted(done, key=lambda t: -t["error"])[:n]:
+        top = sorted(((c, k) for c, k in t["causes"].items() if k > 0), key=lambda ck: -ck[1])[:3]
+        lines.append(
+            f"| {t['run']} | {t['unit_id']} | {t['first_turn']} | {t['site']} | {t['estimate']} | "
+            f"{t['elapsed']} | {t['error']:+d} | {t['retargets']} | "
+            f"{', '.join(f'{c} {k}' for c, k in top)} |"
+        )
+    return "\n".join(lines)
+
+
+def report(trips: list[dict], info: dict) -> str:
+    done = [t for t in trips if t["outcome"] == "founded" and t["estimate"] is not None]
+    out = [
+        f"Runs read {info['runs']}; settler trips {info['raw']}; "
+        f"founded on the spot (no walk) {info['no_walk']}; repeats dropped {info['dup']}; "
+        f"distinct walking trips {len(trips)}.",
+        f"Outcomes: {dict(Counter(t['outcome'] for t in trips))}",
+        "",
+        "## Estimate against actual (founded trips)",
+        table(trips),
+        "",
+        "## Share of delay turns by cause",
+        cause_table(trips),
+        "",
+        "## Correlation of error (actual - estimate) with what the planner could see",
+    ]
+    for k, (r, n) in correlations(done).items():
+        out.append(f"- {k}: r = {fmt(r, '+.2f')} (n = {n})")
+    for label, key in [
+        ("path_threat on the first target", lambda t: t["path_threat"]),
+        ("an escort on the first decision", lambda t: t["escort_first"]),
+        (
+            "hostiles within 6 tiles at the first decision (capped at 3)",
+            lambda t: min(t["hostiles_near"], 3),
+        ),
+        (
+            "route threat on the straight route (0 / 1-29 / 30+)",
+            lambda t: (
+                None
+                if t["route_threat"] is None
+                else (0 if t["route_threat"] == 0 else (1 if t["route_threat"] < 30 else 2))
+            ),
+        ),
+    ]:
+        out.append(
+            f"- mean error by {label}: "
+            + ", ".join(f"{k}: {m:+.2f} (n={n})" for k, (n, m) in group_means(done, key).items())
+        )
+    if done:
+        out += ["", "## MAE if a constant or threat-bucket offset were added (in-sample)"]
+        out += [f"- {k}: {v:.2f}" for k, v in offset_maes(done).items()]
+    others = [t for t in trips if t["outcome"] != "founded"]
+    out += ["", "## Trips that did not found (reported apart)"]
+    for kind in ("censored", "captured", "lost", "disbanded"):
+        grp = [t for t in others if t["outcome"] == kind]
+        if grp:
+            el = [t["elapsed"] for t in grp]
+            es = [t["estimate"] for t in grp if t["estimate"] is not None]
+            out.append(
+                f"- {kind}: {len(grp)}, mean turns walked {statistics.fmean(el):.1f}, "
+                f"mean first estimate {fmt(statistics.fmean(es) if es else None)}"
+            )
+    out += ["", "## 10 worst founded trips", worst(trips)]
+    out += ["", "## Longest censored trips (still walking at run end)"]
+    cens = sorted((t for t in others if t["outcome"] == "censored"), key=lambda t: -t["elapsed"])[
+        :5
+    ]
+    for t in cens:
+        out.append(
+            f"- {t['run']} unit {t['unit_id']}: from T{t['first_turn']}, {t['elapsed']} turns, "
+            f"first estimate {t['estimate']}"
+        )
+    return "\n".join(out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("roots", nargs="*", type=Path, default=[Path("runs")])
+    args = ap.parse_args(argv)
+    trips, info = collect(args.roots)
+    if not trips:
+        print("no settle logs found", file=sys.stderr)
+        return 1
+    print(report(trips, info))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

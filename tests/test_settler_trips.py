@@ -1,0 +1,217 @@
+"""Trip reconstruction and delay-cause attribution from settle-log fixtures (epic #440, slice 1)."""
+
+import json
+
+import pytest
+
+from settler_trips import (
+    build_trips,
+    classify_lost,
+    collect,
+    hex_distance,
+    hex_line,
+    pearson,
+    route_threat,
+    row_category,
+    summarise,
+)
+
+WALK = "heading for the best site"
+ESC_GATHER = "route is threatened, so the escort joins first"
+ESC_MOVE = "route is threatened, so the escort leads"
+
+
+def row(
+    turn, action, target, est=None, reason=WALK, unit=7, pos=(10, 10), result="MOVING_TO|1,1|", **kw
+):
+    cand = [
+        {
+            "x": target[0],
+            "y": target[1],
+            "turns": est if est is not None else 1,
+            "path_threat": kw.pop("pt", False),
+        }
+    ]
+    base = {
+        "turn": turn,
+        "unit_id": unit,
+        "action": action,
+        "reason": reason,
+        "target": list(target),
+        "candidates": cand,
+        "x": pos[0],
+        "y": pos[1],
+        "result": result,
+        "threats": kw.pop("threats", []),
+    }
+    return base
+
+
+def found(turn, site, unit=7):
+    return {
+        "turn": turn,
+        "unit_id": unit,
+        "action": "found",
+        "reason": "standing on an acceptable site",
+        "target": list(site),
+        "candidates": [],
+        "x": site[0],
+        "y": site[1],
+        "result": "FOUNDED|",
+        "threats": [],
+    }
+
+
+def test_plain_trip_on_estimate_has_no_error():
+    rows = [row(10, "move", (12, 10), est=2), row(11, "move", (12, 10)), found(12, (12, 10))]
+    (t,) = build_trips(rows, run_end=90)
+    assert (t["outcome"], t["estimate"], t["elapsed"], t["error"]) == ("founded", 2, 2, 0)
+    assert t["causes"] == {}
+    assert t["site"] == (12, 10)
+
+
+def test_hold_gather_flee_and_slow_walk_are_attributed():
+    rows = [
+        row(10, "hold", (12, 10), est=2, reason="the escort could not move"),
+        row(11, "escort_gather", (12, 10), reason=ESC_GATHER),
+        row(12, "flee", (12, 10), reason="2 hostile unit(s) close, retreating to the nearest city"),
+        row(13, "move", (12, 10)),
+        row(14, "move", (12, 10)),
+        row(15, "move", (12, 10)),
+        found(16, (12, 10)),
+    ]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["error"] == 4 and t["elapsed"] == 6
+    assert t["causes"] == {
+        "hold: escort could not move": 1,
+        "escort_gather": 1,
+        "flee": 1,
+        "slower than estimated": 1,
+    }
+    assert sum(t["causes"].values()) == t["error"]
+    assert t["escort_any"] and not t["escort_first"]
+
+
+def test_refused_move_and_terrain_step():
+    rows = [
+        row(10, "move", (12, 10), est=3, reason="move refused, trying again later"),
+        row(
+            11,
+            "move",
+            (12, 10),
+            reason="the long move was refused, so a terrain step to (11, 10) instead",
+        ),
+        row(12, "escort_move", (12, 10), reason=ESC_MOVE, result="Error: STACKING_CONFLICT|x"),
+        row(13, "move", (12, 10)),
+        found(14, (12, 10)),
+    ]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["causes"]["refused move"] == 2
+    assert row_category(rows[1]) == "terrain_step"
+    assert (
+        t["error"] == 1
+    )  # elapsed 4, estimate 3: one terrain/walk turn fills the budget, one is extra
+
+
+def test_retarget_walking_turns_are_a_retarget_cost():
+    rows = [
+        row(10, "move", (12, 10), est=2),
+        row(11, "move", (12, 10)),
+        row(12, "move", (8, 10), est=2),
+        row(13, "move", (8, 10)),
+        found(14, (8, 10)),
+    ]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["retargets"] == 1 and t["first_target"] == (12, 10)
+    assert t["causes"] == {"retarget": 2}
+    assert t["error"] == 2
+
+
+def test_censored_trip_is_not_a_founded_trip():
+    rows = [row(t, "move", (30, 30), est=4, unit=9) for t in range(86, 91)]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["outcome"] == "censored" and t["error"] is None and t["elapsed"] == 5
+
+
+def test_vanished_settler_is_lost_and_disband_is_its_own_outcome():
+    lost = [
+        row(20, "move", (12, 10), est=2, unit=1),
+        row(21, "flee", (12, 10), unit=1, reason="hostile unit close"),
+    ]
+    gone = [
+        row(30, "move", (12, 10), est=2, unit=2),
+        {**row(31, "move", (12, 10), unit=2), "action": "disband"},
+    ]
+    trips = {
+        t["unit_id"]: t
+        for t in build_trips(lost + gone + [row(60, "move", (5, 5), unit=3)], run_end=90)
+    }
+    assert trips[1]["outcome"] == "lost" and trips[1]["elapsed"] == 2
+    assert trips[2]["outcome"] == "disbanded"
+
+
+def test_first_decision_without_a_target_is_skipped_and_found_on_the_spot_flagged():
+    rows = [
+        {
+            "turn": 5,
+            "unit_id": 4,
+            "action": "no_site",
+            "reason": "x",
+            "target": None,
+            "candidates": [],
+        },
+        row(6, "move", (11, 10), est=1, unit=4),
+        found(7, (11, 10), unit=4),
+        found(1, (3, 3), unit=5),
+    ]
+    trips = {t["unit_id"]: t for t in build_trips(rows, run_end=90)}
+    assert trips[4]["first_turn"] == 6 and trips[4]["elapsed"] == 1
+    assert trips[5]["walk_first"]
+
+
+def test_hex_line_and_route_threat():
+    assert hex_distance((0, 0), (3, 0)) == 3
+    line = hex_line((0, 0), (3, 0))
+    assert line[0] == (0, 0) and line[-1] == (3, 0) and len(line) == 4
+    on, near = route_threat({(1, 0): 20.0, (2, 2): 50.0, (9, 9): 99.0}, (0, 0), (3, 0))
+    assert on == 20.0 and near >= 20.0 and near < 99.0
+
+
+def test_pearson_and_summary_shares():
+    assert pearson([1, 2, 3], [2, 4, 6]) == pytest.approx(1.0)
+    assert pearson([1, 1, 1], [1, 2, 3]) is None
+    rows = [
+        row(10, "hold", (12, 10), est=1, reason=ESC_GATHER),
+        row(11, "move", (12, 10)),
+        found(12, (12, 10)),
+    ]
+    s = summarise(build_trips(rows, run_end=90))
+    assert (
+        s["n"] == 1
+        and s["mae"] == 1.0
+        and s["delay_share"] == {"hold: waiting for an escort to join": 1.0}
+    )
+
+
+def test_collect_dedups_repeat_runs(tmp_path):
+    rows = [row(10, "move", (12, 10), est=2), row(11, "move", (12, 10)), found(12, (12, 10))]
+    for stamp in ("20261101T000000Z", "20261102T000000Z"):
+        base = tmp_path / f"STD_T1_04_{stamp}"
+        (tmp_path / f"{base.name}_settle.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows), encoding="utf-8"
+        )
+    trips, info = collect([tmp_path])
+    assert (
+        len(trips) == 1
+        and info["dup"] == 1
+        and trips[0]["copies"] == 2
+        and trips[0]["save"] == "STD_T1_04"
+    )
+
+
+def test_captured_settler_is_told_from_a_vanished_one(tmp_path):
+    log = tmp_path / "run_bot.log"
+    log.write_text("12:00 military_capture unit 55 captured", encoding="utf-8")
+    assert classify_lost({"unit_id": 55}, log) == "captured"
+    assert classify_lost({"unit_id": 56}, log) == "lost"
+    assert classify_lost({"unit_id": 55}, tmp_path / "missing.log") == "lost"

@@ -231,3 +231,16 @@ def test_other_features_that_can_hold_a_district():
         assert got["COMMERCIAL_HUB"] == (2, (11, 10)), feature
     volcano = {(11, 10): tile(11, 10, feature="FEATURE_VOLCANO", river=True)}
     assert best_placements(SITE, grid_with(volcano), (), W)["COMMERCIAL_HUB"][1] != (11, 10)
+
+
+def test_an_ordinary_volcano_is_a_mountain_not_a_natural_wonder():
+    # Codex P2 on PR 438: a single volcanic mountain gave +3 (mountain +1, "wonder" +2), not +1.
+    from civ6_ai.terrain import neighbours
+
+    near = [p for p in neighbours(12, 10, W) if p != (11, 10)][0]
+    for terrain in ("TERRAIN_GRASS_MOUNTAIN", "TERRAIN_GRASS"):  # Either way the read names it.
+        over = {near: tile(*near, terrain=terrain, feature="FEATURE_VOLCANO")}
+        best = best_placements(SITE, grid_with(over), (), W)
+        assert best["CAMPUS"][0] == 1, terrain
+        assert best["HOLY_SITE"][0] == 1, terrain
+        assert best["CAMPUS"][1] != near  # The volcano itself holds no district.

@@ -55,8 +55,11 @@ _PLAIN_FEATURES = frozenset(
         "FEATURE_REEF",
         "FEATURE_GEOTHERMAL_FISSURE",
         "FEATURE_VOLCANIC_SOIL",
+        "FEATURE_VOLCANO",  # An ordinary volcano is a mountain (no NaturalWonder flag).
     }
 )
+# Ice is impassable; a volcano is a mountain whichever terrain name the read gives it.
+_BLOCKING_FEATURES = ("FEATURE_ICE", "FEATURE_VOLCANO")
 _WATER_DISTRICT_TERRAINS = ("TERRAIN_COAST", "TERRAIN_LAKE")
 
 
@@ -65,7 +68,7 @@ def _is_water(tile: Tile) -> bool:
 
 
 def _is_mountain(tile: Tile) -> bool:
-    return tile.terrain.endswith("_MOUNTAIN")
+    return tile.terrain.endswith("_MOUNTAIN") or tile.feature == "FEATURE_VOLCANO"
 
 
 def _is_natural_wonder(tile: Tile) -> bool:
@@ -116,7 +119,7 @@ def _valid(
     """Could a `kind` district stand on this tile (terrain, coast and what is on it)."""
     # Ice is impassable, so it holds no district on land or water. Floodplains, forest, jungle,
     # marsh and oasis are cleared or built over; volcanoes and other wonders count as wonders.
-    if tile.district or _is_natural_wonder(tile) or tile.feature == "FEATURE_ICE":
+    if tile.district or _is_natural_wonder(tile) or tile.feature in _BLOCKING_FEATURES:
         return False
     # A visible luxury or strategic resource cannot be cleared for a district (as in
     # `placement.py`); a bonus resource can. Fogged tiles show none, so they pass.

@@ -2312,21 +2312,21 @@ def test_a_city_that_is_not_threatened_releases_all_but_one_unit_to_the_camp_for
     assert state.camp_plan.units_available == 4
 
 
-def test_a_threatened_city_is_drafted_from_only_when_its_cost_is_tuned_down():
+def test_a_threatened_city_that_is_not_short_spares_units_at_a_cost_a_tuning_can_raise():
     units = [archer(uid=i, x=50, y=7) for i in (4, 5, 6)]
     game, policy, state = run20_turn100(extra_units=units)
     state.cities = {65536: threatened_city(65536, "Constantinople", units_in=5)}
     assert not state.cities[65536].short  # Five defenders against one hostile unit.
     run(policy, game)
-    assert state.camp_plan.units_available == 0  # Threatened: its units stay (cost 100).
+    assert state.camp_plan.units_available == 4  # Threatened, not short: cost 3, under the ceiling.
     game, policy, state = run20_turn100(extra_units=units)
     policy.settings = dataclasses.replace(
         policy.settings,
-        mission=dataclasses.replace(policy.settings.mission, threatened_city_cost=0.0),
+        mission=dataclasses.replace(policy.settings.mission, threatened_city_cost=50.0),
     )
     state.cities = {65536: threatened_city(65536, "Constantinople", units_in=5)}
     run(policy, game)
-    assert state.camp_plan.units_available == 4  # Not short, and the weight says go.
+    assert state.camp_plan.units_available == 0  # A tuning can close the threatened city.
 
 
 def test_a_short_city_keeps_every_unit_even_with_a_camp_to_clear():

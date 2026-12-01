@@ -121,8 +121,17 @@ class MissionSettings:
     stick_bonus: float = 1.0
     # The last defender of a city, and any unit of a threatened city, cost this: far above
     # `draft_ceiling`, so they are never drafted at the defaults, but a tuning can lower it.
+    # Live STD_T1_03 (PR 445, T57-T69): every city was marked threatened by the camp's own raiders,
+    # a 100 cost left 0 units drafted for 13 turns while an Archer covered a city holding two
+    # units. A threatened city that is not short can spare a unit at a modest cost (under
+    # `draft_ceiling`); a short city's units cost 100, so a short city is never stripped.
     last_defender_cost: float = 100.0
-    threatened_city_cost: float = 100.0
+    short_city_cost: float = 100.0
+    threatened_city_cost: float = 3.0
+    # A unit settling reserved as an escort last turn: settling takes it back when a settler walks
+    # (live STD_T1_04: a Warrior walked off at T32 was the settler's escort by T38, and the third
+    # city came two turns later than on main).
+    escort_cost: float = 4.0
     keep_defenders: int = 1  # Units a city keeps (inside and beside it) when one is drafted.
     # A unit costing more than this is not drafted: garrison 4.0 plus about 10 turns of walking.
     draft_ceiling: float = 8.0
@@ -219,11 +228,18 @@ def abort_verdict(
 
 
 def reopen_verdict(
-    have: float, need: float, walk_turns: float, risk: float, losses: int, s: MissionSettings
+    have: float,
+    need: float,
+    walk_turns: float,
+    risk: float,
+    losses: int,
+    s: MissionSettings,
+    setbacks: int = 0,
 ) -> Verdict:
     """An aborted mission reopens once its abort score has recovered by `reopen_gain` over the
-    floor: more force, a smaller need, fewer losses. A change of the facts, not a timer."""
-    score = abort_score(have, need, walk_turns, risk, losses, s)
+    floor: more force, a smaller need, fewer losses. A change of the facts, not a timer. The
+    setbacks that caused the abort still count (PR 445 review): the same force reopens nothing."""
+    score = abort_score(have, need, walk_turns, risk, losses, s, setbacks)
     go = score >= s.abort_floor + s.reopen_gain
     return Verdict(go, score, f"score {score:.1f}, reopens at {s.abort_floor + s.reopen_gain:g}")
 
@@ -390,6 +406,8 @@ class Draftee:
     city: Tile | None = None
     defenders: int = 0
     city_threatened: bool = False
+    city_short: bool = False
+    recent_escort: bool = False  # Settling reserved it as an escort last turn.
     on_mission: bool = False  # Already in this camp's force.
     survey_over: bool = True  # An explorer's survey window has closed.
 
@@ -414,7 +432,11 @@ def draft_cost(
         cost = s.spare_cost
     walk = s.unreachable_cost * 10 if d.walk_turns is None else d.walk_turns
     cost += s.draft_walk_weight * walk
+    if d.recent_escort:
+        cost += s.escort_cost
     if d.city is not None:
+        if d.city_short:
+            cost += s.short_city_cost
         if d.city_threatened:
             cost += s.threatened_city_cost
         left = d.defenders - (taken_from_city or {}).get(d.city, 0)
@@ -458,7 +480,9 @@ def draft_force(
         cost = draft_cost(d, s, taken)
         if d.walk_turns is None:
             left[d.unit_id] = "no walk to the camp"
-        elif d.city is not None and d.city_threatened:
+        elif d.city is not None and d.city_short:
+            left[d.unit_id] = "its city is short of defenders"
+        elif d.city is not None and d.city_threatened and cost > s.draft_ceiling:
             left[d.unit_id] = "its city is threatened"
         elif d.city is not None and d.defenders - taken.get(d.city, 0) <= s.keep_defenders:
             left[d.unit_id] = "last defender of its city"
@@ -559,6 +583,7 @@ class CampMission:
     # A committed force that fell short of the need and is gathering again: still the camp the
     # force is on, so the target keeps its stick (alternating guards must not flip it).
     regrouping: bool = False
+    aborted_setbacks: int = 0  # The setbacks that ended it, kept against a reopening.
 
     def move_to(self, phase: Phase, turn: int, reason: str = "") -> bool:
         """Change phase. True if it changed. The reason is kept for the log line."""

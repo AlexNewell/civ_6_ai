@@ -49,8 +49,12 @@ def option(camp=(55, 7), home=5, blocks=False, barbs=0, walk=3.0, needed=10.0, s
     return CampOption(camp, home, blocks, barbs, walk, needed, short)
 
 
-def draftee(uid, tier=SPARE, walk=2.0, city=None, defenders=0, threatened=False, mission=False):
-    return Draftee(uid, tier, walk, city, defenders, threatened, mission)
+def draftee(
+    uid, tier=SPARE, walk=2.0, city=None, defenders=0, threatened=False, mission=False, short=False
+):
+    return Draftee(
+        uid, tier, walk, city, defenders, threatened, city_short=short, on_mission=mission
+    )
 
 
 # ----- target choice -----
@@ -156,10 +160,29 @@ def test_a_city_never_loses_its_last_defender():
     assert not draft.enough
 
 
-def test_a_threatened_city_keeps_its_units():
-    pool = [draftee(1, SPARE), draftee(2, GARRISON, city=(10, 10), defenders=4, threatened=True)]
-    draft = draft_force(pool, all_enough(2), S)
-    assert draft.units == (1,) and draft.left[2] == "its city is threatened"
+def test_a_short_city_keeps_its_units_and_a_threatened_one_spares_a_surplus_unit():
+    short = [draftee(1, SPARE), draftee(2, GARRISON, city=(10, 10), defenders=4, short=True)]
+    draft = draft_force(short, all_enough(2), S)
+    assert draft.units == (1,) and draft.left[2] == "its city is short of defenders"
+    # Live STD_T1_03: every city was threatened, and an Archer covering a city of two stayed idle.
+    threatened = [
+        draftee(1, SPARE),
+        draftee(2, GARRISON, city=(10, 10), defenders=2, threatened=True),
+    ]
+    assert set(draft_force(threatened, all_enough(2), S).units) == {1, 2}
+    lone = [draftee(1, SPARE), draftee(2, GARRISON, city=(10, 10), defenders=1, threatened=True)]
+    assert draft_force(lone, all_enough(2), S).units == (1,)  # Still never the last defender.
+
+
+def test_a_recent_escort_costs_more_to_draft_than_a_spare_unit():
+    escort = dataclasses.replace(draftee(1, SPARE), recent_escort=True)
+    assert draft_force([escort, draftee(2, SPARE, walk=6.0)], all_enough(1), S).units == (2,)
+
+
+def test_reopening_counts_the_setbacks_that_caused_the_abort():
+    assert abort_verdict(9, 9, 1, 0, 0, S, setbacks=4).go
+    assert not reopen_verdict(9, 9, 1, 0, 0, S, setbacks=4).go  # The same force reopens nothing.
+    assert reopen_verdict(9, 9, 1, 0, 0, S, setbacks=1).go
 
 
 def test_the_rule_is_a_cost_so_a_tuning_can_lower_it():
@@ -496,3 +519,70 @@ def test_the_mission_weights_are_settings_a_tuning_can_change():
     assert tuned.mission.commit_floor == -9.0
     assert MilitaryPolicy(tuned).settings.mission.margin_weight == S.margin_weight
     assert MilitaryGame  # The shared fake game stays importable for the policy tests above.
+
+
+# ----- live fixes (PR 445 runs) -----
+
+
+def test_two_ranged_units_with_the_attacks_for_a_weak_camp_are_not_called_short(caplog):
+    # STD_T1_04 T38-T44: two Slingers, 6 attacks against a need of 2, logged "force short" for 30
+    # turns because the need for a melee unit counted though no melee unit was free to draft.
+    from test_policy_military import archer
+
+    units = [archer(uid=2, x=11, y=11), archer(uid=3, x=11, y=12), warrior(uid=4)]
+    game = camp_game(units, [barbarian_weak()])
+    rows = run_logged(MilitaryPolicy(), game, caplog)
+    assert rows[-1]["available"] >= rows[-1]["needed"]
+    assert "short" not in rows[-1]["reason"] and "no melee" not in rows[-1]["reason"]
+    assert game.orders("move")  # The ranged force goes.
+
+
+def barbarian_weak():
+    from test_policy_military import barbarian
+
+    return barbarian(x=15, y=10, cs=5)
+
+
+def test_a_gathering_mission_with_setbacks_and_risk_is_never_aborted(caplog):
+    # STD_T1_03 T70: a mission with one unit was aborted for risk 1.00 and one setback while still
+    # gathering, and stayed aborted to T90 with nothing able to improve its facts.
+    game = camp_game([warrior(uid=4)], [])
+    policy = MilitaryPolicy()
+    for _ in range(3):
+        rows = run_logged(policy, game, caplog)
+        policy.missions.get((14, 10)).setbacks = 5
+    assert rows[-1]["phase"] == "gather"
+
+
+def test_an_abort_withdraws_the_published_camp_plan(caplog):
+    from civ6_ai.policies.defence import DefenceState
+
+    game, policy = committed_game()
+    policy.defence = DefenceState()
+    run(policy, game)
+    policy._losses[(14, 10)] = [18, 18, 19, 19]
+    run(policy, game)
+    assert policy.missions.get((14, 10)).phase is Phase.ABORT
+    assert policy.defence.camp_plan is None  # Production builds nothing for it this turn.
+
+
+def test_a_refused_move_into_city_state_land_closes_the_tiles_around_it():
+    from civ6_ai.movement import Movement
+    from civ6_ai.terrain import TerrainStore
+
+    class T:
+        turn = 30
+
+    policy = MilitaryPolicy()
+    mv = Movement(TerrainStore(), None)
+    policy.movement = mv
+    unit = type("U", (), {"unit_id": 7})()
+    mv.trips.start(7, "muster", (67, 18), (65, 15), 30, 4, "walk")
+    policy._trip_result(
+        T,
+        unit,
+        (67, 15),
+        "BLOCKED (city-state territory (Anshan) - need suzerainty or Open Borders)",
+    )
+    refused = mv.trips.trip(7).refused
+    assert (67, 15) in refused and len(refused) >= 7  # The tile and its six neighbours.

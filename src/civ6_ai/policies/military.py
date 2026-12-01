@@ -1024,6 +1024,7 @@ class MilitaryPolicy:
     # The expansion state settling fills (`ExpansionState`), set by the bot's wiring: a camp that
     # blocks expansion is worth more (issue 398). None: expansion is taken to be open.
     expansion: Any = field(default=None, repr=False)
+    _escorts: set[int] = field(default_factory=set, init=False, repr=False)
     _camps: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _sightings: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _recon: dict[int, tuple[tuple[int, int], int]] = field(
@@ -1134,6 +1135,7 @@ class MilitaryPolicy:
             units, [(c.x, c.y) for c in cities], map_width=s.map_width, lone_ok=lone_ok
         )
         mine = [u for u in mine if u.unit_id not in reserved]
+        self._escorts = set(reserved)  # Settling's this turn: costly to draft the next.
         t = _Turn(turn, tuple(units), cities, threats, mine, reserved)
         self._count_defenders(t)
         self._note_civilians(t)
@@ -1316,6 +1318,12 @@ class MilitaryPolicy:
         if result is not None:
             reason = "stacking" if "STACKING_CONFLICT" in result else "refused"
             mv.trips.refuse(unit.unit_id, goal, reason, t.turn)
+            if "territory" in result:
+                # Another nation's land is closed to us (live STD_T1_04: a city-state's border
+                # sent two Slingers round the same refused tiles for 26 turns): the tiles around
+                # the refused one are closed too, so the next step goes round the border.
+                for ring in neighbours(*goal, self.settings.map_width):
+                    mv.trips.refuse(unit.unit_id, ring, "territory", t.turn)
 
     def _trip_ring(self, t: _Turn, unit: Unit) -> None:
         """A unit inside the muster ring has done its muster walk: it waits where it stands, so
@@ -2933,18 +2941,31 @@ class MilitaryPolicy:
         mission.last_units, mission.last_need = len(force), full.need
         mission.last_losses = losses
         mission.last_open = all(r.walk_turns is not None for r in mission.units)
-        if verdict.go:
+        if verdict.go and mission.committed:
+            # A gathering force has nothing at stake (its units are idle ones): it is never called
+            # off, it waits. Live STD_T1_03: a mission with no unit at all was aborted on T70
+            # (risk of the lone unit, one setback) and stayed aborted to T90.
             self._abort(t, mission, verdict, previous)
             return
-        if not camp_force_ok(force, defenders, s.weights, s.camp_min_units, True):
+        # A melee unit takes the tile when one can be had; with none to draft, a ranged force
+        # goes in (live STD_T1_04: two Slingers with 6 attacks against a need of 2 were "short"
+        # for 30 turns because no Warrior was free).
+        melee = any(
+            _is_melee(u) for u in spare if self._walk_cost(self._pos(t, u), where) <= s.camp_reach
+        )
+        if not camp_force_ok(force, defenders, s.weights, s.camp_min_units, melee):
             if mission.committed:
                 mission.move_to(Phase.GATHER, t.turn, "regrouping: the force fell short")
                 mission.regrouping = True  # Still the camp the force is on, until it is called off.
             self._committed.pop(where, None)  # Issue 380: the need outgrew the force; regroup.
-            mission.reason = (
-                f"force short of the need: {full.have:g} attacks of {full.need:g}, "
-                f"{len(force)} units drafted"
-            )
+            attacks = f"{full.have:g} attacks of {full.need:g}, {len(force)} units drafted"
+            if len(force) < s.camp_min_units:
+                mission.reason = f"too few units: {attacks}"
+            elif full.have >= full.need:
+                mission.reason = f"no melee unit to take the tile: {attacks}"
+            else:
+                mission.reason = f"force short of the need: {attacks}"
+
             few = len(spare) < s.camp_min_units
             self._log_hold(
                 t, "too few units available" if few else "force short of the need", where, plan,
@@ -2959,7 +2980,7 @@ class MilitaryPolicy:
         muster = s.camp_muster_radius
         committed = mission.committed
         in_contact = any(hex_distance(*self._pos(t, u), *where, s.map_width) <= 1 for u in force)
-        ready = camp_force_ok(rallied, defenders, s.weights, s.camp_min_units, True, need=0.0)
+        ready = camp_force_ok(rallied, defenders, s.weights, s.camp_min_units, melee, need=0.0)
         rally = self._facts(t, where, rallied, defenders)
         go = commit_verdict(rally.have, rally.need, full.walk, rally.risk, ms)
         commit_now = not committed and ready and go.go
@@ -3278,7 +3299,11 @@ class MilitaryPolicy:
         """Call the mission off: its units are released (those that were marching stop where they
         stand), its markers go, and it reopens only when the facts improve (`_still_aborted`)."""
         mission.aborted_at = (mission.available, mission.needed)
+        mission.aborted_setbacks = mission.setbacks
         mission.regrouping = False
+        plan = self.defence.camp_plan if self.defence is not None else None
+        if plan is not None and plan.target == mission.camp:
+            self.defence.camp_plan = None  # Nothing is built for a camp just called off.
         mission.outcome = "aborted"
         mission.move_to(Phase.ABORT, t.turn, f"aborted: {verdict.reason}")
         self._committed.pop(mission.camp, None)
@@ -3318,7 +3343,9 @@ class MilitaryPolicy:
         force, _ = self._draft(t, camp, spare, defenders)
         f = self._facts(t, camp, force, defenders)
         losses = len(self._losses.get(camp, []))
-        verdict = reopen_verdict(f.have, f.need, f.walk, f.risk, losses, self.settings.mission)
+        verdict = reopen_verdict(
+            f.have, f.need, f.walk, f.risk, losses, self.settings.mission, mission.aborted_setbacks
+        )
         mission.score = verdict.score
         if not verdict.go:
             mission.reason = f"aborted, facts unchanged: {verdict.reason}"
@@ -3411,6 +3438,8 @@ class MilitaryPolicy:
             city=(city.x, city.y) if city is not None else None,
             defenders=(t.at_city.get((city.x, city.y), 0) + self._beside(t, city)) if city else 0,
             city_threatened=self._state_threatened(city) if city is not None else False,
+            city_short=self._city_short(city) if city is not None else False,
+            recent_escort=unit.unit_id in self._escorts,
             on_mission=mission is not None and unit.unit_id in mission.unit_ids(),
             survey_over=t.turn > s.spare_explore_until,
         )
@@ -3425,9 +3454,11 @@ class MilitaryPolicy:
         near = [u for u in spare if self._walk_cost(self._pos(t, u), camp) <= s.camp_reach]
         by_id = {u.unit_id: u for u in near}
 
+        melee = any(_is_melee(u) for u in near)
+
         def enough(ids: list[int]) -> bool:
             return camp_force_ok(
-                [by_id[i] for i in ids], defenders, s.weights, s.camp_min_units, True
+                [by_id[i] for i in ids], defenders, s.weights, s.camp_min_units, melee
             )
 
         draft = draft_force([self._draftee(t, u, camp) for u in near], enough, s.mission)

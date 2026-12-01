@@ -1248,6 +1248,13 @@ class MilitaryPolicy:
         here = self._pos(t, unit)
         return any(hex_distance(c.x, c.y, *here, w) <= ex.heal_radius for c in t.cities)
 
+    def _can_shoot_after(self, unit: Unit, tile_: tuple[int, int]) -> bool:
+        """The unit still has movement left after entering the tile, so it can attack from it
+        (the turn field counts a tile entered with the last point as reached)."""
+        store = self._store()
+        cost = store.step_cost(*tile_, False) if store is not None else None
+        return unit.moves - (1.0 if cost is None else cost) > 0
+
     def _attack_range(self, unit: Unit) -> int:
         ex = self.settings.execution
         short = any(word in unit.unit_type for word in ex.short_range_units)
@@ -2640,6 +2647,8 @@ class MilitaryPolicy:
                     continue
                 if reach is not None and reach.get(p) != 1:
                     continue
+                if not self._can_shoot_after(u, p):
+                    continue
                 if hex_distance(*p, *where, s.map_width) <= rng:
                     total += expected_damage(u.ranged_strength, guard)
                     break
@@ -3615,6 +3624,8 @@ class MilitaryPolicy:
         w = s.weights
         if unit.ranged_strength <= 0 or not self._available(t, unit, "move"):
             return False
+        if t.actions + 2 > s.max_actions or t.calls.get(unit.unit_id, 0) + 2 > s.attempts_per_unit:
+            return False  # The move and the shot need two orders: both must fit the budgets.
         foes = [d for d in defenders if (d.x, d.y) not in t.dead]
         if not foes or any(tg for tg in unit.targets):
             return False  # Nothing to shoot, or a shot from here: the attack step took it.
@@ -3636,6 +3647,8 @@ class MilitaryPolicy:
                 continue
             if reach is not None and reach.get(tile_) != 1:
                 continue
+            if not self._can_shoot_after(unit, tile_):
+                continue  # Entering it uses the last movement: no shot from there.
             exposure, _ = step_exposure(
                 unit, tile_, hostiles, w, s.map_width, s.camp_step_reach, s.camp_ranged_reach,
                 self._hostile_reach(t),
@@ -3677,13 +3690,17 @@ class MilitaryPolicy:
         hp = t.target_hp.get(best.target, foe.hp if foe else 100)
         target = Target(foe.unit_type if foe else "", best.target[0], best.target[1], int(hp))
         shot = replace(unit, x=at[0], y=at[1])
-        if at == best.tile and await self._strike(
-            game,
-            t,
-            shot,
-            target,
-            odds,
-            "ranged unit steps to a tile the guards cannot reach and shoots",
+        if (
+            at == best.tile
+            and self._available(t, shot, "attack")
+            and await self._strike(
+                game,
+                t,
+                shot,
+                target,
+                odds,
+                "ranged unit steps to a tile the guards cannot reach and shoots",
+            )
         ):
             return True
         t.acted.add(unit.unit_id)  # It has moved: no other order this turn.

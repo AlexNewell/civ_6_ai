@@ -507,3 +507,51 @@ def test_a_camp_the_mission_stage_skips_is_not_offered_to_the_allocator():
 
     state = asyncio.run(go())
     assert [(c.x, c.y) for c in state.camps] == [(14, 10)]
+
+
+# ----- review of PR 452, second round -----
+
+
+def _shoot_game(store=None, **settings):
+    policy = policy_with_camp(**settings)
+    if store is not None:
+        policy.settings = dataclasses.replace(policy.settings, map_width=74)
+        policy.terrain = store
+    game = camp_game(
+        [archer(uid=2, x=11, y=10)],
+        [barbarian(x=14, y=10, hp=30, cs=8)],
+        cities=[city_info(x=8, y=10)],
+    )
+    game.replies["attack"] = RANGED_KILL
+    return policy, game
+
+
+def test_a_firing_tile_that_uses_the_last_movement_is_not_chosen(with_plan):
+    # Codex P2: an Archer with two moves entering a two-cost hill cannot shoot afterwards.
+    with_plan({2: ("mission", CAMP_KEY)})
+    store = _store(_land())
+    from civ6_ai.state.reader import build_tile
+
+    store.learn(
+        [
+            build_tile(tile(x=x, y=y, improvement=None, units=[], is_river=False, is_hills=True))
+            for x, y in [(12, 9), (12, 10), (12, 11), (12, 12), (12, 8)]
+        ]
+    )
+    policy, game = _shoot_game(store)
+    run(policy, game)
+    assert not game.orders("attack") or game.orders("move")[0][2:] not in {
+        (12, 9),
+        (12, 10),
+        (12, 11),
+    }
+
+
+def test_move_then_shoot_needs_room_for_two_orders(with_plan):
+    with_plan({2: ("mission", CAMP_KEY)})
+    policy, game = _shoot_game(max_actions=1)
+    run(policy, game)
+    # No half a maneuver: a move to shoot with no order left for the shot.
+    assert not [
+        d for d in policy.decisions if "steps to a tile" in d.reason or "stepped to" in d.reason
+    ]

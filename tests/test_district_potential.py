@@ -244,3 +244,33 @@ def test_an_ordinary_volcano_is_a_mountain_not_a_natural_wonder():
         assert best["CAMPUS"][0] == 1, terrain
         assert best["HOLY_SITE"][0] == 1, terrain
         assert best["CAMPUS"][1] != near  # The volcano itself holds no district.
+
+
+def test_oasis_is_not_a_placement_but_still_a_neighbour():
+    # Codex P2 on PR 438: an oasis on a river beside mountains was the reported best tile.
+    from civ6_ai.terrain import neighbours
+
+    ring = [p for p in neighbours(12, 10, W) if p != (11, 10)][:4]
+    over = {p: tile(*p, terrain="TERRAIN_GRASS_MOUNTAIN") for p in ring}
+    over[(12, 10)] = tile(12, 10, feature="FEATURE_OASIS", river=True)
+    best = best_placements(SITE, grid_with(over), (), W)
+    assert best["CAMPUS"][1] != (12, 10)
+    assert best["COMMERCIAL_HUB"][1] != (12, 10)
+
+
+def test_every_blocking_feature_holds_no_district_of_any_type():
+    from civ6_ai.district_potential import BLOCKING_FEATURES
+
+    assert {"FEATURE_OASIS", "FEATURE_GEOTHERMAL_FISSURE", "FEATURE_REEF", "FEATURE_ICE"} <= set(
+        BLOCKING_FEATURES
+    )
+    for feature in (*BLOCKING_FEATURES, "FEATURE_SOME_NATURAL_WONDER"):
+        water = tile(11, 10, terrain="TERRAIN_COAST", feature=feature, river=True)
+        land = tile(11, 10, feature=feature, river=True)
+        for t in (water, land):
+            best = best_placements(SITE, grid_with({(11, 10): t}), (), W)
+            for kind, got in best.items():
+                assert got is None or got[1] != (11, 10), (feature, kind)
+    # Geothermal fissures and reefs still give their neighbours Campus adjacency.
+    fissure = {(12, 10): tile(12, 10, feature="FEATURE_GEOTHERMAL_FISSURE")}
+    assert best_placements(SITE, grid_with(fissure), (), W)["CAMPUS"][0] == 2

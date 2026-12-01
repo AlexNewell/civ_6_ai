@@ -22,6 +22,9 @@ Rules used (yield per district, rounded down where a share is given):
   Industrial Zone +1 per adjacent mine or quarry (standing only), +2 per adjacent Aqueduct
   Theater Square  +2 per adjacent Entertainment Complex (wonders are not on the map read)
   Harbor          +2 next to the city centre, +1 per adjacent sea resource
+  Placement       `BLOCKING_FEATURES` (ice, volcano, oasis, geothermal fissure, reef) and natural
+                  wonders hold no district: a conservative stand-in until the rules are read
+                  from GameInfo (Features, District_ValidFeatures). They still give adjacency.
 """
 
 from collections.abc import Iterable, Mapping
@@ -58,8 +61,19 @@ _PLAIN_FEATURES = frozenset(
         "FEATURE_VOLCANO",  # An ordinary volcano is a mountain (no NaturalWonder flag).
     }
 )
-# Ice is impassable; a volcano is a mountain whichever terrain name the read gives it.
-_BLOCKING_FEATURES = ("FEATURE_ICE", "FEATURE_VOLCANO")
+# Features that hold no district, for any district type (land or Harbor). A conservative stand-in
+# until the rules are read from GameInfo (the Features and District_ValidFeatures tables): it
+# errs on the side of too few placements. Ice is impassable; an ordinary volcano is a mountain
+# whichever terrain name the read gives it; oasis, geothermal fissure and reef cannot be built
+# over or cleared. Natural wonders block too (`_is_natural_wonder`). Blocked tiles still count as
+# neighbours for adjacency where they give it (fissure and reef give a Campus +2).
+BLOCKING_FEATURES = (
+    "FEATURE_ICE",
+    "FEATURE_VOLCANO",
+    "FEATURE_OASIS",
+    "FEATURE_GEOTHERMAL_FISSURE",
+    "FEATURE_REEF",
+)
 _WATER_DISTRICT_TERRAINS = ("TERRAIN_COAST", "TERRAIN_LAKE")
 
 
@@ -117,9 +131,9 @@ def _valid(
     kind: str, tile: Tile, tiles: Mapping[tuple[int, int], Tile], map_width: int | None
 ) -> bool:
     """Could a `kind` district stand on this tile (terrain, coast and what is on it)."""
-    # Ice is impassable, so it holds no district on land or water. Floodplains, forest, jungle,
-    # marsh and oasis are cleared or built over; volcanoes and other wonders count as wonders.
-    if tile.district or _is_natural_wonder(tile) or tile.feature in _BLOCKING_FEATURES:
+    # `BLOCKING_FEATURES` and natural wonders hold no district, on land or water. Floodplains,
+    # forest, jungle and marsh are cleared or built over, so they stay valid.
+    if tile.district or _is_natural_wonder(tile) or tile.feature in BLOCKING_FEATURES:
         return False
     # A visible luxury or strategic resource cannot be cleared for a district (as in
     # `placement.py`); a bonus resource can. Fogged tiles show none, so they pass.

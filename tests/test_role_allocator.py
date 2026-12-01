@@ -13,6 +13,7 @@ from civ6_ai.role_allocator import (
     CampIn,
     CityIn,
     GuardIn,
+    HostileIn,
     ReconIn,
     SettlerIn,
     UnitIn,
@@ -26,6 +27,7 @@ from civ6_ai.role_allocator import (
     heal_value,
     replan,
     scout_value,
+    significance,
 )
 from civ6_ai.state.reader import hex_distance
 
@@ -38,7 +40,7 @@ def archer(uid, x=0, y=0, hp=100):
 
 
 def warrior(uid, x=0, y=0, hp=100):
-    return UnitIn(uid, "UNIT_WARRIOR", hp, 100, x, y, 2.0, 8, 0)
+    return UnitIn(uid, "UNIT_WARRIOR", hp, 100, x, y, 2.0, 20, 0)
 
 
 def walks(units, targets):
@@ -84,10 +86,34 @@ def test_heal_value_only_below_the_threshold_and_grows_with_damage():
     assert heal_value(warrior(1, hp=40), S) > heal_value(warrior(1, hp=60), S) > 0
 
 
-def test_scout_value_follows_unread_share_for_one_unit():
+def test_scout_value_follows_unread_share_and_what_the_area_holds_and_decays():
     need = ReconIn("city:1", 0, 0, 0.5)
-    assert scout_value(need, 0, S) == S.scout_weight * 0.5
-    assert scout_value(need, 1, S) == 0.0
+    assert scout_value(need, [], warrior(1), S) == S.scout_weight * 0.5
+    rich = ReconIn("city:1", 0, 0, 0.5, sites=2, suspects=1, finds=1, unmet=1)
+    assert scout_value(rich, [], warrior(1), S) > scout_value(need, [], warrior(1), S)
+    read = ReconIn("city:1", 0, 0, 0.1)
+    assert (
+        scout_value(read, [], warrior(1), S) < S.hold_floor < scout_value(need, [], warrior(1), S)
+    )
+
+
+def test_a_ranged_unit_scouts_worse_alone_and_a_mixed_pair_earns_a_bonus_where_hostiles_roam():
+    need = ReconIn("city:1", 0, 0, 0.5, exposure=1.0)
+    slinger = UnitIn(9, "UNIT_SLINGER", 100, 100, 0, 0, 2.0, 5, 15)
+    assert scout_value(need, [], slinger, S) < scout_value(need, [], warrior(1), S)
+    assert scout_value(need, [warrior(1)], slinger, S) > scout_value(need, [slinger], slinger, S)
+    calm = replace(need, exposure=0.0)
+    assert scout_value(need, [warrior(1)], slinger, S) > scout_value(calm, [warrior(1)], slinger, S)
+
+
+def test_a_recon_hostile_barely_counts_as_a_threat():
+    scout = HostileIn(10.0, recon=True)
+    fighter_ = HostileIn(20.0)
+    only_scout = CityIn(1, 0, 0, net=17.9, hostile_turns=1.0, hostiles=(scout,))
+    real = replace(only_scout, hostiles=(fighter_,))
+    assert significance(only_scout, S) == S.recon_weight
+    assert significance(real, S) == 1.0
+    assert defence_value(only_scout, 0, S) < S.hold_floor + 2.0 < defence_value(real, 0, S)
 
 
 # ----- the camp's need, once, from its guards -----
@@ -135,12 +161,10 @@ def test_every_unit_gets_a_job_with_a_runner_up_and_both_values():
     assert plan.extra_reads == 0 and plan.elapsed_ms >= 0.0
 
 
-def test_a_calm_citys_extra_units_go_to_the_camp_and_the_garrison_stays():
+def test_a_calm_citys_units_go_to_a_worthwhile_camp_when_nothing_can_reach_it():
     city = CityIn(1, 0, 0)
     units = [warrior(1, 0, 0), archer(2, 0, 0), archer(3, 0, 0)]
-    plan = allocate(camp_state(units, [city]))
-    by = plan.by_unit()
-    assert by[1].job == "defend"
+    by = allocate(camp_state(units, [city])).by_unit()
     assert by[2].job == by[3].job == "mission"
 
 
@@ -205,6 +229,51 @@ def test_scouts_go_to_unread_ground_near_a_city():
     recon = ReconIn("city:1", 3, 0, 0.8)
     state = AllocState(1, tuple(units), recon=(recon,), walk=walks(units, {"recon:city:1": (3, 0)}))
     assert allocate(state).by_unit()[1].job == "scout"
+
+
+# ----- the opening: STD_T1_03 T9-T11 (PR 449 live, owner's review) -----
+
+
+def opening(net=0.0, hostiles=(), unread=0.6, turns=1.0):
+    """Warrior and Slinger in one city at (59,10) with unread ground around it."""
+    city = CityIn(65536, 59, 10, net=net, hostile_turns=turns if hostiles else None,
+                  hostiles=tuple(hostiles))  # fmt: skip
+    warrior_ = UnitIn(131073, "UNIT_WARRIOR", 100, 100, 59, 10, 2.0, 20, 0)
+    slinger = UnitIn(196608, "UNIT_SLINGER", 100, 100, 59, 10, 2.0, 5, 15)
+    recon = ReconIn("city:65536", 59, 10, unread, exposure=0.3 if hostiles else 0.0)
+    units = (warrior_, slinger)
+    walk = walks(units, {city_key(city): (59, 10), "recon:city:65536": (60, 9)})
+    return AllocState(10, units, (city,), recon=(recon,), walk=walk), warrior_, slinger
+
+
+def test_opening_with_no_threat_both_units_explore():
+    state, w, sl = opening()
+    by = allocate(state).by_unit()
+    assert by[w.unit_id].job == "scout" and by[sl.unit_id].job == "scout"  # As a pair.
+
+
+def test_opening_if_one_must_hold_it_is_the_slinger_never_the_warrior():
+    state, w, sl = opening(unread=0.25)  # Little left to explore: one scout is enough.
+    by = allocate(state).by_unit()
+    assert by[w.unit_id].job == "scout"
+    assert by[sl.unit_id].job == "defend"
+
+
+def test_a_lone_barbarian_scout_in_sight_does_not_flip_both_to_defence():
+    # T11: the map read net 17.9 with two hostiles near. Here both are recon units.
+    scouts = [HostileIn(10.0, recon=True), HostileIn(10.0, recon=True)]
+    state, w, sl = opening(net=17.9, hostiles=scouts)
+    plan = allocate(state)
+    assert [a.job for a in plan.assignments].count("scout") >= 1
+    assert plan.by_unit()[w.unit_id].job == "scout"
+
+
+def test_a_real_attacker_in_reach_makes_the_sturdier_unit_defend():
+    state, w, sl = opening(net=17.9, hostiles=[HostileIn(20.0)])
+    by = allocate(state).by_unit()
+    assert by[w.unit_id].job == "defend"
+    assert by[sl.unit_id].job in {"cover", "defend"}
+    assert by[w.unit_id].value >= by[sl.unit_id].value
 
 
 # ----- hysteresis -----

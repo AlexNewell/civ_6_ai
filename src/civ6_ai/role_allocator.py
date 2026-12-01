@@ -58,8 +58,10 @@ class AllocatorSettings:
     # What holding a city is worth with nothing able to reach it (its first defender only). Low on
     # purpose: STD_T1_03 (PR 445 head 28e07d1, T56-T64) held 28 of 29 garrison and cover
     # unit-turns at cities with net threat <= 5, most at 0.0, while a known camp stood unattacked
-    # (issue 448). A mission worth more than this takes the unit.
-    hold_floor: float = 1.0
+    # (issue 448). A mission worth more than this takes the unit. Below what exploring is worth
+    # in the opening: STD_T1_03 live (PR 449, T9-T11) the allocator held the Warrior in the city
+    # at 1.0 while the Slinger's scouting was valued under 0, and the owner wanted both exploring.
+    hold_floor: float = 0.5
     # Value of one hit point a turn of net threat, capped at `net_cap`. At 1.0 a city with net 5
     # holds its only defender against any mission the defaults value (the slice 1 gate).
     threat_weight: float = 1.0
@@ -95,15 +97,15 @@ class AllocatorSettings:
     # fills `1 / mission_force` of the need earns that share of the camp's value times this.
     mission_scale: float = 2.0
     # No single unit's mission value exceeds this: it is the most one unit-turn of a camp is
-    # worth, on the scale of a city's net threat. With `hold_floor` 1.0 and `threat_weight` 1.0 a
-    # city with a reachable net above 5 (floor plus net over 6) never loses its last defender to
+    # worth, on the scale of a city's net threat. With `hold_floor` 0.5 and `threat_weight` 1.0 a
+    # city with a reachable net above 5 (floor plus net over 5.5) never loses its last defender to
     # a mission, however big the camp's value (the slice 1 gate: STD_T1_03 held cities at net
     # <= 5 and the gate wants none taken above it).
-    mission_cap: float = 6.0
+    mission_cap: float = 5.5
     # Share of a unit's contribution that is its strength against the need's strength, against
     # its gain in the rounds model. The share alone is smooth; the rounds model alone is zero for
     # the first units of a force that cannot yet win.
-    share_blend: float = 0.5
+    share_blend: float = 0.8
     walk_weight: float = 0.25  # Per turn of walking, for any job away from the unit's tile.
     default_walk: float = 3.0  # Walk turns assumed where the caller gave none.
     # The rounds model of a camp fight (issue 398, calibrated on the owner's demonstration on
@@ -126,7 +128,33 @@ class AllocatorSettings:
     mission_min_hp: float = 0.5
 
     # ----- scout -----
-    scout_weight: float = 2.0  # Times the unread share (0 to 1) of the ground the need covers.
+    # What exploring is worth: the unread share (0 to 1) of the ground within a few walk turns of
+    # a city, so it decays as the area becomes known, plus what the area is known to hold. In the
+    # opening a half-read area beats the hold floor (the owner, STD_T1_03 T9-T11: both units
+    # should be exploring).
+    scout_weight: float = 4.0
+    site_weight: float = 1.0  # Per settle site near the ground not yet surveyed (capped).
+    site_cap: int = 3
+    suspect_weight: float = 1.5  # Per suspected camp near it: to look at before it raids.
+    find_weight: float = 1.0  # Per natural wonder or goody hut known there (era score).
+    find_cap: int = 2
+    meet_weight: float = 1.0  # A civ or city-state not yet met is likely on the unread ground.
+    # A second unit exploring the same ground is worth this share of the first (the pair).
+    scout_second_share: float = 0.6
+    # A fragile ranged unit exploring alone is worth this share of a melee unit doing so (it dies
+    # to what a Warrior survives and heals worse); beside a melee partner it is not discounted.
+    ranged_solo_fit: float = 0.6
+    # A ranged and a melee unit exploring or escorting together are worth this more when hostiles
+    # may be met (times the area's `exposure`, 0 to 1).
+    pair_bonus: float = 1.5
+    # A recon unit (a barbarian Scout) counts this share of an attacker: it cannot take or hurt a
+    # city (STD_T1_03 live: a lone barbarian Scout in sight put the city's net at 17.9 at T11 and
+    # the allocator held both units).
+    recon_weight: float = 0.05
+    # A defender's value scales by this per unit of its defence strength over `defence_ref`, so
+    # the sturdier unit holds a threatened city and the fragile one stays free to explore.
+    defender_fit: float = 0.15
+    defence_ref: float = 20.0  # A Warrior's combat strength.
 
     # ----- heal -----
     heal_below: float = 0.7  # A unit under this goes to heal (`MilitaryWeights.heal_below`).
@@ -167,6 +195,15 @@ class CityIn:
     # Walk turns of the nearest hostile unit or camp to the city by the movement service, or None
     # when none can reach it within the caller's horizon (or the walk is unknown).
     hostile_turns: float | None = None
+    # The hostiles that can reach the city: what they can do is weighed by their strength, not a
+    # count, and a recon unit barely counts. Empty: unknown, the net is taken as it stands.
+    hostiles: tuple[HostileIn, ...] = ()
+
+
+@dataclass(frozen=True)
+class HostileIn:
+    strength: float  # The larger of its combat and ranged strength.
+    recon: bool = False  # A Scout or other unit that cannot take a city.
 
 
 @dataclass(frozen=True)
@@ -199,6 +236,11 @@ class ReconIn:
     x: int
     y: int
     unread: float  # Share of the ground near it still unread, 0 to 1.
+    sites: int = 0  # Settle sites near it not yet surveyed.
+    suspects: int = 0  # Suspected camps near it.
+    finds: int = 0  # Natural wonders and goody huts known near it.
+    unmet: int = 0  # Civs or city-states not yet met that may be near.
+    exposure: float = 0.0  # 0 to 1: how likely hostiles are met there (for the pair bonus).
 
 
 def city_key(c: CityIn) -> str:
@@ -360,11 +402,19 @@ def hp_share(u: UnitIn) -> float:
     return max(0.0, min(1.0, u.hp / u.max_hp)) if u.max_hp > 0 else 0.0
 
 
+def significance(city: CityIn, s: AllocatorSettings) -> float:
+    """The share of the city's net that comes from units that can take or hurt it: each hostile
+    counts by its strength, a recon unit by `recon_weight` of it. 1.0 with no list."""
+    weights = [(max(h.strength, 1.0), s.recon_weight if h.recon else 1.0) for h in city.hostiles]
+    total = sum(w for w, _ in weights)
+    return sum(w * k for w, k in weights) / total if total > 0 else 1.0
+
+
 def defence_value(city: CityIn, given: int, s: AllocatorSettings) -> float:
     """Value of one more defender at the city when `given` are already assigned to it. The hold
     floor is for the first only; the threat pressure (net, discounted by how soon a hostile can
     walk there) falls by `relief` for each defender given."""
-    net = max(0.0, min(city.net, s.net_cap))
+    net = max(0.0, min(city.net, s.net_cap)) * significance(city, s)
     reach = 1.0
     if city.hostile_turns is not None:
         if city.hostile_turns > s.reach_turns:
@@ -393,8 +443,23 @@ def camp_value(camp: CampIn, s: AllocatorSettings) -> float:
     )
 
 
-def scout_value(need: ReconIn, given: int, s: AllocatorSettings) -> float:
-    return 0.0 if given else s.scout_weight * max(0.0, min(1.0, need.unread))
+def scout_value(need: ReconIn, others: list[UnitIn], unit: UnitIn, s: AllocatorSettings) -> float:
+    """Value of the unit exploring the area when `others` already do: the area's worth (unread
+    ground, unsurveyed sites, suspected camps, finds, unmet players) decays as it is read. A
+    ranged unit alone is discounted; with a melee partner it is not and a pair is worth a bonus
+    where hostiles may be met. A second unit is worth `scout_second_share` of the first."""
+    base = (
+        s.scout_weight * max(0.0, min(1.0, need.unread))
+        + s.site_weight * min(need.sites, s.site_cap)
+        + s.suspect_weight * need.suspects
+        + s.find_weight * min(need.finds, s.find_cap)
+        + (s.meet_weight if need.unmet else 0.0)
+    )
+    ranged = unit.ranged > 0
+    if not others:
+        return base * (s.ranged_solo_fit if ranged else 1.0)
+    paired = any((o.ranged > 0) != ranged for o in others)
+    return base * s.scout_second_share + (s.pair_bonus * need.exposure if paired else 0.0)
 
 
 def heal_value(u: UnitIn, s: AllocatorSettings) -> float | None:
@@ -544,11 +609,12 @@ def allocate(
             return None
         cost = s.walk_weight * walk
         if key in cities:
-            return defence_value(cities[key], len(others), s) - cost
+            fit = 1.0 + s.defender_fit * (min(u.strength, 2 * s.defence_ref) / s.defence_ref - 1.0)
+            return defence_value(cities[key], len(others), s) * fit - cost
         if key in settlers:
             return escort_value(settlers[key], len(others), s) - cost
         if key in recon:
-            return scout_value(recon[key], len(others), s) - cost
+            return scout_value(recon[key], others, u, s) - cost
         return mission_value(camps[key], needs[key], rounds[key], others, u, walk, s)
 
     job_keys = [*cities, *camps, *settlers, *recon]

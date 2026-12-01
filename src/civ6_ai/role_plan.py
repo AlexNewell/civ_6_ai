@@ -25,6 +25,7 @@ from civ6_ai.role_allocator import (
     CampIn,
     CityIn,
     GuardIn,
+    HostileIn,
     Plan,
     ReconIn,
     SettlerIn,
@@ -95,14 +96,24 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
         got = mv.walk_turns(src, goal, s.camp_hostile_moves) if mv is not None else None
         return None if got is None else float(got)
 
+    cfg = AllocatorSettings()
     defence = policy.defence
     cities = []
     for c in t.cities:
         found = defence.cities.get(c.city_id) if defence is not None else None
         reading = getattr(found, "reading", None)
         net = float(reading.net) if reading is not None else 0.0
-        turns = [r for h in hostile if (r := reach((h.x, h.y), (c.x, c.y))) is not None]
-        cities.append(CityIn(c.city_id, c.x, c.y, net, min(turns) if turns else None))
+        near = [
+            (r, h) for h in hostile if (r := reach((h.x, h.y), (c.x, c.y))) is not None
+            and r <= cfg.reach_turns
+        ]  # fmt: skip
+        hostiles = tuple(
+            HostileIn(float(max(h.combat_strength, h.ranged_strength)), "SCOUT" in h.unit_type)
+            for _, h in near
+        )
+        cities.append(
+            CityIn(c.city_id, c.x, c.y, net, min((r for r, _ in near), default=None), hostiles)
+        )
     camps = []
     for x, y in sorted(policy._known_camps()):
         guards = policy._known_defenders(t, (x, y))
@@ -117,7 +128,6 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
             )  # fmt: skip
         )
     settlers = []
-    cfg = AllocatorSettings()
     for u in t.units:
         if _SETTLER in u.unit_type and not u.is_combat:
             near = [
@@ -128,11 +138,16 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     recon = []
     store = policy._store()
     if store is not None:
-        total = 3 * 4 * 5 + 1  # Tiles within radius 4 of a city (`3r(r+1)+1`).
+        radius = 6  # A few walk turns of a scout.
+        total = 3 * radius * (radius + 1) + 1  # Tiles within `radius` of a city.
+        by_city = {c.city_id: c for c in cities}
         for c in t.cities:
-            share = store.unknown_near(c.x, c.y, 4) / total
+            share = store.unknown_near(c.x, c.y, radius) / total
             if share > 0:
-                recon.append(ReconIn(f"city:{c.city_id}", c.x, c.y, min(1.0, share)))
+                exposure = 1.0 if by_city[c.city_id].hostiles else 0.0
+                recon.append(
+                    ReconIn(f"city:{c.city_id}", c.x, c.y, min(1.0, share), exposure=exposure)
+                )
     targets = {
         **{city_key(c): (c.x, c.y) for c in cities},
         **{camp_key(c): (c.x, c.y) for c in camps},

@@ -34,7 +34,7 @@
      "x": 58,
      "y": 9,
      "mv": 3.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "cover",
      "act": "none"
@@ -46,7 +46,7 @@
      "x": 58,
      "y": 14,
      "mv": 2.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "none"
@@ -101,7 +101,7 @@
      "x": 58,
      "y": 9,
      "mv": 3.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "cover",
      "act": "none"
@@ -113,7 +113,7 @@
      "x": 58,
      "y": 14,
      "mv": 2.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "none"
@@ -174,7 +174,7 @@
      "x": 58,
      "y": 14,
      "mv": 2.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "none"
@@ -247,7 +247,7 @@
      "x": 58,
      "y": 14,
      "mv": 2.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "none"
@@ -320,7 +320,7 @@
      "x": 58,
      "y": 9,
      "mv": 3.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "garrison"
@@ -332,7 +332,7 @@
      "x": 58,
      "y": 14,
      "mv": 2.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "stack",
      "act": "stack"
@@ -405,7 +405,7 @@
      "x": 59,
      "y": 10,
      "mv": 3.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "fortify"
@@ -417,7 +417,7 @@
      "x": 58,
      "y": 14,
      "mv": 2.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "none"
@@ -490,7 +490,7 @@
      "x": 59,
      "y": 10,
      "mv": 3.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "none"
@@ -502,7 +502,7 @@
      "x": 58,
      "y": 14,
      "mv": 2.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "none"
@@ -575,7 +575,7 @@
      "x": 58,
      "y": 14,
      "mv": 2.0,
-     "cs": 8,
+     "cs": 20,
      "rs": 0,
      "role": "garrison",
      "act": "none"

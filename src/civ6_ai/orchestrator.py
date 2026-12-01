@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Protocol
 
 from civ6_ai.call_timer import CallTimer
+from civ6_ai.role_plan import take_stats
 from civ6_ai.screenshots import Screenshotter
 from civ6_ai.world_rankings import RankingsHolder
 
@@ -179,6 +180,9 @@ class TurnRecord:
     detail: str = ""
     # Per handler, per game call: [count, seconds]. Empty if the run didn't time calls.
     handler_calls: dict[str, dict[str, list[float]]] = field(default_factory=dict)
+    # Issue 448: the role allocator's cost this turn (plans, replans, allocator and build ms, extra
+    # game reads), log only. None when it did not run (no land military unit).
+    role_plan: dict | None = None
     # Where we stood at the start of the turn, from the overview the turn loop reads anyway: our
     # score, cities and population, and the score of every rival we've met, by player id. None
     # when the overview didn't carry it. See `read_standing`.
@@ -293,6 +297,7 @@ class Orchestrator:
         if self._cities is not None and self._cities.last is not None:
             standing.update(read_yields(self._cities.last))
         calls = self._call_timer.take() if self._call_timer else {}
+        role_plan = take_stats()
         if self.turn_shots is not None:
             await asyncio.to_thread(self.turn_shots.take, turn, "end-of-turn")
 
@@ -325,6 +330,7 @@ class Orchestrator:
                 handler_seconds=seconds,
                 handler_errors=errors,
                 handler_calls=calls,
+                role_plan=role_plan,
                 end_turn_seconds=end_turn_seconds,
                 total_seconds=time.perf_counter() - started,
                 stop_reason=reason,

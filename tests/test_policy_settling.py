@@ -2790,3 +2790,47 @@ def test_the_trip_projection_follows_terrain_costs_not_moves_times_turn():
     first = movement.next_step((10, 14), (14, 6), 2)
     second = movement.next_step(first, (14, 6), 2)
     assert second != first
+
+
+class _Heat:
+    """A threat map stand-in with a hot band: threat 40 on every tile with x >= 12."""
+
+    class settings:
+        heat_floor = 0.5
+
+    sources: list = []
+
+    def threat_at(self, x, y, turn=None):
+        return 40.0 if x >= 12 else 0.0
+
+
+def _trip_candidates(use_expected, heat=True, hostiles=()):
+    near, far = site(14, 10, food=21), site(10, 16, food=20)
+    game = make_game([settler()], threats=list(hostiles), sites=[near, far])
+    policy = SettlingPolicy(SettlingSettings(use_expected_trip_turns=use_expected))
+    if heat:
+        policy.threat_map = _Heat()
+    run(policy, game)
+    return {(c.x, c.y): c for c in policy.decisions[0].candidates}, policy.decisions[0].candidates
+
+
+def test_candidates_log_route_heat_and_expected_turns_beside_the_walk():
+    by_site, _ = _trip_candidates(False)
+    hot, cool = by_site[(14, 10)], by_site[(10, 16)]
+    assert (hot.route_heat, cool.route_heat) == (40.0, 0.0)
+    assert hot.expected_turns == hot.turns + 3.0 + 9.0  # base delay plus the hot-route delay
+    assert cool.expected_turns == cool.turns + 3.0
+    no_map, _ = _trip_candidates(False, heat=False)
+    assert no_map[(14, 10)].route_heat == 0.0
+
+
+def test_ranking_uses_the_walk_while_the_flag_is_off_and_expected_turns_when_on():
+    off, off_order = _trip_candidates(False)
+    on, on_order = _trip_candidates(True)
+    travel = SettlingSettings().travel_turn_cost
+    for c in off.values():
+        assert c.net_score == pytest.approx(c.site_score - travel * c.turns)
+    for c in on.values():
+        assert c.net_score == pytest.approx(c.site_score - travel * c.expected_turns)
+    assert (off_order[0].x, off_order[0].y) == (14, 10)  # the better, nearer site wins on turns
+    assert (on_order[0].x, on_order[0].y) == (10, 16)  # the hot route costs it the lead

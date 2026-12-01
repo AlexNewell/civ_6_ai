@@ -545,3 +545,36 @@ def test_trip_report_shows_the_error_on_moving_turns():
     rows = summarise(trips)["settler"]
     assert rows["share_within"] == 0.5 and rows["moving_share_within"] == 1.0
     assert "moving turns" in format_report(summarise(trips))
+
+
+def test_expected_trip_turns_adds_the_fitted_delay_to_the_walk():
+    from civ6_ai.movement import expected_trip_turns
+
+    s = MovementSettings()
+    assert expected_trip_turns(4, 0.0, 0, False, s) == 4 + s.trip_delay_base
+    hot = expected_trip_turns(4, s.trip_heat_at, 0, False, s)
+    assert hot == 4 + s.trip_delay_base + s.trip_delay_heat
+    assert expected_trip_turns(4, s.trip_heat_at - 0.1, 0, False, s) == 4 + s.trip_delay_base
+    assert expected_trip_turns(0, 90.0, 5, True, s) == 0  # already there: no trip
+
+
+def test_expected_trip_turns_weights_hostiles_and_path_threat_when_tuned():
+    from civ6_ai.movement import expected_trip_turns
+
+    s = MovementSettings(
+        trip_delay_base=1.0, trip_delay_hostile=2.0, trip_hostile_cap=3, trip_delay_path=4.0
+    )
+    assert expected_trip_turns(2, 0.0, 2, False, s) == 2 + 1 + 4
+    assert expected_trip_turns(2, 0.0, 9, True, s) == 2 + 1 + 6 + 4  # hostiles capped at 3
+    assert expected_trip_turns(2, 0.0, -1, False, s) == 3  # a negative count adds nothing
+
+
+def test_route_heat_is_the_hottest_route_tile_with_the_dump_floor():
+    from civ6_ai.movement import route_heat
+
+    heat = {(1, 1): 12.34, (2, 1): 0.3, (3, 1): 31.0, (9, 9): 99.0}
+    at = lambda x, y: heat.get((x, y), 0.0)  # noqa: E731
+    assert route_heat([(1, 1), (2, 1)], at, 0.5) == 12.3
+    assert route_heat([(2, 1)], at, 0.5) == 0.0  # under the floor the dump leaves it out
+    assert route_heat([(1, 1), (2, 1), (3, 1)], at) == 31.0  # (9, 9) is not on the route
+    assert route_heat([], at) == 0.0

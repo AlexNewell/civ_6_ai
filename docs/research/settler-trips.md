@@ -154,6 +154,54 @@ Modelling notes:
 - Fit and score on trips de-duplicated as here; hold out one save to check it transfers.
 - Report censored trips in the gate: they are the worst cases and are missing from the error.
 
+## Slice 2: the trip model
+
+Expected trip turns = walk + delay, in `expected_trip_turns` (`civ6_ai.movement`), tunables in
+`MovementSettings` (`trip_delay_*`). The delay is a base offset, plus a bump when the route's
+threat-map value reaches 30, plus optional per-hostile and path_threat terms:
+
+| tunable | value | meaning |
+|---|---|---|
+| `trip_delay_base` | 3.0 | turns added to any trip that has a walk |
+| `trip_delay_heat` | 9.0 | more turns when route heat is at least `trip_heat_at` (30) |
+| `trip_delay_hostile` | 0.0 | per hostile within 6 tiles (cap 3); fitted 0 |
+| `trip_delay_path` | 0.0 | when `path_threat` is set; fitted 0 |
+
+Route heat is the highest threat-map value on the straight route from the settler to the site (the
+fit read the dumped heat the same way; values under the dump's floor of 0.5 read as 0). At decision
+time the settling policy reads `threat_at` on `straight_line` tiles from the movement service.
+
+Fit: `settler_trips.py --fit runs` (on the slice-1 trips as merged to main) minimises the mean
+absolute error by coordinate descent on a half-turn grid, on the 158 founded trips that have a
+threat reading (STD_T1_01 27, STD_T1_02 3, STD_T1_03 55, STD_T1_04 73). Mean absolute error in
+turns, the walk estimate alone being 6.83 on the same trips:
+
+| form | fitted on all | in sample | fit A, score B | fit B, score A | held-out mean |
+|---|---|---|---|---|---|
+| offset only | base 5 | 5.23 | 5.24 | 5.23 | 5.23 |
+| offset + hot route | base 3, heat 9 | 4.49 | 4.30 | 4.73 | 4.52 |
+| + hostiles + path_threat | base 3, heat 9, hostile 0, path 0 | 4.49 | 4.30 | 4.73 | 4.52 |
+
+Halves alternate down the trips ordered by save, turn and unit. Leaving one save out (the model
+fitted on the others), offset + hot route scores STD_T1_01 2.70 (walk estimate alone 5.19),
+STD_T1_04 5.44 (7.90), STD_T1_03 6.55 (6.51) and STD_T1_02 4.67 (1.33, 3 trips). So the gain is
+real on two saves, absent on STD_T1_03 and negative on the 3-trip save.
+
+Honest reading: the model removes most of the bias and cuts the error by about a third (6.83 to
+4.5 held out). Hostile units and path_threat add nothing once heat and the offset are in, so their
+weights are 0. The model does not predict which trips go badly wrong (retargets, no_site waits, a
+lost settler): the error stays heavy-tailed, and censored, lost and captured trips are outside the
+fit. The offset says "trips run late", not why. A wide cut in error needs a model of retargets and
+holds as they happen (slice 3), not a function of the first decision.
+
+Live, flag off, 90 turns (STD_T1_01, STD_T1_03, STD_T1_04; 13 founded trips): the walk estimate
+scores MAE 2.31 (bias +2.15), the logged `expected_turns` MAE 2.08 (bias -0.38).
+
+Use: each settle candidate logs `route_heat` and `expected_turns` beside `turns`. The ranking uses
+`turns` unless `use_expected_trip_turns` is set (off by default; it exists for the live A/B of
+slice 3, switch `expected_trips`). The script scores logged `expected_turns` against real trips
+(the "Logged expected_turns" section of its report), so the live check measures the gate directly.
+
 ## Limits
 
 - The runs mix many code versions; delay shares shift with the escort and hold rules in force when
@@ -166,5 +214,6 @@ Modelling notes:
 ## Reproduce
 
     .venv/Scripts/python.exe scripts/settler_trips.py runs
+    .venv/Scripts/python.exe scripts/settler_trips.py --fit runs
 
 (the folder holding the `*_settle.jsonl` files; its `archive/*/` subfolders are read too).

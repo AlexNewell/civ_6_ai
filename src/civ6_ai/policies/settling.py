@@ -26,7 +26,13 @@ from typing import Any, Protocol
 
 from civ6_ai.blockers import action_succeeded, move_succeeded
 from civ6_ai.district_potential import best_placements, loggable, potential_total
-from civ6_ai.movement import Movement, MovementSettings, straight_line
+from civ6_ai.movement import (
+    Movement,
+    MovementSettings,
+    expected_trip_turns,
+    route_heat,
+    straight_line,
+)
 from civ6_ai.policies.expansion import ExpansionState
 from civ6_ai.policies.game_data import COMBAT_UNITS
 from civ6_ai.state import (
@@ -110,6 +116,11 @@ class SettlingSettings:
     far_penalty: float = 6.0
     far_min_safe_rate: float = 8.0
     travel_turn_cost: float = 6.0  # Score given up for each turn spent walking to a site.
+    # Epic #440 slice 2: weigh the trip by its expected turns (walk plus a delay fitted to real
+    # trips, `expected_trip_turns`) instead of the walk. Off: the ranking is unchanged and the
+    # expected turns are only logged. Exists for the live A/B of slice 3, not as a standing
+    # option (the opt-in freeze, #401).
+    use_expected_trip_turns: bool = False
     # Site score. The weights follow the ones civ6-mcp ranks its list with, minus its hidden terms.
     food_weight: float = 2.0
     production_weight: float = 2.0
@@ -520,6 +531,11 @@ class CandidateLog:
     # Issue 433: per district type `[adjacency, x, y]` (None: no valid tile), or None when the
     # site's tiles were not read this turn.
     district_potential: dict | None = None
+    # Epic #440: the highest threat-map value on the straight route from the settler, and the
+    # walk plus the delay such a route tends to pick up. Logged beside `turns`; the ranking uses
+    # them only when `use_expected_trip_turns` is on.
+    route_heat: float = 0.0
+    expected_turns: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1603,6 +1619,13 @@ class SettlingPolicy:
         # The first own city listed stands for the capital in the distance component (logged only).
         capital = self._own_cities[0][:2] if self._own_cities else None
         walk_avoid = self._trip_blocked(settler, turn)
+        hostiles_near = sum(
+            1
+            for t in danger.threats
+            if t.hostile
+            and hex_distance(settler.x, settler.y, t.x, t.y, s.map_width)
+            <= self._movement().settings.trip_hostile_radius
+        )
         for site in exploration.settle_sites:
             site_score = score_site(site, s)
             distance = hex_distance(settler.x, settler.y, site.x, site.y, s.map_width)
@@ -1690,6 +1713,10 @@ class SettlingPolicy:
             )
             path_threat = path_threat or fog_risk
             breakdown = score_site_breakdown(site, s, [c[:2] for c in self._own_cities], capital)
+            heat, expected = self._expected_trip(
+                settler, site, turns, hostiles_near, path_threat, turn
+            )
+            trip_turns = expected if s.use_expected_trip_turns else turns
             found.append(
                 CandidateLog(
                     site.x,
@@ -1697,7 +1724,7 @@ class SettlingPolicy:
                     site_score,
                     distance,
                     turns,
-                    site_score - s.travel_turn_cost * turns,
+                    site_score - s.travel_turn_cost * trip_turns,
                     rejected,
                     path_threat,
                     margin,
@@ -1710,6 +1737,8 @@ class SettlingPolicy:
                     fog_risk,
                     breakdown,
                     breakdown_total(breakdown),
+                    route_heat=heat,
+                    expected_turns=expected,
                 )
             )
         found.sort(key=lambda c: (-c.net_score, c.distance, c.x, c.y))
@@ -2152,6 +2181,21 @@ class SettlingPolicy:
             return math.ceil(distance / moves)
         walked = movement.walk_turns((settler.x, settler.y), (site.x, site.y), moves, avoid)
         return walked if walked is not None else math.ceil(movement.settings.horizon_turns)
+
+    def _expected_trip(
+        self, settler, site, walk: int, hostiles_near: int, path_threat: bool, turn: int
+    ) -> tuple[float, float]:
+        """(route heat, expected trip turns) to the site: the threat-map value on the straight
+        route, as the offline fit read it, and the walk plus the fitted delay."""
+        movement = self._movement()
+        heat = 0.0
+        threat_at = getattr(self.threat_map, "threat_at", None)  # Some stubs lack the read.
+        if threat_at is not None and walk > 0:
+            tiles = straight_line(settler.x, settler.y, site.x, site.y, self.settings.map_width)
+            floor = self.threat_map.settings.heat_floor
+            heat = route_heat(tiles, lambda x, y: threat_at(x, y, turn), floor)
+        expected = expected_trip_turns(walk, heat, hostiles_near, path_threat, movement.settings)
+        return heat, expected
 
     def _open_trip(self, settler, target, turn: int) -> None:
         """Start logging the walk to the site, unless this settler is already on it."""

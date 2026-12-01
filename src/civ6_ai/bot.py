@@ -104,6 +104,8 @@ FEATURES: dict[str, tuple[str, str]] = {
     "wonder_races": ("production", "wonder_races"),  # Issue 323 (PR 327).
     "boost_judgement": ("research", "boost_judgement"),  # Issue 302 (PR 343), inputs in PR 351.
     "boost_nudges": ("builder", "use_boost_nudges"),  # Issue 344: builders take the nudges.
+    # Issue 440 slice 3: settle ranking weighs expected trip turns; for the live A/B only.
+    "expected_trips": ("settling", "use_expected_trip_turns"),
 }
 
 
@@ -419,6 +421,7 @@ def build_orchestrator(
             "production": production,
             "research": research_policy,
             "builder": _SettingsAsWeights(builder),
+            "settling": _SettingsAsWeights(settling),
         },
         features,
     )

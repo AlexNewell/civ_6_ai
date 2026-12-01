@@ -828,3 +828,65 @@ def test_a_healing_melee_unit_is_no_follow_up(mission_plan):
     assert follow(100, "mission") > 0  # A healthy melee unit beside it adds its blow.
     assert follow(40, "mission") == 0  # Hurt: it heals, so no follow-up.
     assert follow(100, "heal") == 0  # The plan sends it to heal.
+
+
+# ----- review of PR 452, fifth round -----
+
+
+def test_the_cover_unit_leaves_the_city_tile_before_its_replacement_walks_in(with_plan):
+    # Codex P2: the defender went first, found the tile held, and the cover unit then left: an
+    # empty city with neither unit able to enter it this turn.
+    with_plan({1: ("defend", CITY), 2: ("cover", CITY)})
+    game = MilitaryGame([warrior(uid=1, x=11, y=10), warrior(uid=2, x=10, y=10)])
+    run(MilitaryPolicy(), game)
+    moves = game.orders("move")
+    assert [m[1] for m in moves][:2] == [2, 1]  # The holder steps out, then the defender enters.
+    assert moves[1][2:] == (10, 10)
+
+
+def test_city_units_do_not_count_toward_the_production_camp_force(with_plan):
+    # Codex P2: a cover unit beside a calm city was counted as available for the camp.
+    from civ6_ai.policies.defence import DefenceState
+
+    with_plan({1: ("defend", CITY), 2: ("cover", CITY)})
+    game = camp_game(
+        [warrior(uid=1, x=10, y=10), warrior(uid=2, x=11, y=10)], [barbarian(x=15, y=10, cs=5)]
+    )
+    policy = policy_with_camp()
+    policy.defence = DefenceState()
+    run(policy, game)
+    assert policy.defence.camp_plan.units_available == 0
+
+
+def test_a_unit_lost_during_a_replan_is_not_ordered(with_plan):
+    with_plan({1: ("mission", CAMP_KEY), 2: ("mission", CAMP_KEY)})
+    game = camp_game(
+        [warrior(uid=1, x=11, y=10, **STRONG), warrior(uid=2, x=11, y=11, **STRONG)],
+        [barbarian(x=15, y=10, cs=5)],
+    )
+    policy = policy_with_camp()
+    original = policy._refresh
+
+    async def lose(game_, t):
+        await original(game_, t)
+        t.mine = [u for u in t.mine if u.unit_id != 2]  # Unit 2 died to a counter-attack.
+
+    policy._refresh = lose
+    run(policy, game)
+    assert not [a for a in game.actions if len(a) > 1 and a[1] == 2 and a[0] in ("move", "attack")]
+
+
+def test_a_swap_does_not_displace_the_defender_the_plan_chose(with_plan):
+    from civ6_ai.policies.defence import CityThreat, DefenceState
+
+    with_plan({1: ("defend", CITY), 2: ("cover", CITY)})
+    game = MilitaryGame(
+        [warrior(uid=1, x=10, y=10), warrior(uid=2, x=11, y=10, combat_strength=30)], []
+    )
+    policy = MilitaryPolicy()
+    policy.defence = DefenceState()
+    policy.defence.cities = {
+        65536: CityThreat(65536, "Alpha", 10, 10, ("barbarians",), 3, defenders_in=1)
+    }
+    run(policy, game)
+    assert not [m for m in game.orders("move") if m[1] == 1]  # The chosen holder stays.

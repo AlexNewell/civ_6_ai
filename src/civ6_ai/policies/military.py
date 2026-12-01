@@ -1216,6 +1216,12 @@ class MilitaryPolicy:
             return None
         return next((c for c in t.cities if f"city:{c.city_id}" == found.key), None)
 
+    @staticmethod
+    def _fresh(t: _Turn, unit: Unit) -> Unit | None:
+        """The unit as the turn's latest read has it (a re-plan inside the turn re-reads), or None
+        when it is gone (lost since the list the loop walks was made)."""
+        return next((u for u in t.mine if u.unit_id == unit.unit_id), None)
+
     def _event(self, t: _Turn, why: str, read: bool = True) -> None:
         """Something happened that can change what we know (a move into fog, an attack, a kill,
         a refused order): the units that have not acted are planned again before the next one
@@ -2861,13 +2867,16 @@ class MilitaryPolicy:
             if self._state_threatened(city):
                 await self._swap(game, t, city)
             key = f"city:{city.city_id}"
-            held = [
-                (self._job(u).job != ra.DEFEND, u.unit_id, u)  # type: ignore[union-attr]
-                for u in t.mine
-                if self._job(u) is not None
-                and self._job(u).key == key  # type: ignore[union-attr]
-                and self._on_job(u, ra.DEFEND, ra.COVER)
-            ]
+            held = []
+            for u in t.mine:
+                found = self._job(u)
+                if found is None or found.key != key or found.job not in (ra.DEFEND, ra.COVER):
+                    continue
+                # A cover unit standing on the city tile steps out first, so the defender
+                # assigned the tile can enter it (one land unit a tile); then the defenders, then
+                # the other cover units.
+                standing = found.job == ra.COVER and self._pos(t, u) == (city.x, city.y)
+                held.append((0 if standing else 1 if found.job == ra.DEFEND else 2, u.unit_id, u))
             for _, _, unit in sorted(held, key=lambda h: h[:2]):
                 await self._serve_city(game, t, unit, city)
 
@@ -3057,6 +3066,8 @@ class MilitaryPolicy:
         )
         if holder is None:
             return
+        if self._planned() and self._job_city(t, holder) is city:
+            return  # The plan chose this holder for the city: no swap overrules it.
         weak = _hold_strength(holder)
         candidates = [
             (hex_distance(u.x, u.y, city.x, city.y, s.map_width), u.unit_id, u)
@@ -3490,6 +3501,7 @@ class MilitaryPolicy:
             for u in t.mine
             if self._available(t, u, "move")
             and u.unit_id not in t.roles
+            and not self._on_job(u, ra.DEFEND, ra.COVER)  # A city's unit is not the camp's.
             and u.hp >= s.weights.camp_min_hp * u.max_hp
             and self._camp_available(t, u)
         ]  # What the production plan counts, as before, and the units the plan gave a camp.
@@ -3589,8 +3601,9 @@ class MilitaryPolicy:
         muster_at: tuple[int, int] | None = None
         for unit in ordered:
             await self._refresh(game, t)
-            now = self._job(unit)
-            if now is None or now.key != key or unit.unit_id in t.acted:
+            unit = self._fresh(t, unit)
+            now = None if unit is None else self._job(unit)
+            if unit is None or now is None or now.key != key or unit.unit_id in t.acted:
                 continue  # Re-planned elsewhere, or it has fought already.
             if (
                 committed
@@ -3602,8 +3615,9 @@ class MilitaryPolicy:
                 goals = self._muster_goals(t, unit, where)
                 muster_at = goals[0] if goals else None
             before = t.placed.get(unit.unit_id)
+            alive = [g for g in group if self._fresh(t, g) is not None]
             await self._camp_unit(
-                game, t, unit, where, group, committed, occupied, defenders,
+                game, t, unit, where, alive, committed, occupied, defenders,
                 short_ok=True, capture_ok=not (unit.ranged_strength > 0 and melee_left),
             )  # fmt: skip
             moved = t.placed.get(unit.unit_id)
@@ -4530,8 +4544,9 @@ class MilitaryPolicy:
             if not self._on_job(unit, ra.SCOUT) or unit.unit_id in t.acted:
                 continue
             await self._refresh(game, t)
-            if not self._on_job(unit, ra.SCOUT) or unit.unit_id in t.acted:
-                continue  # A re-plan took it for something else.
+            unit = self._fresh(t, unit)
+            if unit is None or not self._on_job(unit, ra.SCOUT) or unit.unit_id in t.acted:
+                continue  # Lost, or a re-plan took it for something else.
             if unit.hp < s.weights.heal_below * unit.max_hp or unit.unit_id in self._recon:
                 continue
             if unit.unit_id in self._explorers:
@@ -4554,6 +4569,9 @@ class MilitaryPolicy:
             if found is None or found.job != ra.ESCORT or unit.unit_id in t.acted:
                 continue
             await self._refresh(game, t)
+            unit = self._fresh(t, unit)
+            if unit is None:
+                continue  # Lost since the list was made.
             found = self._job(unit)  # The refresh may have given the unit another job.
             if found is None or found.job != ra.ESCORT or unit.unit_id in t.acted:
                 continue

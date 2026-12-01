@@ -209,9 +209,57 @@ def test_collect_dedups_repeat_runs(tmp_path):
     )
 
 
-def test_captured_settler_is_told_from_a_vanished_one(tmp_path):
+def test_oscillating_target_costs_retarget_turns():
+    rows = [
+        row(10, "move", (12, 10), est=1),
+        row(11, "move", (8, 10)),
+        row(12, "move", (12, 10)),
+        found(13, (12, 10)),
+    ]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["retargets"] == 2
+    assert t["causes"] == {"retarget": 2, "slower than estimated": 0} or t["causes"] == {
+        "retarget": 2
+    }
+    assert t["error"] == 2
+
+
+def test_dedup_keeps_trips_with_different_measurements(tmp_path):
+    fast = [row(10, "move", (12, 10), est=1), found(11, (12, 10))]
+    slow = [row(20, "move", (12, 10), est=1), row(21, "hold", (12, 10)), found(22, (12, 10))]
+    slow_same_start = [
+        row(10, "move", (12, 10), est=1),
+        row(11, "hold", (12, 10)),
+        found(12, (12, 10)),
+    ]
+    for i, rows in enumerate([fast, slow, slow_same_start]):
+        name = f"STD_T1_04_2026110{i}T000000Z_settle.jsonl"
+        (tmp_path / name).write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    trips, info = collect([tmp_path])
+    assert len(trips) == 3 and info["dup"] == 0
+
+
+def _capture_log(tmp_path, line):
     log = tmp_path / "run_bot.log"
-    log.write_text("12:00 military_capture unit 55 captured", encoding="utf-8")
-    assert classify_lost({"unit_id": 55}, log) == "captured"
-    assert classify_lost({"unit_id": 56}, log) == "lost"
-    assert classify_lost({"unit_id": 55}, tmp_path / "missing.log") == "lost"
+    log.write_text(line + "\n", encoding="utf-8")
+    return log
+
+
+def test_captured_needs_a_matching_settler_capture_record(tmp_path):
+    trip = {"unit_id": 55, "first_turn": 40, "end_turn": 46, "start": (5, 5), "last_pos": (60, 11),
+            "last_turn": 45}  # fmt: skip
+    good = (
+        'x INFO military_capture {"by": "Barbarian", "from": [61, 11], '
+        '"lost": 46, "turn": 47, "unit": "UNIT_SETTLER"}'
+    )
+    assert classify_lost(trip, _capture_log(tmp_path, good)) == "captured"
+    unknown = (
+        'x INFO military_capture_unknown {"turn": 55, "unit": "UNIT_SETTLER", '
+        '"from": [60, 11], "lost": 46}'
+    )
+    assert classify_lost(trip, _capture_log(tmp_path, unknown)) == "lost"
+    other_kind = good.replace("UNIT_SETTLER", "UNIT_BUILDER")
+    assert classify_lost(trip, _capture_log(tmp_path, other_kind)) == "lost"
+    far = good.replace("[61, 11]", "[20, 20]")
+    assert classify_lost(trip, _capture_log(tmp_path, far)) == "lost"
+    assert classify_lost(trip, tmp_path / "missing.log") == "lost"

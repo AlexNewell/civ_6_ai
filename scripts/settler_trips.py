@@ -225,11 +225,16 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
         if t is not None and (not targets or targets[-1] != t):
             targets.append(t)
     final_target = targets[-1] if targets else target0
-    final_start = 0
+    # The final stint: the last time the target changed to the final target, so a trip that goes
+    # A, B, A counts the B turns (and the first A turns) as retarget cost.
+    final_start, previous = 0, None
     for i, r in enumerate(seq_walk):
-        if _target(r) == final_target:
+        t = _target(r)
+        if t is None:
+            continue
+        if t != previous and t == final_target:
             final_start = i
-            break
+        previous = t
     cats = [row_category(r) for r in seq_walk]
     causes, walk_budget = Counter(), est or 0
     for i, cat in enumerate(cats):
@@ -251,6 +256,8 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
         "outcome": outcome,
         "site": (terminal["x"], terminal["y"]) if outcome == "founded" else None,
         "start": (first.get("x"), first.get("y")),
+        "last_pos": (last.get("x"), last.get("y")),
+        "last_turn": last["turn"],
         "first_target": target0,
         "estimate": est,
         "elapsed": elapsed,
@@ -341,13 +348,27 @@ def read_rows(path: Path) -> list[dict]:
 
 
 def classify_lost(trip: dict, log: Path) -> str:
-    """Captured if the bot log says so, else lost (gone without a trace)."""
-    if not log.exists():
+    """Captured only if the bot log has a `military_capture` record for a settler that matches the
+    trip: unit kind UNIT_SETTLER, lost within a turn or two of the trip's last decision, and taken
+    within two tiles of where it was last seen. The record has no unit id, and
+    `military_capture_unknown` is not evidence; otherwise the settler is just lost."""
+    last_pos, last_turn = trip.get("last_pos"), trip.get("last_turn")
+    if not log.exists() or last_pos is None or last_turn is None or None in last_pos:
         return "lost"
-    uid = str(trip["unit_id"])
+    mark = "military_capture "
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-        low = line.lower()
-        if uid in line and ("captur" in low or "killed" in low):
+        _, found, rest = line.partition(mark)
+        if not found:
+            continue
+        try:
+            rec = json.loads(rest)
+            if rec.get("unit") != "UNIT_SETTLER":
+                continue
+            at, lost = rec["from"], rec["lost"]
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+            continue
+        near = hex_distance((at[0], at[1]), (last_pos[0], last_pos[1])) <= 2
+        if last_turn - 1 <= lost <= last_turn + 2 and near:
             return "captured"
     return "lost"
 
@@ -386,7 +407,18 @@ def collect(roots: list[Path]) -> tuple[list[dict], dict]:
             if t["walk_first"]:
                 info["no_walk"] += 1
                 continue
-            key = (save, t["unit_id"], t["first_turn"], t["outcome"], t["site"])
+            # The whole measured trajectory is the identity, so different code versions that
+            # share endpoints stay distinct and only true replays collapse.
+            key = (
+                save,
+                t["unit_id"],
+                t["first_turn"],
+                t["end_turn"],
+                t["outcome"],
+                t["site"],
+                t["estimate"],
+                tuple((turn, action, category) for turn, action, category, _ in t["turns"]),
+            )
             if key in seen:
                 seen[key]["copies"] += 1
                 info["dup"] += 1

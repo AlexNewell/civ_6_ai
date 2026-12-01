@@ -907,3 +907,32 @@ Baselines: the PR 427 runs on c5cfe57, which has the same code as main c146c74 (
 | STD_T1_01 | 330 to 232 | 23.4 to 22.8 | 4th city (67,21) T60 to (67,19) T54; cities 5 and 6 never came |
 
 On STD_T1_01, moving the 4th city away from the western sites left (59,25) and (60,24) failing the loyalty check from T62 on. A site's value includes the loyalty support it gives the next ring of sites, which neither the fit nor the overlap cost sees. District potential is filed as #433.
+
+## Loop 12: settler queue, district potential, settler trip time (2026-11-30 to 12-01)
+
+Baselines: `runs/archive/pr427`, the same play as main. Runs from each PR are in `runs/archive/pr439-v1`, `pr439-v2`, `pr438`, `pr442-off` and `pr442-on`.
+
+**The game's production queue works from Lua.** A `BUILD` request with `PARAM_INSERT_MODE = VALUE_APPEND`, after `CanStartOperation`, put a Builder behind a capital's Settler, and the current build was kept. civ6-mcp's own production call always sends `VALUE_EXCLUSIVE`, which clears the queue.
+
+**PR 439 (#434), draft: an empire-level "settler now", built in the soonest city and queued behind its current build.** The queue append was confirmed live on every settler.
+
+| STD_T1_04, T90 | Score | Cities founded |
+|---|---|---|
+| main | 279 | T19, T41, T66, T83 |
+| v1 (build turns) | 249 | T19, T41, T61 |
+| v2 (build plus walk) | 249 | T19, T41, T61 |
+
+- v1 on STD_T1_01 scored 330 → 280 (4 cities against 6). On STD_T1_03 it was identical.
+- The capital always wins, so every settler comes from it, and with one settler in flight each long walk blocks the next.
+- v2 counted the walk, but Rome's settler still won on T60: an estimated 16 turns, including a 9-turn walk. It was still walking on T90. In the baseline, Antium's settler founded (71,14) on T65 after a 2-turn walk.
+- With PR 431, that's three settler-delivery attempts with a flat or negative outcome, so the missing piece is filed as epic #440: settler trip time.
+
+**PR 441 (#440 slice 1), merged: settler trips measured.** 339 distinct walking trips, 231 founded. The estimate's mean absolute error is 6.77 turns, with a bias of +6.7 turns early. Delay causes: retarget 37%, escort_gather 10%, flee 7%, no decision logged 6%. Route threat predicts the error best (r ≈ +0.47).
+
+**PR 442 (#440 slice 2), merged with the flag off: `expected_turns` = walk + 3, + 9 more when route heat is 30 or more.**
+- **Flag off:** identical play on all three saves. One STD_T1_03 run diverged at T41 from a game-side difference with no differing bot decision, and the rerun was identical. On fresh runs, mean absolute error went from 2.31 to 2.08 and bias from +2.15 to −0.38.
+- **Flag on:** STD_T1_04 identical, STD_T1_01 330 → 328, STD_T1_03 104 → 95 with a captured settler (2nd city T25 → T51). The heat term swung from 36 to 16 to 33 over T19-T22, flipped the target, and the settler was captured. No-go, so the flag stays off. Target stability is the next slice.
+
+**PR 438 (#433), merged: district potential logged at weight 0.** STD_T1_04, 30 turns: identical to main, with decision time 7.73 → 7.83 s a turn. (65,18) scores 9 against 14 for (68,11). Features that block a district are a conservative constant until they're read from GameInfo.
+
+**PR 435 (#432), draft.** See loop 11. Filed #437 (a site's loyalty support for the next sites).

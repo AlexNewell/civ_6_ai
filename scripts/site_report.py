@@ -17,6 +17,7 @@ import asyncio
 import sys
 from typing import Any
 
+from civ6_ai.district_potential import best_placements, potential_total
 from civ6_ai.policies.settling import SettlingSettings, score_site_breakdown
 from civ6_ai.site_quality import enrich_site, format_breakdown
 from civ6_ai.state.models import SettleSite
@@ -29,12 +30,17 @@ def parse_xy(text: str) -> tuple[int, int]:
 
 
 async def report_site(
-    game: Any, x: int, y: int, own_cities: list[tuple[int, int]], map_width: int | None
+    game: Any,
+    x: int,
+    y: int,
+    own_cities: list[tuple[int, int]],
+    map_width: int | None,
+    own_owner: int | None = None,
 ) -> str:
     """The report for one tile. The survey's totals are used when it lists the tile."""
     exploration = await read_exploration(game)
     listed = next((s for s in exploration.settle_sites if (s.x, s.y) == (x, y)), None)
-    tiles = await read_area(game, x, y, 3)
+    tiles = await read_area(game, x, y, 4)  # Radius 4: the outer tiles' neighbours count too.
     centre = next((t for t in tiles if (t.x, t.y) == (x, y)), None)
     water = "none"
     if centre is not None and centre.fresh_water:
@@ -44,11 +50,23 @@ async def report_site(
     base = listed or SettleSite(x, y, 0, 0, water, (), 0, 0, 0)
     site = enrich_site(base, tiles, map_width)
     capital = own_cities[0] if own_cities else None
+    settings = SettlingSettings(map_width=map_width)
+    # Our player id, so foreign-owned tiles are skipped as the bot's settle log skips them.
+    best = best_placements((x, y), tiles, own_cities, map_width, own_owner)
     breakdown = score_site_breakdown(
-        site, SettlingSettings(map_width=map_width), own_cities, capital
+        site,
+        settings,
+        own_cities,
+        capital,
+        potential_total(best, settings.district_potential_top_n),
+    )
+    per_type = "\n".join(
+        f"    {kind:16} " + ("no valid tile" if v is None else f"{v[0]} at {v[1]}")
+        for kind, v in best.items()
     )
     note = "" if listed else " (not on the survey list: food, production, defence read as 0)"
-    return f"site ({x}, {y}){note}\n{format_breakdown(breakdown)}"
+    head = f"site ({x}, {y}){note}\n{format_breakdown(breakdown)}"
+    return f"{head}\n  district potential per type\n{per_type}"
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -60,8 +78,10 @@ async def run(args: argparse.Namespace) -> int:
     try:
         game = GameState(connection)
         cities = [(c.x, c.y) for c in await read_cities(game, args.map_width)]
+        overview = await game.get_game_overview()
+        me = getattr(overview, "player_id", None)
         for xy in args.sites:
-            print(await report_site(game, *xy, cities, args.map_width))
+            print(await report_site(game, *xy, cities, args.map_width, me))
         return 0
     finally:
         await connection.disconnect()

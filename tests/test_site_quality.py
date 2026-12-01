@@ -197,3 +197,18 @@ def test_logged_quality_score_is_unpenalised(caplog):
     line = next(r.getMessage() for r in caplog.records if "settle_decision" in r.getMessage())
     c = json.loads(line.split("settle_decision ", 1)[1])["candidates"][0]
     assert c["quality_score"] == sum(w for _, w in c["breakdown"].values())
+
+
+def test_site_report_passes_our_player_id_to_the_placements(monkeypatch):
+    # Codex P2 on PR 438: the report must skip foreign-owned tiles as the settle log does.
+    seen = {}
+
+    def spy(site, tiles, own_cities, map_width, own_owner=None):
+        seen["owner"] = own_owner
+        return {}
+
+    monkeypatch.setattr(site_report, "best_placements", spy)
+    around = [tile(x=20, y=10)]
+    game = FakeGame(tiles={(20, 10): around}, cities=[city_info(x=14, y=10)], settle=[])
+    asyncio.run(site_report.report_site(game, 20, 10, [(14, 10)], 74, own_owner=2))
+    assert seen["owner"] == 2

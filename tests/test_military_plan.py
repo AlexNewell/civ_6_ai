@@ -677,3 +677,71 @@ def test_follow_up_is_not_credited_for_a_foe_that_is_no_guard_of_its_camp(missio
 def test_follow_up_needs_room_in_the_order_budget(mission_plan):
     assert _follow_game(committed=True, foe_x=13, actions=0) > 0
     assert _follow_game(committed=True, foe_x=13, actions=MilitarySettings().max_actions - 2) == 0
+
+
+# ----- review of PR 452, fourth round -----
+
+
+def test_without_a_threat_map_hostiles_at_the_gate_still_press_the_city():
+    from civ6_ai.policies.defence import DefenceState
+    from civ6_ai.role_plan import build_state
+
+    policy = MilitaryPolicy()
+    policy.defence = DefenceState()  # No threat map: a city's reading stays None.
+    game = MilitaryGame(
+        [warrior(uid=1, x=10, y=10), warrior(uid=2, x=12, y=12)],
+        [barbarian(x=11, y=11), barbarian(x=11, y=10)],
+    )
+
+    async def go():
+        t = await _turn(policy, game)
+        policy.defence.reassess(t.cities, t.units, t.threats, 74)
+        return build_state(policy, t, {})
+
+    import asyncio
+
+    city = asyncio.run(go()).cities[0]
+    assert city.net > 0 and len(city.hostiles) == 2  # A head count, not a calm city.
+
+
+def test_a_calm_city_with_no_map_has_no_pressure():
+    from civ6_ai.role_plan import build_state
+
+    policy = MilitaryPolicy()
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)], [])
+
+    async def go():
+        return build_state(policy, await _turn(policy, game), {})
+
+    import asyncio
+
+    assert asyncio.run(go()).cities[0].net == 0.0
+
+
+def test_an_escort_the_plan_names_walks_to_its_settler(with_plan):
+    with_plan({1: ("escort", "settler:8")})
+    from test_policy_military import settler
+
+    game = MilitaryGame([warrior(uid=1, x=10, y=10), settler(uid=8, x=15, y=10)], [])
+    policy = MilitaryPolicy()
+    run(policy, game)
+    assert game.orders("move") == [("move", 1, 15, 10)]
+    assert not game.orders("explore")  # Not treated as spare.
+    assert [d.action for d in decisions(policy, 1)] == ["escort"]
+
+
+@pytest.mark.parametrize("job,key", [
+    ("escort", "settler:99"),  # The settler is gone: the unit still holds, it is not exploring.
+    ("defend", CITY),
+    ("cover", CITY),
+    ("mission", "camp:40,40"),  # A camp the stage does not execute.
+    ("heal", "heal"),
+])  # fmt: skip
+def test_no_job_of_the_plan_falls_through_to_the_spare_handlers(with_plan, job, key):
+    with_plan({1: (job, key)})
+    hp = 40 if job == "heal" else 100
+    game = MilitaryGame([warrior(uid=1, x=12, y=10, health=hp)], [])
+    policy = MilitaryPolicy()
+    run(policy, game)
+    assert not game.orders("explore")
+    assert not [d for d in decisions(policy, 1) if d.reason.startswith("spare")]

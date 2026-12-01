@@ -74,6 +74,12 @@ class AllocatorSettings:
     reach_decay: float = 0.4
     # Walk turns beyond which a hostile no longer counts as reaching the city at all.
     reach_turns: float = 6.0
+    # With no threat-map reading for a city (`--no-threat-map`, or a city the map did not assess)
+    # each hostile that can reach it counts this much net threat, a head count in place of the
+    # map's damage estimate (the handlers' old fallback, `garrison_required`). About one blow of a
+    # Warrior on a defender: a city with two hostiles at its gate holds its defender against any
+    # mission the defaults value.
+    headcount_net: float = 6.0
 
     # ----- escort -----
     escort_base: float = 3.0  # A settler walking is worth an escort (PR 445 live STD_T1_04).

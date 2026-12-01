@@ -1141,6 +1141,7 @@ class MilitaryPolicy:
         # Units whose action can reveal the map act first (the owner's design, issue 448): the
         # plan is re-made, from a read only when something happened, before the rest act.
         await self._scouts_first(game, t)
+        await self._escorts(game, t)
         await self._refresh(game, t)
         await self._attack(game, t)
         await self._refresh(game, t)
@@ -2036,7 +2037,7 @@ class MilitaryPolicy:
         """True if the unit can leave where it stands without leaving a city short. With a plan
         it is the plan's word: a unit given a city or a camp is not spare."""
         if self._planned():
-            return not self._on_job(unit, ra.DEFEND, ra.COVER, ra.MISSION)
+            return not self._on_job(unit, ra.DEFEND, ra.COVER, ra.MISSION, ra.ESCORT)
         city = self._city_at(t, unit)
         if city is None:
             return self._covering(t, unit) is None
@@ -4304,8 +4305,8 @@ class MilitaryPolicy:
         for unit in sorted(t.mine, key=lambda u: u.unit_id):
             if not self._available(t, unit, "idle"):
                 continue
-            if self._on_job(unit, ra.DEFEND, ra.COVER, ra.MISSION):
-                continue  # The plan gave it a city or a camp: that handler orders it.
+            if self._on_job(unit, ra.DEFEND, ra.COVER, ra.MISSION, ra.ESCORT):
+                continue  # The plan gave it a city, a camp or a settler: that handler orders it.
             city = self._city_at(t, unit)
             if city is not None:
                 if (city.is_threatened or self._state_threatened(city)) and (
@@ -4529,6 +4530,42 @@ class MilitaryPolicy:
             if t.spare_orders >= s.max_spare_orders or t.actions >= s.max_actions:
                 continue
             await self._explore(game, t, unit)
+
+    async def _escorts(self, game: MilitaryGame, t: _Turn) -> None:
+        """Units the plan sent to escort a settler walk to it and stand with it (the game stacks a
+        soldier with a civilian). Every job of the plan has a handler that runs before the ones
+        that treat leftover units as spare: scout and escort here, heal, defend, cover and
+        mission in their own stages."""
+        if not self._planned():
+            return
+        for unit in sorted(t.mine, key=lambda u: u.unit_id):
+            found = self._job(unit)
+            if found is None or found.job != ra.ESCORT or unit.unit_id in t.acted:
+                continue
+            await self._refresh(game, t)
+            _, _, sid = found.key.partition(":")
+            settler = next((u for u in t.units if not u.is_combat and str(u.unit_id) == sid), None)
+            if settler is None or not self._available(t, unit, "move"):
+                continue
+            goal = (settler.x, settler.y)
+            here = self._pos(t, unit)
+            if here == goal:
+                await self._hold(game, t, unit, "escort", "escort stands with its settler")
+                continue
+            self._trip(t, unit, "garrison", goal, here)
+            result = await self._order(t, unit, "move", game.move_unit(unit.unit_index, *goal))
+            if result is not None and move_succeeded(result):
+                t.acted.add(unit.unit_id)
+                self._leave(t, unit)
+                t.placed[unit.unit_id] = self._reached(result, goal)
+                self._trip_result(t, unit, goal, None, t.placed[unit.unit_id])
+                if self._reveals(t.placed[unit.unit_id]):
+                    self._event(t, "escort move into fog")
+                self._log(t, unit, "escort", "assigned to escort the settler", goal, result=result)
+            else:
+                self._refuse(t, unit, "move")
+                self._event(t, "refused move", read=False)
+                self._log(t, unit, "escort", "move refused", goal, result=result or "")
 
     async def _explore(self, game: MilitaryGame, t: _Turn, unit: Unit) -> bool:
         """Send a spare unit to explore while nothing hostile is in sight. True if it was sent."""

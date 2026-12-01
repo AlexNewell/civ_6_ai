@@ -153,8 +153,11 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     hostile = [h for h in t.threats if h.hostile and (h.x, h.y) not in t.dead]  # Alive now.
 
     def reach(src: tuple[int, int], goal: tuple[int, int]) -> float | None:
-        """Walk turns of a hostile to a tile by the movement service; None with no terrain."""
-        got = mv.walk_turns(src, goal, s.camp_hostile_moves) if mv is not None else None
+        """Walk turns of a hostile to a tile by the movement service (hex estimate with no terrain)."""
+        if mv is None:  # No terrain: the hex distance over its moves stands in.
+            far = hex_distance(*src, *goal, w)
+            return float(-(-far // max(1, int(s.camp_hostile_moves))))
+        got = mv.walk_turns(src, goal, s.camp_hostile_moves)
         return None if got is None else float(got)
 
     cfg = settings_for(policy)
@@ -163,11 +166,14 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     for c in t.cities:
         found = defence.cities.get(c.city_id) if defence is not None else None
         reading = getattr(found, "reading", None)
-        net = float(reading.net) if reading is not None else 0.0
         near = [
             (r, h) for h in hostile if (r := reach((h.x, h.y), (c.x, c.y))) is not None
             and r <= cfg.reach_turns
         ]  # fmt: skip
+        if reading is not None:
+            net = float(reading.net)
+        else:  # No map reading: the head count of what can reach it, not a calm city.
+            net = cfg.headcount_net * sum(1 for _, h in near if "SCOUT" not in h.unit_type)
         hostiles = tuple(
             HostileIn(float(max(h.combat_strength, h.ranged_strength)), "SCOUT" in h.unit_type)
             for _, h in near

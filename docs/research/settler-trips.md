@@ -12,7 +12,7 @@ Threat holds, escort gathers, flees and refused moves are not in it. How wrong i
 ## Data
 
 All archived bot runs that wrote a settle log (`<base>_settle.jsonl`, one decision per settler per
-turn): 269 runs on the three standard saves STD_T1_01, STD_T1_03 and STD_T1_04, plus 3 trips on
+turn): 271 runs on the three standard saves STD_T1_01, STD_T1_03 and STD_T1_04, plus 3 trips on
 STD_T1_02. They span many code versions, from the early opt-in tests to the PR 439 variants, so the
 numbers describe the planner across that history, not one build. Runs of the same save with the same
 code replay the same game, so a trip is counted once by (save, unit id, first decision turn,
@@ -20,12 +20,12 @@ outcome, founding site and the whole turn-by-turn trajectory).
 
 | | count |
 |---|---|
-| settler trips in the logs | 982 |
-| founded where the settler stood (no walk, mostly the turn-1 capital) | 220 |
-| repeats of an identical trip, dropped | 424 |
-| distinct walking trips | 338 |
+| settler trips in the logs | 988 |
+| founded where the settler stood (no walk, mostly the turn-1 capital) | 222 |
+| repeats of an identical trip, dropped | 427 |
+| distinct walking trips | 339 |
 | founded | 231 |
-| still walking at run end (censored) | 69 |
+| still walking at run end (censored) | 70 |
 | lost (vanished) | 21 |
 | captured | 15 |
 | disbanded | 2 |
@@ -77,25 +77,26 @@ shown apart):
 
 | cause | STD_T1_01 | STD_T1_03 | STD_T1_04 | all |
 |---|---|---|---|---|
-| retarget | 35% | 23% | 50% | 38% |
-| escort_gather | 9% | 9% | 15% | 11% |
-| slower than estimated (plain move) | 15% | 4% | 8% | 10% |
-| refused move | 7% | 1% | 15% | 9% |
+| retarget | 37% | 24% | 51% | 40% |
+| escort_gather | 8% | 9% | 14% | 11% |
+| slower than estimated (plain move) | 14% | 3% | 8% | 9% |
+| refused move | 6% | 1% | 14% | 8% |
 | flee | 10% | 12% | 4% | 8% |
 | hold: escort could not move | 2% | 16% | 5% | 6% |
-| hold: waiting for an escort to join | 11% | 4% | 1% | 6% |
+| hold: waiting for an escort to join | 11% | 4% | 1% | 5% |
 | hold: hostiles near the city | 0% | 22% | 0% | 5% |
-| no_site (no acceptable site yet) | 8% | 1% | 0% | 3% |
+| no_site (no acceptable site yet) | 7% | 1% | 0% | 3% |
 | escort_move (beyond the estimate) | 4% | 5% | 0% | 3% |
 | hold: every step refused, other holds, terrain step | 0% | 1% | 2% | 1% |
 
-(-253 turns saved across all trips by settlers faster than their estimate.)
+(-292 turns saved across all trips by settlers faster than their estimate.)
 
 About 40% of the delay is the settler waiting or stepping back because of threat and escort rules
-(holds, escort_gather, flee, escort_move). About 47% is the plan changing (retarget, 38%) or an
-order being refused (9%). About 10% is plain walking that took longer than the terrain estimate, and
+(holds, escort_gather, flee, escort_move). About 48% is the plan changing (retarget, 40%) or an
+order being refused (8%). About 9% is plain walking that took longer than the terrain estimate, and
 3% is waiting for a site to appear. A flee or a refused flee is not a target change: its target is
-a retreat tile, so a settler that flees and then resumes its site has not retargeted. A trip that
+a retreat tile, so a settler that flees and then resumes its site has not retargeted. A settler that founds at a
+site other than its last target has retargeted (the founding decision adds no turn). A trip that
 targets A, then B, then A again is charged the walking turns before its last switch as retarget
 cost.
 
@@ -121,7 +122,7 @@ waits, flees and 19 retargets), STD_T1_03 unit 983043 (estimate 2, took 45, host
 and an escort that could not move). The pattern in the motivating case (PR 439, STD_T1_04) is the
 same: an 8-turn estimate that was still walking 22 turns later.
 
-Not founded: 69 trips were still walking at run end (mean 11.7 turns walked against a mean first
+Not founded: 70 trips were still walking at run end (mean 11.6 turns walked against a mean first
 estimate of 4.6), 21 vanished and 15 were captured (mean 12 to 14 turns walked against estimates of
 about 2.5). The error of the founded trips is therefore a floor.
 

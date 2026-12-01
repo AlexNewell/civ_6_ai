@@ -302,3 +302,14 @@ def test_route_geometry_wraps_across_the_seam():
     assert set(hex_line((73, 10), (0, 10))) == {(73, 10), (0, 10)}
     on, near = route_threat({(40, 10): 90.0, (0, 10): 7.0}, (73, 10), (0, 10))
     assert on == 7.0 and near == 7.0
+
+
+def test_founding_at_another_site_is_a_retarget():
+    rows = [
+        row(10, "move", (12, 10), est=1),
+        row(11, "move", (12, 10)),
+        {**found(12, (11, 10)), "x": 11, "y": 10},
+    ]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["site"] == (11, 10) and t["retargets"] == 1
+    assert t["causes"] == {"retarget": 2, "faster than estimated": -1} and t["elapsed"] == 2

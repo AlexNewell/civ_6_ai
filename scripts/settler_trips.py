@@ -212,17 +212,21 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
         end_turn = last["turn"] + 1
     elapsed = end_turn - first_turn
     # Targets over the trip; a change after the first is a retarget.
+    # The founding decision can name a new site (founding where it stands, or an adjacent step);
+    # it counts as the last target but not as an elapsed turn.
+    founding = _found_site(terminal) if outcome == "founded" else None
+    plan = [(i, _target(r)) for i, r in enumerate(seq_walk)]
+    if founding is not None:
+        plan.append((len(seq_walk), founding))
     targets = []
-    for r in seq_walk:
-        t = _target(r)
+    for _, t in plan:
         if t is not None and (not targets or targets[-1] != t):
             targets.append(t)
     final_target = targets[-1] if targets else target0
     # The final stint: the last time the target changed to the final target, so a trip that goes
     # A, B, A counts the B turns (and the first A turns) as retarget cost.
     final_start, previous = 0, None
-    for i, r in enumerate(seq_walk):
-        t = _target(r)
+    for i, t in plan:
         if t is None:
             continue
         if t != previous and t == final_target:

@@ -1167,9 +1167,20 @@ class MilitaryPolicy:
         t.units = tuple(units)
         t.threats = await _read_threats(game)
         t.mine = [u for u in units if is_land_military(u) and u.unit_id not in t.reserved]
+        for u in units:
+            if u.unit_id in t.hp:
+                t.hp[u.unit_id] = float(u.hp)  # The game's own number replaces our estimate.
         self._count_defenders(t)
         t.reads += 1
         note_reads(2)  # Units and threats.
+        # What the plan reads about the cities comes from the threat map and the threat state, made
+        # at the start of the turn: bring both up to the read, or a hostile revealed beside a city
+        # that was calm still leaves its defence worth only the hold floor.
+        if self.threat_map is not None and hasattr(self.threat_map, "see_threats"):
+            self.threat_map.see_threats(t.turn, t.threats)
+            self.threat_map.forget_units_at(t.confirmed)  # Ones we killed this turn stay gone.
+        if self.defence is not None:
+            self.defence.reassess(t.cities, t.units, t.threats, self.settings.map_width)
 
     @staticmethod
     def _count_defenders(t: _Turn) -> None:
@@ -2592,8 +2603,9 @@ class MilitaryPolicy:
         where = (foe.x, foe.y)
         guard = foe.combat_strength + s.weights.assumed_defender_bonus
         total = 0.0
+        room = t.actions + 2 <= s.max_actions  # The attacker's own order and this one.
         for u in t.mine:
-            if u.unit_id == unit.unit_id or not self._available(t, u, "attack"):
+            if u.unit_id == unit.unit_id or not room or not self._available(t, u, "attack"):
                 continue
             if any((tg.x, tg.y) == where for tg in u.targets):
                 total += expected_damage(max(u.combat_strength, u.ranged_strength), guard)
@@ -2614,14 +2626,30 @@ class MilitaryPolicy:
             "unit %s: attack on %s taken with the force behind it: %s", unit.unit_id, where, why
         )
 
+    def _shot_scheduled(self, t: _Turn, unit: Unit, foe: Threat) -> bool:
+        """The unit's mission will really shoot `foe` this turn: the camp it is assigned is
+        committed (`_run_mission` only steps and shoots then) and the foe is one of its guards
+        (the defenders `_run_mission` hands `_move_then_shoot`). Credit for any other shot would
+        approve a trade for support that never comes."""
+        found = self._job(unit)
+        if found is None or found.job != ra.MISSION:
+            return False
+        _, _, xy = found.key.partition(":")
+        x, y = xy.split(",")
+        camp = (int(x), int(y))
+        within = hex_distance(foe.x, foe.y, *camp, self.settings.map_width) <= (
+            self.settings.camp_defender_radius
+        )
+        return within and camp in self._committed
+
     def _reach_followup(self, t: _Turn, unit: Unit, foe: Threat) -> float:
         """Expected damage that the other units of a mission add to `foe` after one step to a tile
         within their range (issue 447 and 450): ranged units with moves left, not yet acted, that
         do not have the target in range where they stand. The step is one tile the movement
         service says is reachable this turn and free, so a unit two tiles out of range counts
         nothing. Nothing without a plan."""
-        if not self._planned():
-            return 0.0
+        if not self._planned() or t.actions + 3 > self.settings.max_actions:
+            return 0.0  # The attacker's order, the step and the shot all need room.
         s = self.settings
         where = (foe.x, foe.y)
         guard = foe.combat_strength + s.weights.assumed_defender_bonus
@@ -2633,7 +2661,10 @@ class MilitaryPolicy:
                 or u.ranged_strength <= 0
                 or not self._on_job(u, ra.MISSION)
                 or not self._available(t, u, "attack")
+                or t.calls.get(u.unit_id, 0) + 2 > s.attempts_per_unit
+                or t.hp.get(u.unit_id, u.hp) < s.weights.heal_below * u.max_hp
                 or any((tg.x, tg.y) == where for tg in u.targets)
+                or not self._shot_scheduled(t, u, foe)
             ):
                 continue
             here = self._pos(t, u)
@@ -3758,6 +3789,7 @@ class MilitaryPolicy:
             for b in t.threats
             if b.owner_id == BARBARIAN_ID
             and b.hostile
+            and (b.x, b.y) not in t.dead  # Killed this turn, whatever the last read showed.
             and hex_distance(b.x, b.y, *camp, s.map_width) <= s.camp_defender_radius
         ]
 

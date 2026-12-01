@@ -369,7 +369,9 @@ def _attack_game(with_plan, near_home, archer_step):
     if archer_step:
         units.append(archer(uid=2, x=x - 2, y=10))  # Three from the target, range two.
     game = MilitaryGame(units, [barbarian(x=x + 1, y=10)], cities=[city_info(x=10, y=10)])
-    run(MilitaryPolicy(DUEL), game)
+    policy = MilitaryPolicy(DUEL)
+    policy._committed[(14, 10)] = 1  # The mission is going in: its archer will shoot.
+    run(policy, game)
     return game
 
 
@@ -555,3 +557,123 @@ def test_move_then_shoot_needs_room_for_two_orders(with_plan):
     assert not [
         d for d in policy.decisions if "steps to a tile" in d.reason or "stepped to" in d.reason
     ]
+
+
+# ----- review of PR 452, third round: nothing computed at the turn's start may go stale -----
+
+
+def test_a_reveal_brings_the_threat_state_up_to_the_reread():
+    from civ6_ai.policies.defence import DefenceState
+
+    policy = MilitaryPolicy()
+    policy.defence = DefenceState()  # Calm at the turn's start: no city in it.
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)], [])
+
+    async def go():
+        t = await _turn(policy, game)
+        game.data["threats"].append(barbarian(x=11, y=11, cs=20))  # The explorer saw it.
+        await policy._reread(game, t)
+        return t
+
+    import asyncio
+
+    asyncio.run(go())
+    assert 65536 in policy.defence.cities  # The city is threatened now, so the plan values it.
+
+
+def test_a_reveal_feeds_the_threat_map_and_forgets_the_units_we_killed():
+    from civ6_ai.threat_map import ThreatMap
+
+    policy = MilitaryPolicy()
+    policy.threat_map = ThreatMap()
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)], [])
+
+    async def go():
+        t = await _turn(policy, game)
+        game.data["threats"].append(barbarian(x=11, y=11, cs=20))
+        await policy._reread(game, t)
+
+    import asyncio
+
+    asyncio.run(go())
+    assert any((src.x, src.y) == (11, 11) for src in policy.threat_map.sources)
+
+
+def test_a_unit_whose_expected_damage_killed_it_is_not_planned():
+    from civ6_ai.role_plan import build_state
+
+    policy = MilitaryPolicy()
+    game = MilitaryGame(
+        [warrior(uid=1, x=10, y=10), warrior(uid=2, x=11, y=10)], [barbarian(x=12, y=10)]
+    )
+
+    async def go():
+        t = await _turn(policy, game)
+        t.hp[2] = 0.0  # This turn's attacks took its last hit points.
+        t.hp[1] = 35.0
+        t.dead.add((12, 10))  # And the barbarian is killed.
+        return build_state(policy, t, {})
+
+    import asyncio
+
+    state = asyncio.run(go())
+    assert [u.unit_id for u in state.units] == [1]
+    assert state.units[0].hp == 35.0  # What the attacks left it, not the start-of-turn read.
+    assert state.cities[0].hostiles == ()  # The dead barbarian no longer presses the city.
+
+
+def test_a_reread_replaces_the_estimated_health_with_the_games():
+    policy = MilitaryPolicy()
+    game = MilitaryGame([warrior(uid=1, x=10, y=10, health=80)], [])
+
+    async def go():
+        t = await _turn(policy, game)
+        t.hp[1] = 20.0
+        await policy._reread(game, t)
+        return t
+
+    import asyncio
+
+    assert asyncio.run(go()).hp[1] == 80.0
+
+
+def _follow_game(committed, foe_x=14, actions=0):
+    with_units = [
+        warrior(uid=1, x=12, y=10, targets=[target(x=foe_x, y=10)]),
+        archer(uid=2, x=10, y=10),
+    ]
+    policy = MilitaryPolicy(MilitarySettings(map_width=74))
+    game = MilitaryGame(with_units, [barbarian(x=foe_x, y=10)], cities=[city_info(x=9, y=9)])
+    if committed:
+        policy._committed[(14, 10)] = 1
+
+    async def go():
+        t = await _turn(policy, game)
+        t.actions = actions
+        foe = t.threats[0]
+        return policy._reach_followup(t, t.mine[0], foe)
+
+    import asyncio
+
+    return asyncio.run(go())
+
+
+@pytest.fixture
+def mission_plan(with_plan):
+    with_plan({1: ("mission", CAMP_KEY), 2: ("mission", CAMP_KEY)})
+
+
+def test_follow_up_is_credited_only_when_the_mission_will_shoot(mission_plan):
+    # Archer at (10,10) is a step from range of a guard at (12,10)? Put the guard two tiles on.
+    assert _follow_game(committed=True, foe_x=13) > 0
+    assert _follow_game(committed=False, foe_x=13) == 0  # Still gathering: it will not shoot.
+
+
+def test_follow_up_is_not_credited_for_a_foe_that_is_no_guard_of_its_camp(mission_plan):
+    assert _follow_game(committed=True, foe_x=13) > 0
+    assert _follow_game(committed=True, foe_x=20) == 0
+
+
+def test_follow_up_needs_room_in_the_order_budget(mission_plan):
+    assert _follow_game(committed=True, foe_x=13, actions=0) > 0
+    assert _follow_game(committed=True, foe_x=13, actions=MilitarySettings().max_actions - 2) == 0

@@ -139,15 +139,18 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     s = policy.settings
     w = s.map_width
     mv = policy._mv()
-    mine = list(t.mine)
+    # A unit whose expected damage took its last hit points is dead for the plan, and the health it
+    # has now is what this turn's attacks left it (the read at the turn's start is stale).
+    mine = [u for u in t.mine if t.hp.get(u.unit_id, u.hp) > 0]
     units = tuple(
         UnitIn(
-            u.unit_id, u.unit_type, float(u.hp), float(u.max_hp), *policy._pos(t, u),
+            u.unit_id, u.unit_type, float(t.hp.get(u.unit_id, u.hp)), float(u.max_hp),
+            *policy._pos(t, u),
             float(max(1.0, u.max_moves)), float(u.combat_strength), float(u.ranged_strength),
         )
         for u in mine
     )  # fmt: skip
-    hostile = [h for h in t.threats if h.hostile]
+    hostile = [h for h in t.threats if h.hostile and (h.x, h.y) not in t.dead]  # Alive now.
 
     def reach(src: tuple[int, int], goal: tuple[int, int]) -> float | None:
         """Walk turns of a hostile to a tile by the movement service; None with no terrain."""

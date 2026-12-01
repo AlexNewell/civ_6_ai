@@ -177,6 +177,10 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     for x, y in sorted(policy._known_camps()):
         if aside.get((x, y), -1) >= t.turn:
             continue  # Set aside (failing, or out of reach for now): no unit is sent at it.
+        if min((hex_distance(x, y, c.x, c.y, w) for c in t.cities), default=0) > (
+            s.camp_home_radius
+        ):
+            continue  # The mission stage leaves it alone, so no unit may be given it.
         guards = policy._known_defenders(t, (x, y))
         camps.append(
             CampIn(

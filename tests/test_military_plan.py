@@ -468,3 +468,42 @@ def test_mission_phase_names_gather_approach_and_assault():
     assert mission_phase(False, False, 0) == "gather"
     assert mission_phase(True, False, 2) == "approach"
     assert mission_phase(True, True, 2) == "assault"
+
+
+# ----- review of PR 452 -----
+
+
+def test_production_demand_counts_the_units_assigned_to_the_camp(with_plan):
+    # Codex P2: a mission unit outside a city was left out of the camp plan, so production kept
+    # asking for more units than the force needed (live STD_T1_03 T22: 3 on the mission, 0 counted).
+    with_plan({1: ("mission", CAMP_KEY), 2: ("mission", CAMP_KEY)})
+    game = camp_game(
+        [warrior(uid=1, x=12, y=10, **STRONG), warrior(uid=2, x=12, y=11, **STRONG)],
+        [barbarian(x=15, y=10, cs=5)],
+    )
+    policy = policy_with_camp()
+
+    from civ6_ai.policies.defence import DefenceState
+
+    policy.defence = DefenceState()
+    run(policy, game)
+    assert policy.defence.camp_plan.units_available == 2
+
+
+def test_a_camp_the_mission_stage_skips_is_not_offered_to_the_allocator():
+    # Codex P2: a camp beyond `camp_home_radius` was offered, assigned, and then never executed.
+    from civ6_ai.role_plan import build_state
+
+    policy = MilitaryPolicy()
+    policy._camps[(30, 10)] = 0  # 20 tiles from the city at (10, 10); the radius is 13.
+    policy._camps[(14, 10)] = 0
+    game = MilitaryGame([warrior(uid=1, x=12, y=10)])
+
+    async def go():
+        t = await _turn(policy, game)
+        return build_state(policy, t, {})
+
+    import asyncio
+
+    state = asyncio.run(go())
+    assert [(c.x, c.y) for c in state.camps] == [(14, 10)]

@@ -3442,7 +3442,15 @@ class MilitaryPolicy:
             and u.unit_id not in t.roles
             and u.hp >= s.weights.camp_min_hp * u.max_hp
             and self._camp_available(t, u)
-        ]  # What the production plan counts, as before: the plan itself is the allocator's.
+        ]  # What the production plan counts, as before, and the units the plan gave a camp.
+        counted = {u.unit_id for u in spare}
+        spare += [
+            u
+            for u in t.mine
+            if u.unit_id not in counted
+            and self._on_job(u, ra.MISSION)
+            and u.hp >= s.weights.camp_min_hp * u.max_hp
+        ]  # The force is not "spare" by the plan's word, but production must count it.
         known = self._known_camps()
         self._gone_noted -= known  # A camp that is back is a new one.
         vanished = (self._known_last or set()) - known

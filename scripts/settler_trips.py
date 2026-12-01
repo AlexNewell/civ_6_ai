@@ -235,6 +235,11 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
     cats = [row_category(r) for r in seq_walk]
     causes, walk_budget = Counter(), est or 0
     for i, cat in enumerate(cats):
+        # A decision stands for its own turn; turns until the next decision (or the end of the
+        # trip) with no logged decision, such as a settler with no moves left, are their own cause.
+        next_turn = seq_walk[i + 1]["turn"] if i + 1 < len(seq_walk) else end_turn
+        if next_turn - seq_walk[i]["turn"] > 1:
+            causes["no decision logged"] += next_turn - seq_walk[i]["turn"] - 1
         if i < final_start:
             causes["retarget" if is_walking(cat) else cat] += 1
         elif is_walking(cat):

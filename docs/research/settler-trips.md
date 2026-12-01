@@ -77,24 +77,26 @@ shown apart):
 
 | cause | STD_T1_01 | STD_T1_03 | STD_T1_04 | all |
 |---|---|---|---|---|
-| retarget | 37% | 24% | 51% | 40% |
-| escort_gather | 8% | 9% | 14% | 11% |
-| slower than estimated (plain move) | 14% | 3% | 8% | 9% |
-| refused move | 6% | 1% | 14% | 8% |
-| flee | 10% | 12% | 4% | 8% |
-| hold: escort could not move | 2% | 16% | 5% | 6% |
-| hold: waiting for an escort to join | 11% | 4% | 1% | 5% |
-| hold: hostiles near the city | 0% | 22% | 0% | 5% |
+| retarget | 35% | 22% | 48% | 37% |
+| escort_gather | 8% | 9% | 13% | 10% |
+| slower than estimated (plain move) | 14% | 3% | 7% | 9% |
+| refused move | 6% | 1% | 13% | 8% |
+| flee | 9% | 12% | 3% | 7% |
+| no decision logged (turns with no settle decision, e.g. no moves left) | 5% | 5% | 7% | 6% |
+| hold: escort could not move | 2% | 15% | 5% | 6% |
+| hold: waiting for an escort to join | 10% | 4% | 1% | 5% |
+| hold: hostiles near the city | 0% | 21% | 0% | 4% |
 | no_site (no acceptable site yet) | 7% | 1% | 0% | 3% |
 | escort_move (beyond the estimate) | 4% | 5% | 0% | 3% |
 | hold: every step refused, other holds, terrain step | 0% | 1% | 2% | 1% |
 
 (-292 turns saved across all trips by settlers faster than their estimate.)
 
-About 40% of the delay is the settler waiting or stepping back because of threat and escort rules
-(holds, escort_gather, flee, escort_move). About 48% is the plan changing (retarget, 40%) or an
-order being refused (8%). About 9% is plain walking that took longer than the terrain estimate, and
-3% is waiting for a site to appear. A flee or a refused flee is not a target change: its target is
+About 36% of the delay is the settler waiting or stepping back because of threat and escort rules
+(holds, escort_gather, flee, escort_move). About 45% is the plan changing (retarget, 37%) or an
+order being refused (8%). About 9% is plain walking that took longer than the terrain estimate, 6%
+is turns with no settle decision logged (each decision stands for its own turn, and the turns until
+the next one are charged to that cause), and 3% is waiting for a site to appear. A flee or a refused flee is not a target change: its target is
 a retreat tile, so a settler that flees and then resumes its site has not retargeted. A settler that founds at a
 site other than its last target has retargeted (the founding decision adds no turn). A trip that
 targets A, then B, then A again is charged the walking turns before its last switch as retarget

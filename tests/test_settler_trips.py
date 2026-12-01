@@ -313,3 +313,53 @@ def test_founding_at_another_site_is_a_retarget():
     (t,) = build_trips(rows, run_end=90)
     assert t["site"] == (11, 10) and t["retargets"] == 1
     assert t["causes"] == {"retarget": 2, "faster than estimated": -1} and t["elapsed"] == 2
+
+
+def test_turns_without_a_decision_are_their_own_cause():
+    rows = [row(10, "move", (12, 10), est=1), found(13, (12, 10))]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["elapsed"] == 3 and t["error"] == 2
+    assert t["causes"] == {"no decision logged": 2}
+
+
+def _check_invariants(t):
+    """(a) elapsed is found minus first turn; (b) causes sum to the extra turns; (c) each turn is
+    charged once; (d) no cause is counted twice."""
+    assert t["elapsed"] == t["end_turn"] - t["first_turn"]
+    charged = sum(n for n in t["causes"].values() if n > 0)
+    credit = -sum(n for n in t["causes"].values() if n < 0)
+    walked = t["elapsed"] - charged + credit  # turns spent on the expected walk
+    assert 0 <= walked <= (t["estimate"] or 0)
+    if t["outcome"] == "founded" and t["estimate"] is not None:
+        assert sum(t["causes"].values()) == t["error"]
+    else:
+        assert charged + walked == t["elapsed"]
+
+
+def test_invariants_hold_on_gaps_retargets_flees_and_holds():
+    rows = [
+        row(10, "move", (12, 10), est=3),
+        row(12, "hold", (12, 10), reason="the escort could not move"),
+        row(13, "flee", (9, 9), reason="hostile unit close, retreating to the nearest city"),
+        row(14, "move", (8, 10)),
+        row(17, "escort_gather", (8, 10), reason=ESC_GATHER),
+        row(18, "move", (8, 10)),
+        row(19, "move", (8, 10)),
+        row(20, "move", (8, 10)),
+        found(23, (8, 10)),
+    ]
+    (t,) = build_trips(rows, run_end=90)
+    _check_invariants(t)
+    assert t["elapsed"] == 13
+    assert t["retargets"] == 1  # the flee tile is not a target
+    assert t["causes"]["no decision logged"] == 1 + 2 + 2
+    assert t["causes"]["flee"] == 1 and t["causes"]["hold: escort could not move"] == 1
+
+
+def test_invariants_hold_for_censored_lost_and_plain_trips():
+    cens = [row(t, "move", (30, 30), est=4, unit=9) for t in (86, 88, 90)]
+    plain = [row(10, "move", (12, 10), est=2, unit=1), row(11, "move", (12, 10), unit=1)]
+    plain.append(found(12, (12, 10), unit=1))
+    lost = [row(20, "move", (12, 10), est=2, unit=2), row(21, "flee", (9, 9), unit=2)]
+    for t in build_trips(cens + plain + lost, run_end=90):
+        _check_invariants(t)

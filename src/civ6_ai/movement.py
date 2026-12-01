@@ -51,14 +51,14 @@ class MovementSettings:
     trip_timeout_turns: int = 60  # A trip open this long is closed as abandoned.
     map_width: int | None = STANDARD_MAP_WIDTH  # Used only with no terrain store.
     # Expected settler trip (epic #440, slice 2): the walk plus a delay. Fitted offline by
-    # `scripts/settler_trips.py --fit` on 124 deduplicated founded trips with a threat-map dump
+    # `scripts/settler_trips.py --fit` on 158 deduplicated founded trips with a threat-map dump
     # (docs/research/settler-trips.md). The walk estimate averages 3.8 turns against 10.1 real
     # ones, nearly all of it lateness, so the delay has a base; a route through threat of 30 or
     # more ran about 8 turns later than a clear one. Hostile units and the path_threat flag
     # correlate with the error (r +0.27, +0.24) but add nothing once heat is in (the fit gave 0
     # under absolute error), so their weights stay 0 and are kept to retune on fresh runs.
-    trip_delay_base: float = 2.0  # Turns added to any trip that has a walk.
-    trip_delay_heat: float = 7.0  # More turns when the route's threat reaches `trip_heat_at`.
+    trip_delay_base: float = 3.0  # Turns added to any trip that has a walk.
+    trip_delay_heat: float = 9.0  # More turns when the route's threat reaches `trip_heat_at`.
     trip_heat_at: float = 30.0  # Threat-map value on the route that counts as hot.
     trip_delay_hostile: float = 0.0  # Per hostile unit near the settler, up to the cap.
     trip_hostile_cap: int = 3

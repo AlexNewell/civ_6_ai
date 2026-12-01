@@ -31,6 +31,9 @@ Slice 2 (the trip model, `expected_trip_turns` in `civ6_ai.movement`):
 
     settler_trips.py [runs folder ...]      (default: ./runs and its archive/*/ folders)
     settler_trips.py --fit [runs folder ...]
+
+    settler_trips.py [runs folder ...]      (default: ./runs and its archive/*/ folders)
+    settler_trips.py --fit [runs folder ...]
 """
 
 import argparse
@@ -43,9 +46,12 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
 
-from civ6_ai.movement import MovementSettings, expected_trip_turns
+from civ6_ai.movement import MovementSettings, expected_trip_turns, straight_line
+from civ6_ai.state.reader import STANDARD_MAP_WIDTH
+from civ6_ai.state.reader import hex_distance as _hex_distance
 
 WALKING = {"walk", "escort_move", "terrain_step"}
+MAP_WIDTH = STANDARD_MAP_WIDTH  # The standard map; x wraps at this width.
 NEAR_HOSTILE = 6  # A hostile this many tiles from the settler counts as "near".
 HEAT_RADIUS = 1  # "Near the route": within this many tiles of a route cell.
 
@@ -53,45 +59,16 @@ HEAT_RADIUS = 1  # "Near the route": within this many tiles of a route cell.
 # ---------------------------------------------------------------- hex geometry
 
 
-def _cube(x: int, y: int) -> tuple[float, float, float]:
-    """Cube coordinates for the game's odd-row offset grid."""
-    q = x - (y - (y & 1)) // 2
-    return (q, -q - y, y)
+def hex_distance(a: tuple[int, int], b: tuple[int, int], map_width: int | None = MAP_WIDTH) -> int:
+    """Tiles between two tiles, the short way round the map seam (the repo's own helper)."""
+    return _hex_distance(a[0], a[1], b[0], b[1], map_width)
 
 
-def _offset(q: float, r: float) -> tuple[int, int]:
-    return (int(q + (r - (int(r) & 1)) // 2), int(r))
-
-
-def _round_cube(c: tuple[float, float, float]) -> tuple[float, float, float]:
-    rx, ry, rz = round(c[0]), round(c[1]), round(c[2])
-    dx, dy, dz = abs(rx - c[0]), abs(ry - c[1]), abs(rz - c[2])
-    if dx > dy and dx > dz:
-        rx = -ry - rz
-    elif dy > dz:
-        ry = -rx - rz
-    else:
-        rz = -rx - ry
-    return (rx, ry, rz)
-
-
-def hex_distance(a: tuple[int, int], b: tuple[int, int]) -> int:
-    ca, cb = _cube(*a), _cube(*b)
-    return int(max(abs(ca[0] - cb[0]), abs(ca[1] - cb[1]), abs(ca[2] - cb[2])))
-
-
-def hex_line(a: tuple[int, int], b: tuple[int, int]) -> list[tuple[int, int]]:
-    """The straight line of tiles from a to b, both included."""
-    n = hex_distance(a, b)
-    ca, cb = _cube(*a), _cube(*b)
-    if n == 0:
-        return [a]
-    out = []
-    for i in range(n + 1):
-        t = i / n
-        c = _round_cube(tuple(ca[k] + (cb[k] - ca[k]) * t + 1e-6 for k in range(3)))
-        out.append(_offset(c[0], c[2]))
-    return out
+def hex_line(
+    a: tuple[int, int], b: tuple[int, int], map_width: int | None = MAP_WIDTH
+) -> list[tuple[int, int]]:
+    """The straight line of tiles from a to b, both included (the repo's own helper)."""
+    return [(x, y) for x, y in straight_line(a[0], a[1], b[0], b[1], map_width)]
 
 
 # ---------------------------------------------------------------- row categories
@@ -151,7 +128,15 @@ def is_walking(category: str) -> bool:
 # ---------------------------------------------------------------- trip reconstruction
 
 
+def _is_retreat(row: dict) -> bool:
+    """A flee, or a hold because fleeing was refused: its `target` is where to retreat to."""
+    return row.get("action") == "flee" or "fleeing to a city" in str(row.get("reason") or "")
+
+
 def _target(row: dict) -> tuple[int, int] | None:
+    """The settlement target of a decision; None for a retreat, whose target is not a plan."""
+    if _is_retreat(row):
+        return None
     t = row.get("target")
     return (int(t[0]), int(t[1])) if t else None
 
@@ -214,6 +199,15 @@ def build_trips(rows: list[dict], run_end: int | None = None) -> list[dict]:
     return trips
 
 
+def _found_site(row: dict) -> tuple[int, int] | None:
+    """Where a found decision founded: the FOUNDED result, else the target, else where it stood.
+    A settler that steps onto an adjacent site and founds logs its old position in x and y."""
+    m = re.match(r"FOUNDED\|(\d+),(\d+)", str(row.get("result") or ""))
+    if m:
+        return (int(m.group(1)), int(m.group(2)))
+    return _target(row) or (row.get("x"), row.get("y"))
+
+
 def _trip(unit: int, seq: list[dict], end: int) -> dict:
     first = seq[0]
     first_turn = first["turn"]
@@ -242,20 +236,34 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
         end_turn = last["turn"] + 1
     elapsed = end_turn - first_turn
     # Targets over the trip; a change after the first is a retarget.
+    # The founding decision can name a new site (founding where it stands, or an adjacent step);
+    # it counts as the last target but not as an elapsed turn.
+    founding = _found_site(terminal) if outcome == "founded" else None
+    plan = [(i, _target(r)) for i, r in enumerate(seq_walk)]
+    if founding is not None:
+        plan.append((len(seq_walk), founding))
     targets = []
-    for r in seq_walk:
-        t = _target(r)
+    for _, t in plan:
         if t is not None and (not targets or targets[-1] != t):
             targets.append(t)
     final_target = targets[-1] if targets else target0
-    final_start = 0
-    for i, r in enumerate(seq_walk):
-        if _target(r) == final_target:
+    # The final stint: the last time the target changed to the final target, so a trip that goes
+    # A, B, A counts the B turns (and the first A turns) as retarget cost.
+    final_start, previous = 0, None
+    for i, t in plan:
+        if t is None:
+            continue
+        if t != previous and t == final_target:
             final_start = i
-            break
+        previous = t
     cats = [row_category(r) for r in seq_walk]
     causes, walk_budget = Counter(), est or 0
     for i, cat in enumerate(cats):
+        # A decision stands for its own turn; turns until the next decision (or the end of the
+        # trip) with no logged decision, such as a settler with no moves left, are their own cause.
+        next_turn = seq_walk[i + 1]["turn"] if i + 1 < len(seq_walk) else end_turn
+        if next_turn - seq_walk[i]["turn"] > 1:
+            causes["no decision logged"] += next_turn - seq_walk[i]["turn"] - 1
         if i < final_start:
             causes["retarget" if is_walking(cat) else cat] += 1
         elif is_walking(cat):
@@ -272,8 +280,10 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
         "first_turn": first_turn,
         "end_turn": end_turn,
         "outcome": outcome,
-        "site": (terminal["x"], terminal["y"]) if outcome == "founded" else None,
+        "site": _found_site(terminal) if outcome == "founded" else None,
         "start": (first.get("x"), first.get("y")),
+        "last_pos": (last.get("x"), last.get("y")),
+        "last_turn": last["turn"],
         "first_target": target0,
         "estimate": est,
         "elapsed": elapsed,
@@ -283,7 +293,9 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
             (r["turn"], r["action"], row_category(r), str(r.get("reason") or "")) for r in seq_walk
         ],
         "causes": dict(causes),
-        "walk_first": bool(first["action"] == "found"),
+        "walk_first": bool(
+            first["action"] == "found" and _found_site(first) == (first.get("x"), first.get("y"))
+        ),
         "path_threat": _path_threat(first, target0),
         "expected_logged": _logged(first, target0, "expected_turns"),
         "heat_logged": _logged(first, target0, "route_heat"),
@@ -329,10 +341,10 @@ def load_heat(path: Path, turns: set[int]) -> dict[int, dict[tuple[int, int], fl
 
 def attach_threat(trips: list[dict], heat_by_turn: dict[int, dict]) -> None:
     for t in trips:
+        heat = heat_by_turn.get(t["first_turn"])
         if t["heat_logged"] is not None:  # The bot logged the route heat it used.
             t["route_threat"] = t["heat_logged"]
-        heat = heat_by_turn.get(t["first_turn"])
-        if heat is not None and t["first_target"] is not None and None not in t["start"]:
+        elif heat is not None and t["first_target"] is not None and None not in t["start"]:
             t["route_threat"], t["route_threat_near"] = route_threat(
                 heat, t["start"], t["first_target"]
             )
@@ -368,13 +380,27 @@ def read_rows(path: Path) -> list[dict]:
 
 
 def classify_lost(trip: dict, log: Path) -> str:
-    """Captured if the bot log says so, else lost (gone without a trace)."""
-    if not log.exists():
+    """Captured only if the bot log has a `military_capture` record for a settler that matches the
+    trip: unit kind UNIT_SETTLER, lost within a turn or two of the trip's last decision, and taken
+    within two tiles of where it was last seen. The record has no unit id, and
+    `military_capture_unknown` is not evidence; otherwise the settler is just lost."""
+    last_pos, last_turn = trip.get("last_pos"), trip.get("last_turn")
+    if not log.exists() or last_pos is None or last_turn is None or None in last_pos:
         return "lost"
-    uid = str(trip["unit_id"])
+    mark = "military_capture "
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-        low = line.lower()
-        if uid in line and ("captur" in low or "killed" in low):
+        _, found, rest = line.partition(mark)
+        if not found:
+            continue
+        try:
+            rec = json.loads(rest)
+            if rec.get("unit") != "UNIT_SETTLER":
+                continue
+            at, lost = rec["from"], rec["lost"]
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+            continue
+        near = hex_distance((at[0], at[1]), (last_pos[0], last_pos[1])) <= 2
+        if last_turn - 1 <= lost <= last_turn + 2 and near:
             return "captured"
     return "lost"
 
@@ -413,7 +439,18 @@ def collect(roots: list[Path]) -> tuple[list[dict], dict]:
             if t["walk_first"]:
                 info["no_walk"] += 1
                 continue
-            key = (save, t["unit_id"], t["first_turn"], t["outcome"], t["site"])
+            # The whole measured trajectory is the identity, so different code versions that
+            # share endpoints stay distinct and only true replays collapse.
+            key = (
+                save,
+                t["unit_id"],
+                t["first_turn"],
+                t["end_turn"],
+                t["outcome"],
+                t["site"],
+                t["estimate"],
+                tuple((turn, action, category) for turn, action, category, _ in t["turns"]),
+            )
             if key in seen:
                 seen[key]["copies"] += 1
                 info["dup"] += 1

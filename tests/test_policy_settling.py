@@ -2818,8 +2818,8 @@ def test_candidates_log_route_heat_and_expected_turns_beside_the_walk():
     by_site, _ = _trip_candidates(False)
     hot, cool = by_site[(14, 10)], by_site[(10, 16)]
     assert (hot.route_heat, cool.route_heat) == (40.0, 0.0)
-    assert hot.expected_turns == hot.turns + 2.0 + 7.0  # base delay plus the hot-route delay
-    assert cool.expected_turns == cool.turns + 2.0
+    assert hot.expected_turns == hot.turns + 3.0 + 9.0  # base delay plus the hot-route delay
+    assert cool.expected_turns == cool.turns + 3.0
     no_map, _ = _trip_candidates(False, heat=False)
     assert no_map[(14, 10)].route_heat == 0.0
 

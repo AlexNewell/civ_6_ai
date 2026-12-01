@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Protocol
 
 from civ6_ai.blockers import action_succeeded, move_succeeded
+from civ6_ai.district_potential import best_placements, loggable, potential_total
 from civ6_ai.movement import (
     Movement,
     MovementSettings,
@@ -48,7 +49,7 @@ from civ6_ai.state import (
     read_units,
 )
 from civ6_ai.state.models import RivalCity, SettleSite
-from civ6_ai.state.reader import STANDARD_MAP_WIDTH, FogCount, hex_distance
+from civ6_ai.state.reader import STANDARD_MAP_WIDTH, FogCount, hex_distance, read_area
 from civ6_ai.terrain import TerrainStore
 
 log = logging.getLogger(__name__)
@@ -138,6 +139,14 @@ class SettlingSettings:
     capital_distance_weight: float = 0.0  # Off per tile the capital is from the ideal distance.
     capital_ideal_distance: int = 6  # Close enough to link and defend, far enough to share little.
     overlap_penalty: float = 0.0  # Off per workable tile (radius 3) an own city already covers.
+    # Issue 433: the best adjacency per district type at the site (`district_potential.py`), the
+    # sum of the `district_potential_top_n` largest types. Logged only: weight 0 until #432's
+    # calibration of the site weights shows what it is worth. Read (one radius-4 map read each)
+    # for a few sites per turn only (`_attach_potential`), to keep calls down.
+    district_potential_weight: float = 0.0
+    district_potential_top_n: int = 3  # A city builds a few of the six; the best three count.
+    district_potential_top_sites: int = 3  # Top this many by net score and by quality are read,
+    district_potential_sites: int = 5  # and at most this many in all (the chosen one is first).
     # Safety.
     threat_radius: int = 3  # A tile this close to a hostile unit is unsafe to stand on.
     # Epic #399: a hostile unit counts as "this close" only if it can walk there (terrain costs,
@@ -445,6 +454,7 @@ def score_site_breakdown(
     settings: SettlingSettings,
     own_cities: Iterable[tuple[int, int]] = (),
     capital: tuple[int, int] | None = None,
+    district_potential: float | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Each component of a site's value as `name: (raw, weighted)`, in a fixed order.
 
@@ -480,6 +490,11 @@ def score_site_breakdown(
         ),
         "overlap": (overlap, -overlap * s.overlap_penalty),
     }
+    if district_potential is not None:  # Absent (not 0) when the site's tiles were not read.
+        parts["district_potential"] = (
+            district_potential,
+            district_potential * s.district_potential_weight,
+        )
     return {name: (float(raw), float(weighted)) for name, (raw, weighted) in parts.items()}
 
 
@@ -513,6 +528,9 @@ class CandidateLog:
     breakdown: dict[str, tuple[float, float]] = field(default_factory=dict)
     # The site-quality score alone: no loyalty, fog or far-city penalty (`site_score` has them).
     quality_score: float = 0.0
+    # Issue 433: per district type `[adjacency, x, y]` (None: no valid tile), or None when the
+    # site's tiles were not read this turn.
+    district_potential: dict | None = None
     # Epic #440: the highest threat-map value on the straight route from the settler, and the
     # walk plus the delay such a route tends to pick up. Logged beside `turns`; the ranking uses
     # them only when `use_expected_trip_turns` is on.
@@ -1067,6 +1085,10 @@ class SettlingPolicy:
     # Shared with production and the expansion log. `run` fills it when it surveys the map.
     expansion: ExpansionState = field(default_factory=ExpansionState)
     _own_cities: list[tuple[int, int, int]] = field(default_factory=list, init=False, repr=False)
+    # Issue 433: site -> its district potential, read this turn (cleared each turn).
+    _potential: dict = field(default_factory=dict, init=False, repr=False)
+    _potential_turn: int = field(default=-1, init=False, repr=False)
+    _player_id: int | None = field(default=None, init=False, repr=False)
     # Settlers that founded a city this turn (so they are no longer on the map), and how many turns
     # in a row each has found no site.
     _founded: set[int] = field(default_factory=set, init=False, repr=False)
@@ -1133,7 +1155,9 @@ class SettlingPolicy:
                 turn = (await game.get_game_overview()).turn
                 self._movement().trips.sweep({u.unit_id for u in units}, turn, "settler")
             return
-        turn = (await game.get_game_overview()).turn
+        overview = await game.get_game_overview()
+        turn = overview.turn
+        self._player_id = getattr(overview, "player_id", None)  # Foreign tiles, issue 433.
         try:
             threats = await read_threats(game)
             exploration = await read_exploration(game)
@@ -1518,6 +1542,65 @@ class SettlingPolicy:
         )
         return robust, share, needs
 
+    async def _attach_potential(
+        self, game: Any, exploration: Exploration, candidates: list[CandidateLog], turn: int
+    ) -> list[CandidateLog]:
+        """Give the sites the decision turns on their district potential (issue 433).
+
+        The sites read are the top `district_potential_top_sites` by final `net_score` (the
+        ranking the decision uses, usable sites first, so the chosen site is always among them)
+        and the top by quality score, at most `district_potential_sites` in all, net-ranked first.
+        Each is read once per turn. Log only (weight 0): a failed or missing read leaves the
+        site without the component.
+        """
+        s = self.settings
+        if not candidates or not hasattr(game, "get_map_area"):
+            return candidates
+        if turn != self._potential_turn:
+            self._potential_turn = turn
+            self._potential = {}
+        by_net = sorted(candidates, key=lambda c: (c.rejected is not None, -c.net_score))
+        by_quality = sorted(candidates, key=lambda c: -c.quality_score)
+        wanted: list[tuple[int, int]] = []
+        for c in (
+            by_net[: s.district_potential_top_sites] + by_quality[: s.district_potential_top_sites]
+        ):
+            if (c.x, c.y) not in wanted and len(wanted) < s.district_potential_sites:
+                wanted.append((c.x, c.y))
+        cities = [c[:2] for c in self._own_cities]
+        capital = self._own_cities[0][:2] if self._own_cities else None
+        sites = {(site.x, site.y): site for site in exploration.settle_sites}
+        out = list(candidates)
+        for i, c in enumerate(candidates):
+            xy = (c.x, c.y)
+            if xy not in wanted or xy not in sites:
+                continue
+            if xy not in self._potential:
+                try:
+                    tiles = await read_area(game, c.x, c.y, SITE_RADIUS + 1)
+                except ConnectionError:
+                    raise
+                except Exception:
+                    log.exception("District potential read failed at %d,%d", c.x, c.y)
+                    self._potential[xy] = None
+                    continue
+                self._potential[xy] = best_placements(
+                    xy, tiles, cities, s.map_width, self._player_id
+                )
+            best = self._potential[xy]
+            if best is None:
+                continue
+            breakdown = score_site_breakdown(
+                sites[xy], s, cities, capital, potential_total(best, s.district_potential_top_n)
+            )
+            out[i] = replace(
+                c,
+                breakdown=breakdown,
+                quality_score=breakdown_total(breakdown),
+                district_potential=loggable(best),
+            )
+        return out
+
     def _candidates(
         self,
         settler: Unit,
@@ -1654,8 +1737,8 @@ class SettlingPolicy:
                     fog_risk,
                     breakdown,
                     breakdown_total(breakdown),
-                    heat,
-                    expected,
+                    route_heat=heat,
+                    expected_turns=expected,
                 )
             )
         found.sort(key=lambda c: (-c.net_score, c.distance, c.x, c.y))
@@ -1704,6 +1787,7 @@ class SettlingPolicy:
             reserved,
             escorted,
         )
+        candidates = await self._attach_potential(game, exploration, candidates, turn)
         usable = [c for c in candidates if c.rejected is None]
         if not escorted:
             # A site refused only because a hostile unit is near it is open to an escorted

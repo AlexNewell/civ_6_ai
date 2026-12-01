@@ -92,6 +92,7 @@ class ExpansionState:
     target_cities: int = TARGET_CITIES  # Set by production from its weights.
     # Why surveyed sites were refused, by reason, so a stall shows its cause in the log line.
     rejected: dict[str, int] = field(default_factory=dict)
+    best_site: tuple[int, int] | None = None  # Where that site is (issue 434: the walk to it).
 
     def sites_ok(self, turn: int) -> bool:
         """False only when a recent survey found no safe site. Unknown counts as ok."""

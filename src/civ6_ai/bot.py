@@ -388,6 +388,7 @@ def build_orchestrator(
         threat_map_handler.terrain, threat_map_handler.map if use_threat_map else None
     )
     secondary.movement = movement
+    production.movement = movement  # The settler plan: walk from a city to the best site.
     settling.movement = movement  # Settler trips, steps, site walks and danger (slice 2).
     military.movement = movement  # Camp approach and every move-to-goal order (slice 3).
     military.settling_fog = lambda: settling._fog  # Allocator scout need (#448), read only.

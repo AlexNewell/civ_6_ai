@@ -30,7 +30,12 @@ def parse_xy(text: str) -> tuple[int, int]:
 
 
 async def report_site(
-    game: Any, x: int, y: int, own_cities: list[tuple[int, int]], map_width: int | None
+    game: Any,
+    x: int,
+    y: int,
+    own_cities: list[tuple[int, int]],
+    map_width: int | None,
+    own_owner: int | None = None,
 ) -> str:
     """The report for one tile. The survey's totals are used when it lists the tile."""
     exploration = await read_exploration(game)
@@ -46,7 +51,8 @@ async def report_site(
     site = enrich_site(base, tiles, map_width)
     capital = own_cities[0] if own_cities else None
     settings = SettlingSettings(map_width=map_width)
-    best = best_placements((x, y), tiles, own_cities, map_width)
+    # Our player id, so foreign-owned tiles are skipped as the bot's settle log skips them.
+    best = best_placements((x, y), tiles, own_cities, map_width, own_owner)
     breakdown = score_site_breakdown(
         site,
         settings,
@@ -72,8 +78,10 @@ async def run(args: argparse.Namespace) -> int:
     try:
         game = GameState(connection)
         cities = [(c.x, c.y) for c in await read_cities(game, args.map_width)]
+        overview = await game.get_game_overview()
+        me = getattr(overview, "player_id", None)
         for xy in args.sites:
-            print(await report_site(game, *xy, cities, args.map_width))
+            print(await report_site(game, *xy, cities, args.map_width, me))
         return 0
     finally:
         await connection.disconnect()

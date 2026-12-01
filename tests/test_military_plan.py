@@ -745,3 +745,86 @@ def test_no_job_of_the_plan_falls_through_to_the_spare_handlers(with_plan, job, 
     run(policy, game)
     assert not game.orders("explore")
     assert not [d for d in decisions(policy, 1) if d.reason.startswith("spare")]
+
+
+# ----- the PR 452 gate regression on cc8671b -----
+
+
+def test_with_a_threat_map_a_city_it_has_no_reading_for_stays_calm():
+    # Live: the head count applied with a map too, put a hostile camp's units six turns off on every
+    # city's pressure and took the mission's third unit home, so no camp fell by T40.
+    from civ6_ai.role_plan import build_state
+    from civ6_ai.threat_map import ThreatMap
+
+    policy = MilitaryPolicy()
+    policy.threat_map = ThreatMap()
+    game = MilitaryGame(
+        [warrior(uid=1, x=10, y=10)], [barbarian(x=13, y=10), barbarian(x=13, y=11)]
+    )
+
+    async def go():
+        return build_state(policy, await _turn(policy, game), {})
+
+    import asyncio
+
+    assert asyncio.run(go()).cities[0].net == 0.0
+
+
+def test_the_campaign_clock_starts_again_after_a_long_idle_spell(with_plan):
+    with_plan({1: ("mission", CAMP_KEY)})
+    game = camp_game([warrior(uid=1, x=11, y=10, **STRONG)], [barbarian(x=15, y=10, cs=5)])
+    policy = policy_with_camp()
+    # Two committed turns long ago, then nothing: they are not part of this campaign.
+    policy._camp_turns[(14, 10), True] = (policy.settings.max_camp_turns, 20 - 12)
+    run(policy, game)
+    assert (14, 10) not in policy._camp_aside
+
+
+def test_an_escort_whose_job_changed_in_the_refresh_does_not_move(with_plan):
+    from test_policy_military import settler
+
+    with_plan({1: ("escort", "settler:8")})
+    game = MilitaryGame([warrior(uid=1, x=10, y=10), settler(uid=8, x=15, y=10)], [])
+    policy = MilitaryPolicy()
+    original = policy._refresh
+
+    async def changed(game_, t):
+        await original(game_, t)
+        policy._role_plan = Plan(t.turn, (Assignment(1, "defend", CITY, 1.0, "", 0.0, False),))
+
+    policy._refresh = changed
+    run(policy, game)
+    assert not [m for m in game.orders("move") if m[2:] == (15, 10)]
+
+
+def test_a_healing_melee_unit_is_no_follow_up(mission_plan):
+    def follow(melee_health, job):
+        policy = MilitaryPolicy(MilitarySettings(map_width=74))
+        game = MilitaryGame(
+            [
+                warrior(uid=1, x=11, y=10, targets=[target(x=12, y=10)]),
+                warrior(uid=3, x=11, y=11, health=melee_health, targets=[target(x=12, y=10)]),
+            ],
+            [barbarian(x=12, y=10)],
+        )
+
+        async def go():
+            t = await _turn(policy, game)
+            policy._role_plan = Plan(
+                t.turn,
+                (
+                    Assignment(1, "mission", CAMP_KEY, 1.0, "", 0.0, False),
+                    Assignment(
+                        3, job, CAMP_KEY if job == "mission" else "heal", 1.0, "", 0.0, False
+                    ),
+                ),
+            )
+            return policy._followup_damage(t, t.mine[0], t.threats[0])
+
+        import asyncio
+
+        return asyncio.run(go())
+
+    assert follow(100, "mission") > 0  # A healthy melee unit beside it adds its blow.
+    assert follow(40, "mission") == 0  # Hurt: it heals, so no follow-up.
+    assert follow(100, "heal") == 0  # The plan sends it to heal.

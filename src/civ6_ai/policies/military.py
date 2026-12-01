@@ -2608,6 +2608,8 @@ class MilitaryPolicy:
         for u in t.mine:
             if u.unit_id == unit.unit_id or not room or not self._available(t, u, "attack"):
                 continue
+            if self._healing(t, u):
+                continue  # It goes to heal this turn: no blow from it.
             if any((tg.x, tg.y) == where for tg in u.targets):
                 total += expected_damage(max(u.combat_strength, u.ranged_strength), guard)
         total += self._reach_followup(t, unit, foe)
@@ -2625,6 +2627,13 @@ class MilitaryPolicy:
     def _record_team(self, t: _Turn, unit: Unit, where: tuple[int, int], why: str) -> None:
         log.debug(
             "unit %s: attack on %s taken with the force behind it: %s", unit.unit_id, where, why
+        )
+
+    def _healing(self, t: _Turn, unit: Unit) -> bool:
+        """The unit heals this turn (hurt by the turn's own estimate, or the plan says heal), so
+        it neither fights nor counts as follow-up."""
+        return self._on_job(unit, ra.HEAL) or (
+            t.hp.get(unit.unit_id, unit.hp) < self.settings.weights.heal_below * unit.max_hp
         )
 
     def _shot_scheduled(self, t: _Turn, unit: Unit, foe: Threat) -> bool:
@@ -2663,7 +2672,7 @@ class MilitaryPolicy:
                 or not self._on_job(u, ra.MISSION)
                 or not self._available(t, u, "attack")
                 or t.calls.get(u.unit_id, 0) + 2 > s.attempts_per_unit
-                or t.hp.get(u.unit_id, u.hp) < s.weights.heal_below * u.max_hp
+                or self._healing(t, u)
                 or any((tg.x, tg.y) == where for tg in u.targets)
                 or not self._shot_scheduled(t, u, foe)
             ):
@@ -3558,7 +3567,9 @@ class MilitaryPolicy:
         ]
         limit = s.max_camp_turns if committed else s.camp_travel_turns
         clock = (where, committed)
-        spent = self._camp_turns.get(clock, (0, t.turn))[0]
+        spent, last = self._camp_turns.get(clock, (0, t.turn))
+        if t.turn - last >= s.camp_idle_turns:
+            spent = 0  # Not advanced on for a long while: a new campaign, the count starts again.
         spent = spent + (0 if healing else 1)
         self._camp_turns[clock] = (spent, t.turn)
         if not committed:
@@ -4543,6 +4554,9 @@ class MilitaryPolicy:
             if found is None or found.job != ra.ESCORT or unit.unit_id in t.acted:
                 continue
             await self._refresh(game, t)
+            found = self._job(unit)  # The refresh may have given the unit another job.
+            if found is None or found.job != ra.ESCORT or unit.unit_id in t.acted:
+                continue
             _, _, sid = found.key.partition(":")
             settler = next((u for u in t.units if not u.is_combat and str(u.unit_id) == sid), None)
             if settler is None or not self._available(t, unit, "move"):

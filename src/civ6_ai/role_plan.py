@@ -172,8 +172,14 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
         ]  # fmt: skip
         if reading is not None:
             net = float(reading.net)
-        else:  # No map reading: the head count of what can reach it, not a calm city.
+        elif policy.threat_map is None:
+            # No threat map at all (`--no-threat-map`): the head count of what can reach the city.
+            # With a map a city it has no reading for is calm, as before: counting every hostile
+            # within six turns took the Warrior off the camp mission (STD_T1_03 live, PR 452
+            # cc8671b, T20: the third unit defended instead of scouting, no camp by T40).
             net = cfg.headcount_net * sum(1 for _, h in near if "SCOUT" not in h.unit_type)
+        else:
+            net = 0.0
         hostiles = tuple(
             HostileIn(float(max(h.combat_strength, h.ranged_strength)), "SCOUT" in h.unit_type)
             for _, h in near

@@ -57,6 +57,7 @@ log = logging.getLogger(__name__)
 HOSTILE_NEAR_SITE = "hostile unit near the site"
 FOG_PENDING = "fog around the site not measured yet"
 BELOW_MIN_SCORE = "below minimum site score"
+SOFT_REJECTIONS = (HOSTILE_NEAR_SITE, FOG_PENDING)  # Pass as the scan moves; see _held_target.
 NEEDS_LOOK = "rival side of the site unexplored (needs a look)"
 # How much further than the middle of an unexplained border its unseen city is placed.
 PHANTOM_PUSH = 2.0
@@ -134,6 +135,13 @@ class SettlingSettings:
     # than `heat_memory_turns` starts afresh.
     heat_smoothing_alpha: float = 0.5
     heat_memory_turns: int = 3
+    # A current target rejected only softly (a hostile unit near the site, fog around it not
+    # measured yet, a threatened route with no escort) is kept, the settler waiting, until the
+    # rejection has lasted this many consecutive turns. Live, PR 444: STD_T1_03's T51 trip took 23
+    # turns and 6 retargets because the hostile-near rejection flickered with each hostile move
+    # and dropped the target at once. A hard rejection (taken, too close, loyalty, failed) still
+    # switches at once.
+    target_reject_turns: int = 3
     # Site score. The weights follow the ones civ6-mcp ranks its list with, minus its hidden terms.
     food_weight: float = 2.0
     production_weight: float = 2.0
@@ -1172,6 +1180,10 @@ class SettlingPolicy:
         default_factory=dict, init=False, repr=False
     )
     # Smoothed route heat by (settler, site): (turn read, value).
+    # Per settler: (target, consecutive turns it was only softly rejected, last turn counted).
+    _soft: dict[int, tuple[tuple[int, int], int, int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _heat: dict[tuple[int, int, int], tuple[int, float]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -1467,6 +1479,7 @@ class SettlingPolicy:
         alive = {u.unit_id for u in units}  # Including units with no moves left this turn.
         self._site_claims = {k: v for k, v in self._site_claims.items() if k in alive}
         self._walk = {k: v for k, v in self._walk.items() if k in alive}
+        self._soft = {k: v for k, v in self._soft.items() if k in alive}
         self._heat = {k: v for k, v in self._heat.items() if k[0] in alive}
         trips = self._movement().trips
         for u in units:
@@ -2077,7 +2090,28 @@ class SettlingPolicy:
             )
             return
         reason = "heading for the best site"
-        target = self._held_target(settler, target, better, candidates, escort, hold_note)
+
+        def can_go(c) -> bool:
+            if not c.path_threat:
+                return True
+            if escort is None:
+                return False
+            return companion is not None or not self._refused_order(
+                settler, c, escort, units, crowded
+            )
+
+        target = self._held_target(
+            settler, target, better, candidates, escort, hold_note, turn, can_go
+        )
+        if target is None:
+            # The current target is only softly rejected: wait, never walk onto it.
+            self._holds[settler.unit_id] = holds + 1
+            record(
+                "hold",
+                f"keeping the target ({hold_note['soft']['reason']}, "
+                f"{hold_note['soft']['turns']} of {s.target_reject_turns} turns)",
+            )
+            return
         if hold_note:
             reason = "keeping the current target, the better site does not clearly beat it"
         self._site_claims[settler.unit_id] = (target.x, target.y)
@@ -2101,34 +2135,60 @@ class SettlingPolicy:
             goal_now = (target.x, target.y)
             self._walk[settler.unit_id] = (goal_now, walked + 1 if goal == goal_now else 1)
 
-    def _held_target(self, settler, top, better, candidates, escort, note: dict):
+    def _held_target(
+        self, settler, top, better, candidates, escort, note: dict, turn=0, can_go=None
+    ):
         """Epic #440 slice 3: the settler's current target if it should keep it over `top`
         (see `keep_current_target`), else `top`. `note` is filled with the evidence when it is
-        kept. The current target counts only if this turn's scan still accepts it (not rejected,
-        not a site that needs an escort the settler lacks)."""
+        kept. `can_go(c)` says whether the settler could set out for `c` now (an escort that can
+        join when the route needs one). A current target with only a soft rejection (a hostile
+        near the site, fog not measured, a threatened route with no escort) is kept for
+        `target_reject_turns` consecutive turns; the settler then waits (`note["soft"]`), it does
+        not walk. A hard rejection drops it at once."""
+        s = self.settings
         goal, walked = self._walk.get(settler.unit_id, (None, 0))
         if goal is None or goal != self._site_claims.get(settler.unit_id):
             return top
-        accepted = {(c.x, c.y) for c in candidates if c.rejected is None}
-        current = next(
-            (
-                c
-                for c in better
-                if (c.x, c.y) == goal
-                and goal in accepted
-                and (not c.path_threat or escort is not None)
-            ),
-            None,
-        )
-        if not keep_current_target(current, top, self.settings, walked):
+        original = next((c for c in candidates if (c.x, c.y) == goal), None)
+        if original is None or original.rejected not in (None, *SOFT_REJECTIONS):
+            self._soft.pop(settler.unit_id, None)
             return top
+        current = next((c for c in better if (c.x, c.y) == goal), None)
+        if can_go is None:
+            can_go = lambda c: not c.path_threat or escort is not None  # noqa: E731
+        if current is not None and can_go(current):
+            self._soft.pop(settler.unit_id, None)
+            if not keep_current_target(current, top, s, walked):
+                return top
+            note.update(
+                current=[current.x, current.y, round(current.net_score, 1)],
+                challenger=[top.x, top.y, round(top.net_score, 1)],
+                margin=round(target_hold_margin(s, walked), 1),
+                walked=walked,
+            )
+            return current
+        # Soft rejection: this turn's reason, counted over consecutive turns.
+        reason = original.rejected or "route threatened and no escort can join"
+        seen_goal, count, last = self._soft.get(settler.unit_id, (None, 0, -1))
+        if seen_goal != goal:
+            count, last = 0, -1
+        if last != turn:
+            count += 1
+        self._soft[settler.unit_id] = (goal, count, turn)
+        if count >= s.target_reject_turns:
+            self._soft.pop(settler.unit_id, None)
+            return top
+        if original.net_score is not None and top.net_score - original.net_score >= (
+            target_hold_margin(s, walked)
+        ):
+            return top  # A clearly better site still wins.
         note.update(
-            current=[current.x, current.y, round(current.net_score, 1)],
+            soft={"reason": reason, "turns": count, "limit": s.target_reject_turns},
+            current=[goal[0], goal[1], round(original.net_score, 1)],
             challenger=[top.x, top.y, round(top.net_score, 1)],
-            margin=round(target_hold_margin(self.settings, walked), 1),
             walked=walked,
         )
-        return current
+        return None
 
     async def _advance(
         self,

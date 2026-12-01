@@ -2885,21 +2885,83 @@ def test_the_first_decision_has_no_current_target_to_hold():
     assert got is top
 
 
-def test_a_target_needing_an_escort_is_not_held_without_one():
-    got, note = _held_with_threat()
-    assert (got.x, got.y) == (9, 9) and not note
+def _soft_run(turns_rejected):
+    """One settler walking to (5, 5); `turns_rejected` lists, per turn, the rejection it reads
+    there (None for clean). Returns what `_held_target` gave each turn (None: wait)."""
+    policy = SettlingPolicy(SettlingSettings())
+    settler = SimpleNamespace(unit_id=7)
+    policy._site_claims[7] = (5, 5)
+    policy._walk[7] = ((5, 5), 2)
+    out = []
+    for turn, rejected in enumerate(turns_rejected):
+        current = _cand(5, 5, 100.0, rejected)
+        top = _cand(9, 9, 101.0)
+        usable = [top] + ([current] if rejected is None else [])
+        got = policy._held_target(
+            settler, top, usable, [top, current], None, note := {}, turn, lambda c: True
+        )
+        out.append((None if got is None else (got.x, got.y), note))
+    return out
 
 
-def _held_with_threat():
+def test_a_soft_rejection_that_flickers_keeps_the_target():
+    from civ6_ai.policies.settling import HOSTILE_NEAR_SITE
+
+    flicker = [HOSTILE_NEAR_SITE, None, HOSTILE_NEAR_SITE, None, HOSTILE_NEAR_SITE]
+    out = _soft_run(flicker)
+    assert all(g in (None, (5, 5)) for g, _ in out)  # never switched to (9, 9)
+    assert out[0][0] is None and out[0][1]["soft"]["turns"] == 1  # waits, logged
+    assert out[2][1]["soft"]["turns"] == 1  # the clean turn reset the count
+
+
+def test_a_soft_rejection_lasting_the_limit_switches():
+    from civ6_ai.policies.settling import HOSTILE_NEAR_SITE
+
+    out = _soft_run([HOSTILE_NEAR_SITE] * 3)
+    assert [g for g, _ in out] == [None, None, (9, 9)]
+    assert out[1][1]["soft"] == {"reason": HOSTILE_NEAR_SITE, "turns": 2, "limit": 3}
+
+
+def test_a_hard_rejection_switches_at_once():
+    out = _soft_run(["likely to flip to a rival (loyalty)"])
+    assert out[0][0] == (9, 9)
+
+
+def test_a_softly_rejected_target_is_waited_on_never_walked_to():
+    from civ6_ai.policies.settling import HOSTILE_NEAR_SITE
+
+    got, note = _soft_run([HOSTILE_NEAR_SITE])[0]
+    assert got is None and note["soft"]["reason"] == HOSTILE_NEAR_SITE
+
+
+def test_a_target_needing_an_escort_is_waited_on_without_one():
     policy = SettlingPolicy(SettlingSettings())
     current, top = _cand(5, 5, 100.0, path_threat=True), _cand(9, 9, 101.0)
     policy._site_claims[7] = (5, 5)
     policy._walk[7] = ((5, 5), 2)
     note: dict = {}
     got = policy._held_target(
-        SimpleNamespace(unit_id=7), top, [top, current], [top, current], None, note
+        SimpleNamespace(unit_id=7), top, [top, current], [top, current], None, note, 1
     )
-    return got, note
+    assert got is None and note["soft"]["turns"] == 1
+
+
+def test_a_held_target_whose_escort_order_was_refused_is_not_restored():
+    policy = SettlingPolicy(SettlingSettings())
+    current, top = _cand(5, 5, 100.0, path_threat=True), _cand(9, 9, 101.0)
+    policy._site_claims[7] = (5, 5)
+    policy._walk[7] = ((5, 5), 2)
+    got = policy._held_target(
+        SimpleNamespace(unit_id=7),
+        top,
+        [top, current],
+        [top, current],
+        object(),
+        {},
+        1,
+        lambda c: not c.path_threat,
+    )
+    assert got is None  # waits rather than repeating the refused order
 
 
 def test_smoothing_damps_a_one_turn_heat_spike():

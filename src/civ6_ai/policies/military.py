@@ -56,6 +56,28 @@ from types import SimpleNamespace
 from typing import Any, Protocol
 
 from civ6_ai.blockers import Blocker, BlockerType, action_succeeded, move_succeeded
+from civ6_ai.camp_mission import (
+    EXPLORER,
+    GARRISON,
+    SPARE,
+    CampMission,
+    CampOption,
+    Draft,
+    Draftee,
+    MissionBook,
+    MissionSettings,
+    Phase,
+    UnitRow,
+    abort_verdict,
+    camp_score,
+    choose_target,
+    commit_verdict,
+    draft_force,
+    next_phase,
+    progressed,
+    reopen_verdict,
+    setback_events,
+)
 from civ6_ai.movement import Movement, MovementSettings, Trip, straight_line
 from civ6_ai.policies.game_data import COMBAT_UNITS
 from civ6_ai.policies.settling import (
@@ -302,25 +324,24 @@ class MilitarySettings:
     retake_gain: float = 4.0
     retake_min_score: float = 1.0
     retake_min_hp_after: float = 0.2
-    max_camp_turns: int = 8  # Turns spent assaulting one camp before it is set aside.
-    camp_travel_turns: int = 20  # Turns a force may take to reach the muster point first.
-    camp_retry_turns: int = 30
     # Issue 279: defenders seen at a camp in this many turns are what the force is sized against
     # (the old slowly decaying peak kept a need of 150 thirty turns after the sighting).
     camp_memory_turns: int = 10
+    camp_retry_turns: int = 30  # A recon target the party could not reach is left alone this long.
     camp_pullback_hp: float = 0.5  # A unit on a camp mission under this health does not attack.
-    camp_loss_limit: int = 3  # Units lost on a camp mission within `camp_loss_window` turns, with
-    camp_loss_window: int = 10  # no hit on the camp's defenders in that time, end the campaign.
-    camp_suspend_turns: int = 25  # How long such a camp is left alone, so defence comes first.
+    # A camp counts as hit this many turns after one of our attacks landed on its defenders, and
+    # a unit lost on a mission is a loss for this long (the abort score's `losses`).
+    camp_loss_window: int = 10
     # Issue 268: a known camp this close to a city is a goal. Production builds the force that
     # clears it when the spare units fall short (Run 20: a camp 5 tiles off for 70 turns, with
     # nothing spare, so never attacked).
     camp_goal_radius: int = 8
-    # Issue 295. A camp this near a city (or nearer) may pull the force off a camp that is farther.
-    camp_urgent_radius: int = 3
     camp_max_build: int = 4  # Units asked of production for one camp at a time.
     camp_build_turns: int = 4  # Turns counted for each unit still to be built, in the ETA.
-    camp_idle_turns: int = 10  # A camp not advanced on for this long starts its count again.
+    # Issue 398: the camp mission's weights (target value, force drafting, commit and abort). The
+    # timers they replace (an 8-turn assault limit, a 20-turn travel limit, a 25-turn suspension
+    # after 3 losses) ended winnable missions in PR 411's live runs.
+    mission: MissionSettings = field(default_factory=MissionSettings)
     city_strike_range: int = 2  # civ6-mcp: "city attack range is 2".
     fallback_tiles: int = (
         2  # Other tiles tried for a unit whose move was refused, before it fortifies.
@@ -906,6 +927,18 @@ class MilitaryGame(GameReads, Protocol):
     async def promote_unit(self, unit_id: int, promotion_type: str) -> str: ...
 
 
+@dataclass(frozen=True)
+class _Facts:
+    """A force against a camp (issue 398): attacks it has, attacks the camp needs, its slowest
+    unit's walk in turns, the share of it a hostile can reach, and the mean walking cost."""
+
+    have: float
+    need: float
+    walk: float
+    risk: float
+    mean_cost: float
+
+
 @dataclass
 class _Turn:
     """Everything known and spent in one turn. A new one is made each run, so none carries over."""
@@ -955,6 +988,8 @@ class _Turn:
     helpers: list[Threat] = field(default_factory=list)
     # Issue 416: the units `_clear_camp` counted into the camp force, and for each other unit of
     # `mine` why not. None until that stage has made its list.
+    # Issue 398: units that hold this turn as part of a camp mission, whose moves are ended.
+    stays: dict[int, Unit] = field(default_factory=dict)
     camp_counted: set[int] | None = None
     camp_left: dict[int, str] = field(default_factory=dict)
 
@@ -983,11 +1018,12 @@ class MilitaryPolicy:
     _strike_refused: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _promotion_refused: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _promotion_asked: dict[int, int] = field(default_factory=dict, init=False, repr=False)
-    # Per camp tile: turns spent advancing on it and the last of them; and when it is set aside to.
-    _camp_turns: dict[tuple[tuple[int, int], bool], tuple[int, int]] = field(
-        default_factory=dict, init=False, repr=False
-    )
-    _camp_aside: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
+    # Issue 398: one mission per camp (phase, force, evidence of progress), kept across turns. It
+    # replaces the per-camp turn counts and set-aside timers.
+    missions: MissionBook = field(default_factory=MissionBook, init=False, repr=False)
+    # The expansion state settling fills (`ExpansionState`), set by the bot's wiring: a camp that
+    # blocks expansion is worth more (issue 398). None: expansion is taken to be open.
+    expansion: Any = field(default=None, repr=False)
     _camps: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _sightings: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _recon: dict[int, tuple[tuple[int, int], int]] = field(
@@ -1826,10 +1862,7 @@ class MilitaryPolicy:
             k: v for k, v in self._promotion_refused.items() if v >= turn and k in by_id
         }
         self._promotion_asked = {k: v for k, v in self._promotion_asked.items() if k in by_id}
-        self._camp_aside = {k: v for k, v in self._camp_aside.items() if v >= turn}
-        # A camp not advanced on for a while is gone or forgotten, so its count starts again.
-        stale = turn - self.settings.camp_idle_turns
-        self._camp_turns = {k: v for k, v in self._camp_turns.items() if v[1] >= stale}
+        self.missions.sweep()  # Closed missions wrote their last line the turn they closed.
 
     def _record(self, decision: MilitaryDecision) -> None:
         self.decisions.append(decision)
@@ -2787,6 +2820,13 @@ class MilitaryPolicy:
     # ----- barbarian camps -----
 
     async def _clear_camp(self, game: MilitaryGame, t: _Turn) -> None:
+        """The camp stage: plan the missions, order the forces, end the moves of the units that
+        wait, and write one `camp_mission` line for each mission (issue 398)."""
+        await self._camp_stage(game, t)
+        await self._end_stays(game, t)
+        self._log_missions(t)
+
+    async def _camp_stage(self, game: MilitaryGame, t: _Turn) -> None:
         s = self.settings
         barbarians = [
             b
@@ -2838,18 +2878,15 @@ class MilitaryPolicy:
         own = set(self._camps)
         if self.threat_map is not None:
             t.map_use["camps_only_in_map"] = len(known - own)
-        self._suspend_failing(t, sorted(known))
         camps = [
             c
             for c in sorted(known)
-            if self._camp_aside.get(c, -1) < t.turn
-            and self._home_distance(t, c) <= s.camp_home_radius
+            if self._home_distance(t, c) <= s.camp_home_radius
+            and not self._still_aborted(t, c, spare)
         ]
         plan = self._plan_camps(t, camps, spare)
         record_camp_force(self, t, first, spare, plan)  # Issue 416: who counted, and why not.
-        if len(spare) < s.camp_min_units or not camps:
-            if plan is not None:
-                self._log_hold(t, "too few units available", plan.target, plan, spare)
+        if not camps:
             return
         where = (
             plan.target
@@ -2861,53 +2898,102 @@ class MilitaryPolicy:
         defenders = self._assume_unseen(
             t, where, self._remember(t, where, self._camp_defenders(t, where))[0]
         )
-        force = [u for u in spare if self._walk_cost(self._pos(t, u), where) <= s.camp_reach]
-        if not camp_force_ok(force, defenders, s.weights, s.camp_min_units, True):
-            self._committed.pop(where, None)
-            self._log_hold(t, "force short of the need", where, plan, spare)
+        ms = s.mission
+        force, draft = self._draft(t, where, spare, defenders)
+        mission = self.missions.open(where, t.turn)
+        if where in self._committed and not mission.committed:
+            mission.move_to(Phase.APPROACH, t.turn, "committed")  # The commit set elsewhere.
+        previous = mission.unit_ids()
+        self._note_force(t, mission, force, draft, previous)
+        full = self._facts(t, where, force, defenders)
+        rallied = [u for u in force if self._rallied(t, u, where)]
+        losses = len(self._losses.get(where, []))
+        hit = t.turn - self._camp_hit.get(where, -999) <= 1
+        got_on = progressed(
+            full.mean_cost, mission.last_cost, len(rallied), mission.last_rallied, len(force),
+            mission.last_units, hit, False,
+        )  # fmt: skip
+        events = setback_events(
+            mission.last_need, full.need, mission.last_losses, losses, mission.last_open,
+            all(r.walk_turns is not None for r in mission.units),
+        )  # fmt: skip
+        mission.setbacks = (0 if got_on else mission.setbacks) + events
+        mission.losses = losses
+        mission.needed, mission.available = full.need, full.have
+        mission.walk_turns = full.walk
+        mission.shortfall = plan.units_wanted if plan is not None and plan.target == where else 0
+        # Waiting is no setback and a gathering force is not called off for a thin margin: only
+        # evidence of getting worse ends a gathering mission, the margin too once it is committed.
+        verdict = abort_verdict(
+            full.have, full.need, full.walk if mission.committed else 0.0, full.risk, losses, ms,
+            mission.setbacks, supplying=not mission.committed,
+        )  # fmt: skip
+        mission.score = verdict.score
+        mission.last_cost, mission.last_rallied = full.mean_cost, len(rallied)
+        mission.last_units, mission.last_need = len(force), full.need
+        mission.last_losses = losses
+        mission.last_open = all(r.walk_turns is not None for r in mission.units)
+        if verdict.go:
+            self._abort(t, mission, verdict, previous)
             return
-        muster = s.camp_muster_radius
+        if not camp_force_ok(force, defenders, s.weights, s.camp_min_units, True):
+            if mission.committed:
+                mission.move_to(Phase.GATHER, t.turn, "regrouping: the force fell short")
+                mission.regrouping = True  # Still the camp the force is on, until it is called off.
+            self._committed.pop(where, None)  # Issue 380: the need outgrew the force; regroup.
+            mission.reason = (
+                f"force short of the need: {full.have:g} attacks of {full.need:g}, "
+                f"{len(force)} units drafted"
+            )
+            few = len(spare) < s.camp_min_units
+            self._log_hold(
+                t, "too few units available" if few else "force short of the need", where, plan,
+                spare,
+            )  # fmt: skip
+            for u in t.mine:  # A unit of the force that was marching stops where it stands.
+                if u.unit_id in previous and u.can_move and u.unit_id not in t.acted:
+                    self._stay(t, u)
+            return
         # Issue 275: the force gathers at the rally ring, out of the camp's reach, and goes in
         # together once what is gathered meets the need. A unit never goes in alone.
-        rallied = [u for u in force if self._rallied(t, u, where)]
-        committed = where in self._committed
-        outgrown = plan is not None and plan.target == where and plan.needed > plan.available
-        if outgrown:
-            self._committed.pop(where, None)  # Issue 380: the need outgrew the force; regroup.
-            committed = False
-        ready = camp_force_ok(rallied, defenders, s.weights, s.camp_min_units, True)
-        if not committed and not outgrown and ready:
-            committed = True
-            self._committed[where] = t.turn
+        muster = s.camp_muster_radius
+        committed = mission.committed
+        in_contact = any(hex_distance(*self._pos(t, u), *where, s.map_width) <= 1 for u in force)
+        ready = camp_force_ok(rallied, defenders, s.weights, s.camp_min_units, True, need=0.0)
+        rally = self._facts(t, where, rallied, defenders)
+        go = commit_verdict(rally.have, rally.need, full.walk, rally.risk, ms)
+        commit_now = not committed and ready and go.go
+        phase = next_phase(
+            mission.phase, camp_gone=False, abort=False, commit=commit_now, in_contact=in_contact
+        )
+        why = go.reason if not committed else mission.reason
+        mission.move_to(phase, t.turn, why)
+        committed = mission.committed
+        if committed:
+            self._committed.setdefault(where, t.turn)
+        else:
+            self._committed.pop(where, None)
+        if commit_now:
+            mission.regrouping = False
             t.map_use["camp_committed"] = 1
+        if not committed:
+            mission.reason = f"waiting to commit: {go.reason}"
         if self.defence is not None and self.defence.camp_plan is not None:
             self.defence.camp_plan = replace(self.defence.camp_plan, committed=committed)
-        # Two limits. The walk to the muster point has its own, longer one (Run 18: a far camp's
-        # force took eight turns to arrive, which used up the assault's limit before anyone was
-        # there, and 4-9 spare units then sat idle for twenty turns). The assault keeps its own.
-        key = (where, committed)
-        limit = s.max_camp_turns if key[1] else s.camp_travel_turns
-        spent = self._camp_turns.get(key, (0, t.turn))[0] + 1
-        self._camp_turns[key] = (spent, t.turn)
         if not committed:
             self._log_hold(t, "gathering at the rally ring", where, plan, spare, rallied)
-        if spent > limit:
-            self._camp_aside[where] = t.turn + s.camp_retry_turns
-            self._camp_turns.pop((where, True), None)
-            self._camp_turns.pop((where, False), None)
-            self._committed.pop(where, None)
-            return
         occupied = any((b.x, b.y) == where for b in t.threats if b.hostile)
         for unit in sorted(force, key=lambda u: u.unit_id):
             self._mission[unit.unit_id] = (where, t.turn)
             if not self._available(t, unit, "move"):
+                self._stay(t, unit)  # No order to give (refused lately): it holds, so it stops.
                 continue
             far = not self._rallied(t, unit, where)
             if not far:
                 self._trip_ring(t, unit)
             adjacent = hex_distance(unit.x, unit.y, *where, s.map_width) <= 1
             if not far and not committed and not (adjacent and not occupied):
-                t.acted.add(unit.unit_id)  # Waiting for the rest; not idle, not spare.
+                self._stay(t, unit)  # Waiting for the rest; not idle, not spare.
                 t.map_use["muster_waits"] = t.map_use.get("muster_waits", 0) + 1
                 self._log(t, unit, "camp", "gathered, waiting for the rest of the force", where)
                 continue
@@ -2919,7 +3005,8 @@ class MilitaryPolicy:
             if adjacent and not occupied:
                 goals = [where]
             elif adjacent:
-                continue  # In reach of the guards: the attack step takes it from here.
+                self._stay(t, unit)  # In reach of the guards: the attack step took its turn.
+                continue
             elif far:
                 kind = "muster"
                 goals = self._muster_goals(t, unit, where)
@@ -3036,7 +3123,7 @@ class MilitaryPolicy:
                     continue
                 choice = "hold"
             if choice == "hold":
-                t.acted.add(unit.unit_id)  # Holds the ground it stands on.
+                self._stay(t, unit)  # Holds the ground it stands on.
                 waiting = gap > 0
                 why = (
                     f"waiting for the force ({len(near)} of {len(force)} near)"
@@ -3089,7 +3176,160 @@ class MilitaryPolicy:
                 result = result or ""
             if unit.unit_id not in t.acted and not out_of_orders:
                 self._refuse(t, unit, "move")
+                self._stay(t, unit)  # Refused: it stays, and a queued path must not move it.
                 self._log(t, unit, "camp", "move refused", where, result=result or "")
+
+    # ----- the camp missions (issue 398) -----
+
+    def _stay(self, t: _Turn, unit: Unit) -> None:
+        """The unit holds this turn as part of a mission: it takes no other order, and its moves
+        are ended after the stage (`_end_stays`), so a path the game queued earlier does not walk
+        it away (issue 429)."""
+        t.acted.add(unit.unit_id)
+        if unit.can_move:
+            t.stays[unit.unit_id] = unit
+
+    async def _end_stays(self, game: MilitaryGame, t: _Turn) -> None:
+        """End the moves of every unit that waits for a mission (`skip_unit`, when the game has
+        it), as settling does for a settler that waits (PR 427)."""
+        skip = getattr(game, "skip_unit", None)
+        if skip is None:
+            return
+        for uid, unit in sorted(t.stays.items()):
+            try:
+                result = await skip(unit.unit_index)
+            except ConnectionError:
+                raise
+            except Exception:
+                log.exception("Ending the moves of waiting unit %s failed", uid)
+                continue
+            for mission in self.missions.live():
+                if uid in mission.unit_ids():
+                    mission.waits.append(uid)
+            log.debug("unit %s waits for its mission, moves ended: %s", uid, result)
+
+    def _log_missions(self, t: _Turn) -> None:
+        """One `camp_mission` line for each mission, every turn (open, aborted or just closed)."""
+        for mission in self.missions.missions.values():
+            log.info(mission.log_line(t.turn))
+
+    def _facts(
+        self, t: _Turn, camp: tuple[int, int], units: list[Unit], defenders: list[Threat]
+    ) -> _Facts:
+        """A force against a camp on the game's own numbers: the attacks it has and the camp needs
+        (`camp_attacks_needed`), its slowest unit's walk in turns by the movement service, the
+        mean walking cost, and the share of its units a hostile (not a camp guard) can reach."""
+        s = self.settings
+        w = s.weights
+        walks = [self._walk_turns(u, camp, self._pos(t, u)) for u in units]
+        costs = [self._walk_cost(self._pos(t, u), camp) for u in units]
+        finite = [c for c in costs if c != float("inf")]
+        hostiles = [
+            b
+            for b in t.threats
+            if b.hostile
+            and (b.x, b.y) not in t.dead
+            and not (
+                b.owner_id == BARBARIAN_ID
+                and hex_distance(b.x, b.y, *camp, s.map_width) <= s.camp_defender_radius
+            )
+        ]
+        reach = self._hostile_reach(t)
+        exposed = 0
+        for u in units:
+            here = self._pos(t, u)
+            for h in hostiles:
+                tiles = reach(h)
+                near = (
+                    here in tiles
+                    if tiles is not None
+                    else hex_distance(*here, h.x, h.y, s.map_width) <= s.camp_step_reach
+                )
+                if near:
+                    exposed += 1
+                    break
+        return _Facts(
+            have=float(len(units) * w.camp_strike_turns),
+            need=float(camp_attacks_needed(units, defenders, w)),
+            walk=float(max(walks, default=0)),
+            risk=exposed / len(units) if units else 0.0,
+            mean_cost=sum(finite) / len(finite) if finite else 0.0,
+        )
+
+    def _note_force(
+        self, t: _Turn, mission: CampMission, force: list[Unit], draft: Draft, previous: set[int]
+    ) -> None:
+        """Record who the force is (each unit's source, health and walk to the camp), and why a
+        unit it held last turn is not in it now (one role per unit: a city's order wins)."""
+        mission.units = []
+        for u in sorted(force, key=lambda u: u.unit_id):
+            d = self._draftee(t, u, mission.camp)
+            mission.units.append(UnitRow(u.unit_id, d.tier, int(u.hp), d.walk_turns))
+        mission.released = dict(draft.left)  # Every candidate left out, with why.
+        mission.waits = []
+        ids = {u.unit_id for u in force}
+        for uid in sorted(previous - ids):
+            if uid in t.roles:
+                mission.released[uid] = f"given the role {t.roles[uid]} this turn"
+            else:
+                mission.released[uid] = draft.left.get(uid, "not free or not healthy this turn")
+
+    def _abort(self, t: _Turn, mission: CampMission, verdict: Any, previous: set[int]) -> None:
+        """Call the mission off: its units are released (those that were marching stop where they
+        stand), its markers go, and it reopens only when the facts improve (`_still_aborted`)."""
+        mission.aborted_at = (mission.available, mission.needed)
+        mission.regrouping = False
+        mission.outcome = "aborted"
+        mission.move_to(Phase.ABORT, t.turn, f"aborted: {verdict.reason}")
+        self._committed.pop(mission.camp, None)
+        for uid in [u for u, m in self._mission.items() if m[0] == mission.camp]:
+            del self._mission[uid]
+        for u in t.mine:
+            if u.unit_id in previous and u.can_move and u.unit_id not in t.acted:
+                self._stay(t, u)
+        mission.units = []
+        log.info(
+            "military_camp_abort %s",
+            json.dumps(
+                {"turn": t.turn, "camp": list(mission.camp), "reason": mission.reason},
+                sort_keys=True,
+            ),
+        )
+
+    def _call_off(self, t: _Turn, camp: tuple[int, int], why: str) -> None:
+        """The force leaves a camp it was on for another target: back to GATHER, its markers go."""
+        self._committed.pop(camp, None)
+        for uid in [u for u, m in self._mission.items() if m[0] == camp]:
+            del self._mission[uid]
+        mission = self.missions.get(camp)
+        if mission is not None:
+            mission.regrouping = False
+            if mission.committed:
+                mission.move_to(Phase.GATHER, t.turn, why)
+
+    def _still_aborted(self, t: _Turn, camp: tuple[int, int], spare: list[Unit]) -> bool:
+        """True while an aborted mission's facts have not improved. It reopens when its abort score
+        has recovered by `reopen_gain` over the floor (more force, a smaller need, fewer losses
+        in the window): the facts changed, not a timer ran out."""
+        mission = self.missions.get(camp)
+        if mission is None or mission.phase is not Phase.ABORT:
+            return False
+        defenders = self._known_defenders(t, camp)
+        force, _ = self._draft(t, camp, spare, defenders)
+        f = self._facts(t, camp, force, defenders)
+        losses = len(self._losses.get(camp, []))
+        verdict = reopen_verdict(f.have, f.need, f.walk, f.risk, losses, self.settings.mission)
+        mission.score = verdict.score
+        if not verdict.go:
+            mission.reason = f"aborted, facts unchanged: {verdict.reason}"
+            return True
+        mission.move_to(Phase.GATHER, t.turn, f"reopened: {verdict.reason}")
+        mission.setbacks = 0
+        mission.last_cost = None
+        mission.last_need = None
+        mission.last_losses = losses
+        mission.outcome = ""
+        return False
 
     def _remember(
         self, t: _Turn, camp: tuple[int, int], defenders: list[Threat]
@@ -3108,30 +3348,6 @@ class MilitaryPolicy:
         strong = max((d.combat_strength for d in group), default=0.0)
         ranged = max((d.ranged_strength for d in group), default=0.0)
         return group, strong, ranged
-
-    def _suspend_failing(self, t: _Turn, camps: Iterable[tuple[int, int]]) -> None:
-        """End a campaign that keeps losing units and never hurts the camp (issue 275).
-
-        `camp_loss_limit` units lost within `camp_loss_window` turns, with none of our attacks
-        hitting the camp's defenders in that time, sets the camp aside for `camp_suspend_turns`.
-        The force goes home and production stops building for it, so defence comes first.
-        """
-        s = self.settings
-        for camp in camps:
-            lost = self._losses.get(camp, [])
-            if len(lost) < s.camp_loss_limit:
-                continue
-            if t.turn - self._camp_hit.get(camp, -999) <= s.camp_loss_window:
-                continue
-            self._camp_aside[camp] = t.turn + s.camp_suspend_turns
-            self._committed.pop(camp, None)
-            self._losses.pop(camp, None)
-            for uid in [u for u, m in self._mission.items() if m[0] == camp]:
-                del self._mission[uid]
-            log.info(
-                "military_camp_suspended %s",
-                json.dumps({"turn": t.turn, "camp": list(camp), "lost": len(lost)}),
-            )
 
     def _camp_defenders(self, t: _Turn, camp: tuple[int, int]) -> list[Threat]:
         """The barbarians in sight within `camp_defender_radius` of the camp."""
@@ -3163,16 +3379,71 @@ class MilitaryPolicy:
         )[1]
         return self._assume_unseen(t, camp, group)
 
+    def _expansion_blocked(self, t: _Turn) -> bool:
+        """A settler is held, or no site is safe (production's `camp_blocks`, without its need for
+        a camp unit). Open when no expansion state is wired."""
+        state = self.expansion
+        if state is None:
+            return False
+        return state.held_settlers > 0 or not state.sites_ok(t.turn)
+
+    def _draftee(self, t: _Turn, unit: Unit, camp: tuple[int, int]) -> Draftee:
+        """A unit as the draft sees it: where it comes from, how far it walks, what it guards."""
+        s = self.settings
+        here = self._pos(t, unit)
+        city = self._city_at(t, unit)
+        if city is None:
+            beside = [c for c in t.cities if hex_distance(c.x, c.y, *here, s.map_width) == 1]
+            city = min(beside, key=lambda c: c.city_id) if beside else None
+        cost = self._walk_cost(here, camp)
+        walk = None if cost == float("inf") else float(self._walk_turns(unit, camp, here))
+        if city is not None:
+            tier = GARRISON
+        elif unit.unit_id in self._explorers:
+            tier = EXPLORER
+        else:
+            tier = SPARE
+        mission = self.missions.get(camp)
+        return Draftee(
+            unit_id=unit.unit_id,
+            tier=tier,
+            walk_turns=walk,
+            city=(city.x, city.y) if city is not None else None,
+            defenders=(t.at_city.get((city.x, city.y), 0) + self._beside(t, city)) if city else 0,
+            city_threatened=self._state_threatened(city) if city is not None else False,
+            on_mission=mission is not None and unit.unit_id in mission.unit_ids(),
+            survey_over=t.turn > s.spare_explore_until,
+        )
+
+    def _draft(
+        self, t: _Turn, camp: tuple[int, int], spare: list[Unit], defenders: list[Threat]
+    ) -> tuple[list[Unit], Draft]:
+        """The camp's force, drawn from the units that exist (issue 398): spare first, then
+        explorers, then garrison units of a city that is not threatened and keeps a defender, and
+        only as many as the need takes. Units are within `camp_reach` of the camp by the walk."""
+        s = self.settings
+        near = [u for u in spare if self._walk_cost(self._pos(t, u), camp) <= s.camp_reach]
+        by_id = {u.unit_id: u for u in near}
+
+        def enough(ids: list[int]) -> bool:
+            return camp_force_ok(
+                [by_id[i] for i in ids], defenders, s.weights, s.camp_min_units, True
+            )
+
+        draft = draft_force([self._draftee(t, u, camp) for u in near], enough, s.mission)
+        return [by_id[i] for i in draft.units], draft
+
     def _plan_camps(
         self, t: _Turn, camps: list[tuple[int, int]], spare: list[Unit]
     ) -> CampPlan | None:
-        """Choose the camp to clear and size its force (issue 268), then log and share the plan.
+        """Choose the camp to clear and size its force (issue 268, 398), then log and share it.
 
         A camp within `camp_goal_radius` of a city is a goal whether or not any unit is spare.
-        Each camp is ranked by what it costs while it stands (nearness to a city, and the
-        barbarians about it) over what it costs to clear (the defenders' strength with a margin,
-        and the walk). The best one gets a force from the spare units, never a city's garrison;
-        what it lacks goes to production as `CampPlan.units_wanted`.
+        Each goal is scored by its value (a Historic Moment, nearness to a city, a closed
+        expansion, the barbarians about it) less its cost (the walk of the drafted force by the
+        movement service, the attacks it needs, the units still to be built). The best one gets a
+        force drawn from the units that exist; what it lacks goes to production as
+        `CampPlan.units_wanted`, which production builds only while the camp blocks expansion.
         """
         s = self.settings
         w = s.weights
@@ -3183,27 +3454,67 @@ class MilitaryPolicy:
             self._plan_target = None
             return None
         barbs = [b for b in t.threats if b.owner_id == BARBARIAN_ID and b.hostile]
-
-        def rank(camp: tuple[int, int]) -> float:
-            near = self._home_distance(t, camp)
-            about = sum(
-                1
-                for b in barbs
-                if hex_distance(b.x, b.y, *camp, s.map_width) <= s.camp_search_radius
+        blocked = self._expansion_blocked(t)
+        options: list[CampOption] = []
+        sized: dict[tuple[int, int], tuple[list[Unit], float, float, int, str, int]] = {}
+        for camp in goals:
+            group = self._known_defenders(t, camp)
+            force, _ = self._draft(t, camp, spare, group)
+            needed, have, wanted, kind = plan_camp_force(force, group, w, s)
+            walks = [self._walk_turns(u, camp, self._pos(t, u)) for u in force]
+            options.append(
+                CampOption(
+                    camp=camp,
+                    home_distance=self._home_distance(t, camp),
+                    blocks_expansion=blocked,
+                    barbarians_about=sum(
+                        1
+                        for b in barbs
+                        if hex_distance(b.x, b.y, *camp, s.map_width) <= s.camp_search_radius
+                    ),
+                    walk_turns=float(max(walks)) if walks else None,
+                    needed=needed,
+                    shortfall=wanted,
+                    goal_radius=s.camp_goal_radius,
+                )
             )
-            ongoing = (s.camp_goal_radius + 1 - near) + 0.5 * about
-            cost = camp_force_needed(self._known_defenders(t, camp), w) + near
-            return ongoing / max(cost, 1.0)
-
-        ranked = sorted(goals, key=lambda c: (-rank(c), self._home_distance(t, c), c))
-        target, why = self._pick_target(t, goals, ranked, rank)
+            sized[camp] = (force, needed, have, wanted, kind, max(walks, default=0))
+        old = self._plan_target
+        on = self.missions.get(old) if old is not None else None
+        held = old is not None and (
+            old in self._committed or (on is not None and (on.committed or on.regrouping))
+        )
+        chosen, why = choose_target(options, s.mission, old, held)
+        assert chosen is not None  # `goals` is not empty.
+        target = chosen.camp
+        if old is not None and target != old:
+            if old not in goals:
+                known = old in self._known_camps()
+                gone = (
+                    "previous camp set aside or out of range" if known else "previous camp is gone"
+                )
+                why = f"{gone}: {why}"
+            elif chosen.home_distance <= s.mission.urgent_radius < self._home_distance(t, old):
+                why = f"another camp now threatens a city: {why}"
+            self._call_off(t, old, f"target switched to {target}")
+            log.info(
+                "military_camp_switch %s",
+                json.dumps(
+                    {
+                        "turn": t.turn,
+                        "from": list(self._plan_target),
+                        "to": list(target),
+                        "reason": why,
+                    },
+                    sort_keys=True,
+                ),
+            )
+        self._plan_target = target
         defenders = self._camp_defenders(t, target)
         group = self._assume_unseen(t, target, self._remember(t, target, defenders)[0])
         strong = max((d.combat_strength for d in group), default=0.0)
         strong_ranged = max((d.ranged_strength for d in group), default=0.0)
-        force = [u for u in spare if self._walk_cost(self._pos(t, u), target) <= s.camp_reach]
-        needed, have, wanted, kind = plan_camp_force(force, group, w, s)
-        walk = max((self._walk_turns(u, target, self._pos(t, u)) for u in force), default=0)
+        force, needed, have, wanted, kind, walk = sized[target]
         plan = CampPlan(
             target=target,
             distance=self._home_distance(t, target),
@@ -3214,10 +3525,10 @@ class MilitaryPolicy:
             units_wanted=wanted,
             wants=kind,
             eta=walk + wanted * s.camp_build_turns,
-            rank=round(rank(target), 3),
+            rank=round(camp_score(chosen, s.mission), 3),
             defender=round(strong, 1),
             defender_ranged=round(strong_ranged, 1),
-            committed=target in self._committed,
+            committed=self.missions.committed(target),
         )
         if self.defence is not None:
             self.defence.camp_plan = plan
@@ -3228,79 +3539,16 @@ class MilitaryPolicy:
                     "turn": t.turn,
                     "camps": len(goals),
                     "chosen_by": why,
-                    "ranks": {f"{c[0]},{c[1]}": round(rank(c), 3) for c in ranked},
+                    "ranks": {
+                        f"{o.camp[0]},{o.camp[1]}": round(camp_score(o, s.mission), 3)
+                        for o in sorted(options, key=lambda o: -camp_score(o, s.mission))
+                    },
                     **asdict(plan),
                 },
                 sort_keys=True,
             ),
         )
         return plan
-
-    def _pick_target(
-        self,
-        t: _Turn,
-        goals: list[tuple[int, int]],
-        ranked: list[tuple[int, int]],
-        rank: Any,
-    ) -> tuple[tuple[int, int], str]:
-        """The camp to clear: the one the force is on until it is gone, set aside or out of
-        range, or until another camp is a threat to a city while this one is not (issue 295).
-        Only the first call of a turn can change it; the rank picks while no force is on a camp."""
-        s = self.settings
-        best = ranked[0]
-        old = self._plan_target
-        if old is None:
-            self._plan_target = best
-            return best, "rank"
-        urgent = [
-            c for c in ranked if c != old and self._home_distance(t, c) <= s.camp_urgent_radius
-        ]
-        threatened = old in goals and self._home_distance(t, old) <= s.camp_urgent_radius
-        if old == best and (threatened or not urgent):
-            return best, "rank"
-        ranks = {f"{c[0]},{c[1]}": round(rank(c), 3) for c in ranked}
-        # A camp at a city is kept while it is being reinforced, whether or not the force is on it.
-        on_it = old in goals and (
-            threatened
-            or old in self._committed
-            or any(
-                m[0] == old and t.turn - m[1] <= s.camp_mission_turns
-                for m in self._mission.values()
-            )
-        )
-        if old not in goals:
-            known = old in self._known_camps()
-            reason = "previous camp set aside or out of range" if known else "previous camp is gone"
-        elif not on_it:
-            if old == best:
-                return best, "rank"
-            reason = "no force on the previous camp, rank decides"
-        elif not threatened and urgent:
-            best, reason = urgent[0], "another camp now threatens a city"
-            self._committed.pop(old, None)  # The force is called off the far camp.
-            self._camp_turns.pop((old, True), None)  # Its campaign clock starts over.
-            self._camp_turns.pop((old, False), None)
-            for uid in [u for u, m in self._mission.items() if m[0] == old]:
-                del self._mission[uid]
-        else:
-            return old, "kept: force is on it"
-        if best == old:
-            return best, "rank"
-        log.info(
-            "military_camp_switch %s",
-            json.dumps(
-                {
-                    "turn": t.turn,
-                    "from": list(old),
-                    "to": list(best),
-                    "reason": reason,
-                    "ranks": ranks,
-                },
-                sort_keys=True,
-            ),
-        )
-        self._plan_target = best
-        return best, reason
 
     def _note_sightings(self, t: _Turn) -> None:
         """Where barbarian land units were seen, the trail back to their camp."""
@@ -3506,6 +3754,8 @@ class MilitaryPolicy:
             kept.pop(camp, None)  # A camp that is gone leaves nothing to remember.
         for uid in [u for u, m in self._mission.items() if m[0] == camp]:
             del self._mission[uid]  # Released: the units are free for the next order.
+        if t is not None:
+            self.missions.close(camp, t.turn, "cleared" if ours else "by_other", "camp is gone")
         if camp in self._gone_noted:
             return
         self._gone_noted.add(camp)

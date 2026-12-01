@@ -1,0 +1,498 @@
+"""Issue 398: the camp mission. One mission per camp, a force drafted from units that exist."""
+
+import dataclasses
+import json
+import logging
+
+import pytest
+
+from civ6_ai.camp_mission import (
+    EXPLORER,
+    GARRISON,
+    SPARE,
+    CampMission,
+    CampOption,
+    Draftee,
+    MissionBook,
+    MissionSettings,
+    Phase,
+    abort_verdict,
+    camp_score,
+    choose_muster,
+    choose_target,
+    commit_verdict,
+    draft_cost,
+    draft_force,
+    margin,
+    muster_score,
+    next_phase,
+    progressed,
+    reopen_verdict,
+    setback_events,
+)
+from civ6_ai.policies import military as military_module
+from civ6_ai.policies.military import MilitaryPolicy, MilitarySettings
+from test_policy_military import (
+    STRONG,
+    MilitaryGame,
+    camp_force_at,
+    camp_game,
+    man_at_arms,
+    run,
+    warrior,
+)
+
+S = MissionSettings()
+
+
+def option(camp=(55, 7), home=5, blocks=False, barbs=0, walk=3.0, needed=10.0, short=0):
+    return CampOption(camp, home, blocks, barbs, walk, needed, short)
+
+
+def draftee(uid, tier=SPARE, walk=2.0, city=None, defenders=0, threatened=False, mission=False):
+    return Draftee(uid, tier, walk, city, defenders, threatened, mission)
+
+
+# ----- target choice -----
+
+
+def test_a_nearer_camp_with_the_same_force_is_the_better_target():
+    near, far = option((53, 9), home=3), option((60, 7), home=10)
+    best, why = choose_target([far, near], S)
+    assert best.camp == near.camp and "best score" in why
+
+
+def test_a_blocked_expansion_makes_a_camp_worth_more():
+    free, blocked = option(), option(blocks=True)
+    assert camp_score(blocked, S) - camp_score(free, S) == pytest.approx(S.blocks_value)
+
+
+def test_the_walk_and_the_force_needed_cost_against_the_value():
+    near_far_walk = option((53, 9), home=4, walk=12.0, needed=10.0)
+    far_short_walk = option((56, 9), home=6, walk=2.0, needed=10.0)
+    best, _ = choose_target([near_far_walk, far_short_walk], S)
+    assert (
+        best.camp == far_short_walk.camp
+    )  # Twelve turns of walking outweigh two tiles of nearness.
+    heavy = option((53, 9), home=4, walk=3.0, needed=30.0, short=3)
+    light = option((56, 9), home=6, walk=3.0, needed=6.0)
+    assert choose_target([heavy, light], S)[0].camp == light.camp
+
+
+def test_a_camp_no_drafted_unit_can_walk_to_costs_the_unreachable_price():
+    cut_off = option(walk=None)
+    assert camp_score(option(walk=3.0), S) - camp_score(cut_off, S) > 0
+
+
+def test_the_committed_camp_is_kept_against_a_better_one():
+    a, b = option((55, 7), home=6), option((53, 9), home=4)
+    assert choose_target([a, b], S)[0].camp == b.camp
+    best, _ = choose_target([a, b], S, current=a.camp, committed=True)
+    assert best.camp == a.camp  # The stick outweighs the better score.
+
+
+def test_the_target_is_kept_while_the_best_is_within_the_margin_without_a_commit():
+    a, b = option((55, 7), home=6, needed=10.0), option((53, 9), home=6, needed=8.0)
+    assert 0 < camp_score(b, S) - camp_score(a, S) < S.keep_margin
+    best, why = choose_target([a, b], S, current=a.camp)
+    assert best.camp == a.camp and "kept" in why
+    far = option((60, 7), home=6, needed=1.0, walk=0.0)
+    assert choose_target([a, far], S, current=a.camp)[0].camp == far.camp  # Far better: it moves.
+
+
+def test_an_urgent_camp_outbids_a_committed_force_on_a_far_one_only():
+    far, urgent = option((58, 7), home=7), option((52, 8), home=2, needed=30.0)
+    best, _ = choose_target([far, urgent], S, current=far.camp, committed=True)
+    assert best.camp == urgent.camp
+    best, _ = choose_target([far, urgent], S)
+    assert best.camp == urgent.camp  # With no force on a camp, the ranking alone decides.
+    also_urgent = option((52, 9), home=3)
+    best, _ = choose_target([also_urgent, urgent], S, current=also_urgent.camp, committed=True)
+    assert best.camp == also_urgent.camp  # A force on a camp at a city is not pulled off it.
+
+
+def test_no_camp_gives_no_target():
+    assert choose_target([], S) == (None, "no camp in reach")
+
+
+# ----- drafting the force -----
+
+
+def all_enough(n):
+    return lambda ids: len(ids) >= n
+
+
+def test_spare_units_are_drafted_before_garrison_units():
+    pool = [
+        draftee(1, GARRISON, walk=1.0, city=(10, 10), defenders=3),
+        draftee(2, SPARE, walk=5.0),
+        draftee(3, SPARE, walk=6.0),
+    ]
+    draft = draft_force(pool, all_enough(2), S)
+    assert draft.units == (2, 3) and draft.enough
+    assert draft.left[1] == "not needed"  # The garrison unit was nearer and still not taken.
+
+
+def test_garrison_units_fill_what_spare_units_cannot():
+    pool = [
+        draftee(1, SPARE),
+        draftee(2, GARRISON, city=(10, 10), defenders=3),
+        draftee(3, GARRISON, city=(10, 10), defenders=3),
+    ]
+    draft = draft_force(pool, all_enough(3), S)
+    assert set(draft.units) == {1, 2, 3} and draft.enough  # The city keeps one of its three.
+
+
+def test_a_city_never_loses_its_last_defender():
+    pool = [
+        draftee(1, SPARE),
+        draftee(2, GARRISON, city=(10, 10), defenders=1),
+        draftee(3, GARRISON, city=(20, 10), defenders=2),
+        draftee(4, GARRISON, city=(20, 10), defenders=2),
+    ]
+    draft = draft_force(pool, all_enough(4), S)
+    assert 2 not in draft.units and draft.left[2] == "last defender of its city"
+    assert len([u for u in draft.units if u in (3, 4)]) == 1  # One of the pair, never both.
+    assert not draft.enough
+
+
+def test_a_threatened_city_keeps_its_units():
+    pool = [draftee(1, SPARE), draftee(2, GARRISON, city=(10, 10), defenders=4, threatened=True)]
+    draft = draft_force(pool, all_enough(2), S)
+    assert draft.units == (1,) and draft.left[2] == "its city is threatened"
+
+
+def test_the_rule_is_a_cost_so_a_tuning_can_lower_it():
+    pool = [draftee(1, SPARE), draftee(2, GARRISON, city=(10, 10), defenders=1)]
+    loose = dataclasses.replace(S, last_defender_cost=0.0, draft_ceiling=99.0)
+    assert set(draft_force(pool, all_enough(2), loose).units) == {1, 2}
+
+
+def test_explorers_cost_while_the_survey_lasts_and_are_spare_after_it():
+    surveying = draftee(1, EXPLORER)
+    done = dataclasses.replace(surveying, survey_over=True)
+    on = dataclasses.replace(surveying, survey_over=False)
+    assert draft_cost(on, S) - draft_cost(done, S) == pytest.approx(S.explorer_cost)
+    pool = [dataclasses.replace(draftee(1, EXPLORER), survey_over=False), draftee(2, SPARE)]
+    assert draft_force(pool, all_enough(1), S).units == (2,)
+
+
+def test_the_draft_stops_once_the_need_is_met_and_keeps_the_mission_units():
+    pool = [draftee(i, SPARE, walk=3.0) for i in (1, 2, 3)] + [
+        draftee(9, SPARE, walk=3.0, mission=True)
+    ]
+    assert draft_force(pool, all_enough(2), S).units == (9, 1)  # The mission's own unit first.
+
+
+def test_a_unit_with_no_walk_to_the_camp_is_not_drafted():
+    pool = [draftee(1, SPARE, walk=None), draftee(2, SPARE)]
+    draft = draft_force(pool, all_enough(1), S)
+    assert draft.units == (2,) and draft.left[1] == "no walk to the camp"
+
+
+# ----- phases, verdicts -----
+
+
+def phase(p, gone=False, abort=False, commit=False, contact=False):
+    return next_phase(p, camp_gone=gone, abort=abort, commit=commit, in_contact=contact)
+
+
+def test_phases_move_gather_approach_assault_done():
+    assert phase(Phase.GATHER) is Phase.GATHER
+    assert phase(Phase.GATHER, commit=True) is Phase.APPROACH
+    assert phase(Phase.GATHER, commit=True, contact=True) is Phase.ASSAULT
+    assert phase(Phase.APPROACH) is Phase.APPROACH
+    assert phase(Phase.APPROACH, contact=True) is Phase.ASSAULT
+    assert phase(Phase.ASSAULT) is Phase.ASSAULT  # A quiet turn does not undo the assault.
+    assert phase(Phase.ASSAULT, gone=True) is Phase.DONE
+
+
+def test_an_abort_verdict_calls_off_any_open_phase_and_a_closed_one_stays_closed():
+    for p in (Phase.GATHER, Phase.APPROACH, Phase.ASSAULT):
+        assert phase(p, abort=True) is Phase.ABORT
+    assert phase(Phase.ABORT, commit=True) is Phase.ABORT
+    assert phase(Phase.DONE, abort=True) is Phase.DONE
+
+
+def test_commit_weighs_the_margin_against_the_walk_and_the_risk():
+    assert commit_verdict(12, 9, 2, 0.0, S).go  # Over the need, a short walk.
+    assert not commit_verdict(9, 9, 2, 1.0, S).go  # Just enough, every unit in reach of hostiles.
+    assert not commit_verdict(5, 9, 6, 0.0, S).go  # Short, and far.
+    assert commit_verdict(9, 9, 3, 0.0, S).go  # Just enough still goes at a walk of three.
+    assert commit_verdict(0, 0, 5, 0.0, S).go  # An empty camp has a full margin.
+
+
+def test_abort_needs_evidence_of_getting_worse_not_just_waiting():
+    waiting = abort_verdict(6, 10, 4, 0.0, 0, S, setbacks=0, supplying=True)
+    assert not waiting.go  # A short force still gathering is not called off.
+    worse = abort_verdict(6, 10, 4, 0.0, 2, S, setbacks=4, supplying=True)
+    assert worse.go
+    committed = abort_verdict(3, 12, 4, 0.5, 1, S, setbacks=0, supplying=False)
+    assert committed.go  # Committed and far short of the need: called off by the margin.
+
+
+def test_an_aborted_mission_reopens_when_the_facts_improve_not_when_time_passes():
+    then = abort_verdict(3, 12, 4, 0.5, 1, S)
+    assert then.go
+    assert not reopen_verdict(3, 12, 4, 0.5, 1, S).go  # The same facts reopen nothing.
+    assert reopen_verdict(18, 12, 4, 0.0, 1, S).go  # More force does.
+    assert reopen_verdict(3, 4, 2, 0.0, 0, S).go  # A smaller need and no losses do.
+
+
+def test_progress_and_setback_evidence():
+    assert progressed(3.0, 5.0, 1, 1, 2, 2, False, False)  # The walk fell.
+    assert not progressed(5.0, 5.0, 1, 1, 2, 2, False, False)
+    assert progressed(5.0, 5.0, 2, 1, 2, 2, False, False)  # A unit rallied.
+    assert progressed(5.0, 5.0, 1, 1, 2, 2, True, False)  # A hit landed.
+    assert setback_events(8, 12, 0, 0, True, True) == 1  # The need rose.
+    assert setback_events(8, 8, 0, 2, True, True) == 2  # Two units lost.
+    assert setback_events(8, 8, 0, 0, True, False) == 1  # A way closed.
+    assert setback_events(None, 8, 0, 0, True, True) == 0
+
+
+def test_margin_is_a_share_of_the_need():
+    assert margin(12, 8) == pytest.approx(0.5) and margin(0, 0) == 1.0
+
+
+def test_the_muster_tile_is_kept_while_it_scores_within_the_margin():
+    scores = {(1, 1): muster_score([2.0, 3.0], 3.0, 0, S), (2, 2): muster_score([2.0], 3.0, 0, S)}
+    best = min(scores, key=scores.get)
+    assert choose_muster(scores, None, S.muster_keep_margin) == best
+    other = next(p for p in scores if p != best)
+    assert choose_muster(scores, other, 10.0) == other
+
+
+def test_the_book_opens_one_mission_per_camp_and_drops_the_closed_ones():
+    book = MissionBook()
+    a = book.open((55, 7), 10)
+    assert book.open((55, 7), 11) is a and len(book.live()) == 1
+    a.move_to(Phase.APPROACH, 12)
+    assert book.committed((55, 7))
+    book.close((55, 7), 15, "cleared")
+    assert book.get((55, 7)).phase is Phase.DONE and not book.live()
+    book.sweep()
+    assert book.get((55, 7)) is None
+
+
+def test_the_log_row_names_camp_phase_units_strength_and_reason():
+    mission = CampMission((55, 7), Phase.GATHER, since=3, born=3, needed=9.0, available=6.0)
+    mission.reason = "force short of the need"
+    row = mission.as_row(5)
+    assert row["camp"] == [55, 7] and row["phase"] == "gather" and row["phase_turns"] == 2
+    assert row["needed"] == 9.0 and row["available"] == 6.0 and row["reason"].startswith("force")
+    assert mission.log_line(5).startswith("camp_mission {")
+
+
+# ----- the policy: one mission, its force, its log line, its waits -----
+
+
+def mission_lines(caplog):
+    return [
+        json.loads(r.message.split(" ", 1)[1])
+        for r in caplog.records
+        if r.message.startswith("camp_mission ")
+    ]
+
+
+def run_logged(policy, game, caplog):
+    with caplog.at_level(logging.INFO, logger=military_module.log.name):
+        run(policy, game)
+    return mission_lines(caplog)
+
+
+def test_units_that_wait_for_the_force_have_their_moves_ended(caplog):
+    game = camp_game(camp_force_at(11, 5), [])
+    policy = MilitaryPolicy()
+    policy._camp_memory[(14, 10)] = [(20, (man_at_arms(24),))]
+    rows = run_logged(policy, game, caplog)
+    skipped = {a[1] for a in game.orders("skip")}
+    assert skipped == {1, 2}  # The two gathered wait; the third walks to the ring.
+    assert 3 not in skipped
+    assert rows[-1]["waits"] == [1, 2]
+
+
+def test_a_unit_whose_move_is_refused_stays_and_has_its_moves_ended():
+    units = [
+        warrior(uid=1, x=11, y=10, **STRONG),
+        warrior(uid=2, x=11, y=11, **STRONG),
+        warrior(uid=4),
+    ]
+    game = camp_game(units, [])
+    game.raises["move"] = RuntimeError("path blocked")  # Every move order fails.
+    policy = MilitaryPolicy()
+    policy._committed[(14, 10)] = 20
+    run(policy, game)
+    assert {a[1] for a in game.orders("skip")} >= {1, 2}
+
+
+def test_a_game_without_skip_unit_is_left_alone():
+    game = camp_game(camp_force_at(11, 5), [])
+    game.skip_unit = None  # An older client: nothing to call.
+    policy = MilitaryPolicy()
+    policy._camp_memory[(14, 10)] = [(20, (man_at_arms(24),))]
+    run(policy, game)  # No error.
+
+
+def test_one_camp_mission_line_a_turn_with_the_force_the_strength_and_the_reason(caplog):
+    game = camp_game(camp_force_at(11, 5), [])
+    policy = MilitaryPolicy()
+    policy._camp_memory[(14, 10)] = [(20, (man_at_arms(24),))]
+    rows = run_logged(policy, game, caplog)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["camp"] == [14, 10] and row["phase"] == "gather"
+    assert [u["id"] for u in row["units"]] == [1, 2, 3]
+    assert {u["role"] for u in row["units"]} <= {"spare", "garrison"}
+    assert row["units"][2]["role"] == "spare"  # The far one is nobody's garrison.
+    assert all(u["hp"] > 0 and u["walk"] is not None for u in row["units"])
+    assert row["needed"] > 0 and row["available"] == 9.0
+    assert "waiting to commit" in row["reason"]
+    with caplog.at_level(logging.INFO, logger=military_module.log.name):
+        run(policy, game)
+    assert len(mission_lines(caplog)) == 2  # One more for the next turn, still one a turn.
+
+
+def city_pair(extra):
+    """The city at (10, 10) with its garrison (uid 4) and what `extra` adds, a camp at (14, 10).
+    The game keeps one military unit to a tile, so a city's second defender stands beside it."""
+    return camp_game([warrior(uid=4), *extra], [])
+
+
+def test_the_force_comes_from_spare_units_before_a_second_garrison_unit(caplog):
+    units = [
+        warrior(uid=1, x=11, y=12, **STRONG),
+        warrior(uid=2, x=12, y=12, **STRONG),
+        warrior(uid=5, x=10, y=9, **STRONG),  # Beside the city: its second defender.
+    ]
+    game = city_pair(units)
+    rows = run_logged(MilitaryPolicy(), game, caplog)
+    ids = {u["id"]: u["role"] for u in rows[-1]["units"]}
+    assert ids == {1: "spare", 2: "spare"}
+    assert rows[-1]["left"]["5"] == "not needed"
+
+
+def test_a_garrison_unit_joins_when_spare_units_are_too_few(caplog):
+    units = [
+        warrior(uid=1, x=11, y=12, **STRONG),
+        warrior(uid=5, x=10, y=9, **STRONG),  # Beside the city: its second defender.
+    ]
+    game = city_pair(units)
+    rows = run_logged(MilitaryPolicy(), game, caplog)
+    ids = {u["id"]: u["role"] for u in rows[-1]["units"]}
+    assert ids == {1: "spare", 5: "garrison"}  # Uid 4 stays inside: the city keeps a defender.
+
+
+def test_the_last_defender_of_a_city_is_never_in_the_force(caplog):
+    # Uid 5 is the only unit the city has (beside it, none inside): it stays, so one spare unit
+    # is a force of one and nothing is sent.
+    game = camp_game(
+        [warrior(uid=1, x=11, y=12, **STRONG), warrior(uid=5, x=10, y=9, **STRONG)], []
+    )
+    rows = run_logged(MilitaryPolicy(), game, caplog)
+    assert [u["id"] for u in rows[-1]["units"]] == [1]
+    assert rows[-1]["left"]["5"] == "last defender of its city"
+    assert "force short" in rows[-1]["reason"] or "few units" in rows[-1]["reason"]
+    assert not game.orders("move")  # One unit never goes in alone.
+
+
+def test_an_empty_force_is_a_mission_that_waits_it_is_not_called_off(caplog):
+    game = city_pair([])
+    policy = MilitaryPolicy()
+    for _ in range(5):
+        rows = run_logged(policy, game, caplog)
+    assert rows[-1]["phase"] == "gather" and rows[-1]["units"] == []
+    assert policy.missions.get((14, 10)).phase is Phase.GATHER
+
+
+def committed_game():
+    units = [
+        warrior(uid=1, x=11, y=10, **STRONG),
+        warrior(uid=2, x=11, y=11, **STRONG),
+        warrior(uid=3, x=11, y=12, **STRONG),
+        warrior(uid=4),  # The garrison.
+    ]
+    game = camp_game(units, [])
+    policy = MilitaryPolicy()
+    policy._committed[(14, 10)] = 19
+    for uid in (1, 2, 3):
+        policy._mission[uid] = ((14, 10), 19)
+    return game, policy
+
+
+def test_losses_with_no_progress_abort_a_committed_mission_and_free_its_units(caplog):
+    game, policy = committed_game()
+    run(policy, game)  # The force marches: the mission holds its three units.
+    game.actions.clear()
+    policy._losses[(14, 10)] = [18, 18, 19, 19]  # Four units lost on this camp lately.
+    rows = run_logged(policy, game, caplog)
+    assert rows[-1]["phase"] == "abort" and rows[-1]["outcome"] == "aborted"
+    assert "aborted" in rows[-1]["reason"] and "4 lost" in rows[-1]["reason"]
+    assert (14, 10) not in policy._committed
+    assert not any(m[0] == (14, 10) for m in policy._mission.values())
+    assert not game.orders("move")  # Called off before any order.
+    assert {a[1] for a in game.orders("skip")} == {2, 3}  # The units that marched stop.
+    assert any(r.message.startswith("military_camp_abort") for r in caplog.records)
+
+
+def test_an_aborted_mission_reopens_when_the_losses_leave_the_window(caplog):
+    game, policy = committed_game()
+    run(policy, game)
+    policy._losses[(14, 10)] = [18, 18, 19, 19]
+    run_logged(policy, game, caplog)
+    assert policy.missions.get((14, 10)).phase is Phase.ABORT
+    game.data["overview"] = dataclasses_overview(turn=21)  # The same facts a turn later.
+    run(policy, game)
+    assert policy.missions.get((14, 10)).phase is Phase.ABORT
+    policy._losses.clear()  # The losses aged out of the window: fewer losses than at the call-off.
+    game.data["overview"] = dataclasses_overview(turn=22)
+    run(policy, game)
+    assert policy.missions.get((14, 10)).phase is not Phase.ABORT
+
+
+def dataclasses_overview(turn):
+    from fixtures.civ_state import overview
+
+    return overview(turn=turn, num_cities=1)
+
+
+def test_the_gathered_force_commits_and_the_phase_moves_to_approach(caplog):
+    game = camp_game(camp_force_at(11, 11), [])
+    policy = MilitaryPolicy()
+    policy._camp_memory[(14, 10)] = [(20, (man_at_arms(24),))]
+    rows = run_logged(policy, game, caplog)
+    assert rows[-1]["phase"] == "approach" and (14, 10) in policy._committed
+    assert "margin" in rows[-1]["reason"]
+
+
+def test_a_camp_that_is_gone_closes_its_mission(caplog):
+    game = camp_game(camp_force_at(11, 11), [])
+    policy = MilitaryPolicy()
+    policy._camp_memory[(14, 10)] = [(20, (man_at_arms(24),))]
+    run_logged(policy, game, caplog)
+    mission = policy.missions.get((14, 10))
+    assert mission.phase is Phase.APPROACH
+    t = type("T", (), {"turn": 21, "mine": [], "cities": ()})()
+    policy._note_gone((14, 10), t)  # Seen gone, and none of our units stands on it.
+    assert mission.phase is Phase.DONE and mission.outcome == "by_other"
+    assert (14, 10) not in policy._committed
+
+
+def test_a_blocked_expansion_is_read_from_the_expansion_state():
+    from civ6_ai.policies.expansion import ExpansionState
+
+    policy = MilitaryPolicy()
+    t = type("T", (), {"turn": 50})()
+    assert not policy._expansion_blocked(t)  # No state wired: open.
+    policy.expansion = ExpansionState(survey_turn=48, safe_sites=0)
+    assert policy._expansion_blocked(t)
+    policy.expansion = ExpansionState(survey_turn=48, safe_sites=2, held_settlers=1)
+    assert policy._expansion_blocked(t)
+    policy.expansion = ExpansionState(survey_turn=48, safe_sites=2)
+    assert not policy._expansion_blocked(t)
+
+
+def test_the_mission_weights_are_settings_a_tuning_can_change():
+    tuned = MilitarySettings(mission=MissionSettings(commit_floor=-9.0))
+    assert tuned.mission.commit_floor == -9.0
+    assert MilitaryPolicy(tuned).settings.mission.margin_weight == S.margin_weight
+    assert MilitaryGame  # The shared fake game stays importable for the policy tests above.

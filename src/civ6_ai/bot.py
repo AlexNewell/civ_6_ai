@@ -372,7 +372,7 @@ def build_orchestrator(
     government = GovernmentPolicy()  # One instance, so handler and blockers share its bounds.
     secondary = SecondaryPolicy()
     production.trade_blocked = secondary.trade_blocked  # No Trader while no route is safe (269).
-    military = MilitaryPolicy(defence=defence)
+    military = MilitaryPolicy(defence=defence, expansion=expansion)  # A camp that blocks it (398).
     settling = SettlingPolicy(expansion=expansion, defence=defence)
     threat_map_handler = ThreatMapHandler(dump=threat_map_dump)
     settling.terrain = threat_map_handler.terrain  # What a step costs (issue 238).

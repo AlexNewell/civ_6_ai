@@ -141,8 +141,23 @@ class AllocatorSettings:
     find_weight: float = 1.0  # Per natural wonder or goody hut known there (era score).
     find_cap: int = 2
     meet_weight: float = 1.0  # A civ or city-state not yet met is likely on the unread ground.
-    # A second unit exploring the same ground is worth this share of the first (the pair).
+    # No area is worth more than this to exploration, however many reasons stack: STD_T1_03 live
+    # (PR 449, T60-T66) sites, suspects, unmet and unread summed to 7 to 11 and all six units
+    # scouted, none joined the camp mission.
+    scout_cap: float = 3.0
+    # Cost of sending a unit out to explore at all (it leaves its post and risks a long walk),
+    # taken off every scout value: a second unit on read ground is worth less than the cost.
+    scout_trip_cost: float = 0.4
+    # The k-th unit on one area is worth this share of the first: a second (the pair, early) a
+    # fraction, a third next to nothing. The second's share falls from `scout_second_share` to
+    # `scout_second_late` as the game ages (below).
     scout_second_share: float = 0.6
+    scout_second_late: float = 0.1
+    scout_third_share: float = 0.05
+    # Exploring fades once the home area is read: full until `scout_fade_start`, then divided by
+    # 1 + (turn - start) / `scout_fade_turns` (half at T60, a third at T90).
+    scout_fade_start: int = 30
+    scout_fade_turns: int = 30
     # A fragile ranged unit exploring alone is worth this share of a melee unit doing so (it dies
     # to what a Warrior survives and heals worse); beside a melee partner it is not discounted.
     ranged_solo_fit: float = 0.6
@@ -445,23 +460,38 @@ def camp_value(camp: CampIn, s: AllocatorSettings) -> float:
     )
 
 
-def scout_value(need: ReconIn, others: list[UnitIn], unit: UnitIn, s: AllocatorSettings) -> float:
-    """Value of the unit exploring the area when `others` already do: the area's worth (unread
-    ground, unsurveyed sites, suspected camps, finds, unmet players) decays as it is read. A
-    ranged unit alone is discounted; with a melee partner it is not and a pair is worth a bonus
-    where hostiles may be met. A second unit is worth `scout_second_share` of the first."""
-    base = (
+def scout_fade(turn: int, s: AllocatorSettings) -> float:
+    """1.0 through `scout_fade_start`, then falling: the land around our cities gets read."""
+    return 1.0 / (1.0 + max(0, turn - s.scout_fade_start) / max(1, s.scout_fade_turns))
+
+
+def scout_value(
+    need: ReconIn, others: list[UnitIn], unit: UnitIn, s: AllocatorSettings, turn: int = 0
+) -> float:
+    """Value of the unit exploring the area when `others` already do. The area's worth (unread
+    ground, unsurveyed sites, suspected camps, finds, unmet players) is capped at `scout_cap` and
+    fades with the game turn once the home area is read. A ranged unit alone is discounted; with
+    a melee partner it is not, and a pair earns a bonus where hostiles may be met. The second unit
+    is worth part of the first (`scout_second_share`, falling to `scout_second_late`), the third
+    and later next to nothing."""
+    fade = scout_fade(turn, s)
+    base = min(
+        s.scout_cap,
         s.scout_weight * max(0.0, min(1.0, need.unread))
         + s.site_weight * min(need.sites, s.site_cap)
         + s.suspect_weight * need.suspects
         + s.find_weight * min(need.finds, s.find_cap)
-        + (s.meet_weight if need.unmet else 0.0)
+        + (s.meet_weight if need.unmet else 0.0),
     )
+    base *= fade
     ranged = unit.ranged > 0
     if not others:
         return base * (s.ranged_solo_fit if ranged else 1.0)
+    if len(others) >= 2:
+        return base * s.scout_third_share
+    second = s.scout_second_late + (s.scout_second_share - s.scout_second_late) * fade
     paired = any((o.ranged > 0) != ranged for o in others)
-    return base * s.scout_second_share + (s.pair_bonus * need.exposure if paired else 0.0)
+    return base * second + (s.pair_bonus * need.exposure * fade if paired else 0.0)
 
 
 def heal_value(u: UnitIn, s: AllocatorSettings) -> float | None:
@@ -616,7 +646,7 @@ def allocate(
         if key in settlers:
             return escort_value(settlers[key], len(others), s) - cost
         if key in recon:
-            return scout_value(recon[key], others, u, s) - cost
+            return scout_value(recon[key], others, u, s, state.turn) - s.scout_trip_cost - cost
         return mission_value(camps[key], needs[key], rounds[key], others, u, walk, s)
 
     job_keys = [*cities, *camps, *settlers, *recon]

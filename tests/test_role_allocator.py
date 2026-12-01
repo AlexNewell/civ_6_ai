@@ -253,7 +253,7 @@ def test_opening_with_no_threat_both_units_explore():
 
 
 def test_opening_if_one_must_hold_it_is_the_slinger_never_the_warrior():
-    state, w, sl = opening(unread=0.25)  # Little left to explore: one scout is enough.
+    state, w, sl = opening(unread=0.4)  # Little left to explore: one scout is enough.
     by = allocate(state).by_unit()
     assert by[w.unit_id].job == "scout"
     assert by[sl.unit_id].job == "defend"
@@ -512,3 +512,59 @@ def test_each_scout_input_moves_the_scout_value():
     more = _need(_scout_policy(unknown=60))
     assert _worth(more) > _worth(base)  # Less read, more to find.
     assert _need(_scout_policy(unknown=0)) is None  # Everything read: nothing to explore.
+
+
+# ----- T60 and T66 of the PR 449 live run: every unit scouted, none joined the camp -----
+
+LIVE = Path(__file__).parent / "fixtures" / "role_allocator_std_t1_03_t60_t66.json"
+STATS = {"WARRIOR": (20, 0), "ARCHER": (15, 25)}
+
+
+def live_plans(settings=S):
+    data = json.loads(LIVE.read_text(encoding="utf-8"))
+    c = data["camp"]
+    camp = CampIn(c["x"], c["y"], tuple(GuardIn(float(g)) for g in c["guards"]), c["city_distance"],
+                  False, len(c["guards"]))  # fmt: skip
+    for turn in data["turns"]:
+        units = tuple(
+            UnitIn(u["id"], "UNIT_" + u["type"], u["hp"], 100, u["x"], u["y"], u["mv"],
+                   *STATS[u["type"]]) for u in turn["units"]
+        )  # fmt: skip
+        cities = tuple(CityIn(x["id"], x["x"], x["y"]) for x in turn["cities"])
+        settlers = tuple(
+            SettlerIn(x["id"], x["x"], x["y"], x["route_threat"]) for x in turn["settlers"]
+        )
+        recon = tuple(
+            ReconIn(f"city:{x.city_id}", x.x, x.y, 0.4, sites=2, suspects=1, unmet=2, exposure=0.3)
+            for x in cities
+        )
+        targets = (
+            {city_key(x): (x.x, x.y) for x in cities}
+            | {camp_key(camp): (camp.x, camp.y)}
+            | {f"settler:{x.settler_id}": (x.x, x.y) for x in settlers}
+            | {f"recon:{r.key}": (r.x, r.y) for r in recon}
+        )
+        state = AllocState(turn["turn"], units, cities, (camp,), settlers, recon,
+                           walks(units, targets))  # fmt: skip
+        yield turn["turn"], allocate(state, settings)
+
+
+def test_live_t60_t66_send_at_least_two_units_to_the_mission():
+    for turn, plan in live_plans():
+        missions = [a for a in plan.assignments if a.job == "mission"]
+        assert len(missions) >= 2, f"T{turn}: {[(a.unit_id, a.key) for a in plan.assignments]}"
+
+
+def test_live_t60_t66_at_most_one_scout_per_area():
+    for turn, plan in live_plans():
+        keys = [a.key for a in plan.assignments if a.job == "scout"]
+        assert all(keys.count(k) <= 1 for k in keys), f"T{turn}: {keys}"
+
+
+def test_scouting_fades_with_the_game_turn_and_is_capped():
+    need = ReconIn("city:1", 0, 0, 1.0, sites=3, suspects=2, finds=2, unmet=1)
+    early, late = (scout_value(need, [], warrior(1), S, t) for t in (10, 90))
+    assert early == S.scout_cap and late < early / 2
+    assert scout_value(need, [warrior(2)], warrior(1), S, 10) < early
+    two = [warrior(2), warrior(3)]
+    assert scout_value(need, two, warrior(1), S, 10) < 0.1 * early

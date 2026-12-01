@@ -32,7 +32,12 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from civ6_ai.movement import straight_line
+from civ6_ai.state.reader import STANDARD_MAP_WIDTH
+from civ6_ai.state.reader import hex_distance as _hex_distance
+
 WALKING = {"walk", "escort_move", "terrain_step"}
+MAP_WIDTH = STANDARD_MAP_WIDTH  # The standard map; x wraps at this width.
 NEAR_HOSTILE = 6  # A hostile this many tiles from the settler counts as "near".
 HEAT_RADIUS = 1  # "Near the route": within this many tiles of a route cell.
 
@@ -40,45 +45,16 @@ HEAT_RADIUS = 1  # "Near the route": within this many tiles of a route cell.
 # ---------------------------------------------------------------- hex geometry
 
 
-def _cube(x: int, y: int) -> tuple[float, float, float]:
-    """Cube coordinates for the game's odd-row offset grid."""
-    q = x - (y - (y & 1)) // 2
-    return (q, -q - y, y)
+def hex_distance(a: tuple[int, int], b: tuple[int, int], map_width: int | None = MAP_WIDTH) -> int:
+    """Tiles between two tiles, the short way round the map seam (the repo's own helper)."""
+    return _hex_distance(a[0], a[1], b[0], b[1], map_width)
 
 
-def _offset(q: float, r: float) -> tuple[int, int]:
-    return (int(q + (r - (int(r) & 1)) // 2), int(r))
-
-
-def _round_cube(c: tuple[float, float, float]) -> tuple[float, float, float]:
-    rx, ry, rz = round(c[0]), round(c[1]), round(c[2])
-    dx, dy, dz = abs(rx - c[0]), abs(ry - c[1]), abs(rz - c[2])
-    if dx > dy and dx > dz:
-        rx = -ry - rz
-    elif dy > dz:
-        ry = -rx - rz
-    else:
-        rz = -rx - ry
-    return (rx, ry, rz)
-
-
-def hex_distance(a: tuple[int, int], b: tuple[int, int]) -> int:
-    ca, cb = _cube(*a), _cube(*b)
-    return int(max(abs(ca[0] - cb[0]), abs(ca[1] - cb[1]), abs(ca[2] - cb[2])))
-
-
-def hex_line(a: tuple[int, int], b: tuple[int, int]) -> list[tuple[int, int]]:
-    """The straight line of tiles from a to b, both included."""
-    n = hex_distance(a, b)
-    ca, cb = _cube(*a), _cube(*b)
-    if n == 0:
-        return [a]
-    out = []
-    for i in range(n + 1):
-        t = i / n
-        c = _round_cube(tuple(ca[k] + (cb[k] - ca[k]) * t + 1e-6 for k in range(3)))
-        out.append(_offset(c[0], c[2]))
-    return out
+def hex_line(
+    a: tuple[int, int], b: tuple[int, int], map_width: int | None = MAP_WIDTH
+) -> list[tuple[int, int]]:
+    """The straight line of tiles from a to b, both included (the repo's own helper)."""
+    return [(x, y) for x, y in straight_line(a[0], a[1], b[0], b[1], map_width)]
 
 
 # ---------------------------------------------------------------- row categories
@@ -138,7 +114,15 @@ def is_walking(category: str) -> bool:
 # ---------------------------------------------------------------- trip reconstruction
 
 
+def _is_retreat(row: dict) -> bool:
+    """A flee, or a hold because fleeing was refused: its `target` is where to retreat to."""
+    return row.get("action") == "flee" or "fleeing to a city" in str(row.get("reason") or "")
+
+
 def _target(row: dict) -> tuple[int, int] | None:
+    """The settlement target of a decision; None for a retreat, whose target is not a plan."""
+    if _is_retreat(row):
+        return None
     t = row.get("target")
     return (int(t[0]), int(t[1])) if t else None
 
@@ -189,6 +173,15 @@ def build_trips(rows: list[dict], run_end: int | None = None) -> list[dict]:
         seq = seq[start:]
         trips.append(_trip(unit, seq, end))
     return trips
+
+
+def _found_site(row: dict) -> tuple[int, int] | None:
+    """Where a found decision founded: the FOUNDED result, else the target, else where it stood.
+    A settler that steps onto an adjacent site and founds logs its old position in x and y."""
+    m = re.match(r"FOUNDED\|(\d+),(\d+)", str(row.get("result") or ""))
+    if m:
+        return (int(m.group(1)), int(m.group(2)))
+    return _target(row) or (row.get("x"), row.get("y"))
 
 
 def _trip(unit: int, seq: list[dict], end: int) -> dict:
@@ -254,7 +247,7 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
         "first_turn": first_turn,
         "end_turn": end_turn,
         "outcome": outcome,
-        "site": (terminal["x"], terminal["y"]) if outcome == "founded" else None,
+        "site": _found_site(terminal) if outcome == "founded" else None,
         "start": (first.get("x"), first.get("y")),
         "last_pos": (last.get("x"), last.get("y")),
         "last_turn": last["turn"],
@@ -267,7 +260,9 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
             (r["turn"], r["action"], row_category(r), str(r.get("reason") or "")) for r in seq_walk
         ],
         "causes": dict(causes),
-        "walk_first": bool(first["action"] == "found"),
+        "walk_first": bool(
+            first["action"] == "found" and _found_site(first) == (first.get("x"), first.get("y"))
+        ),
         "path_threat": _path_threat(first, target0),
         "hostiles_near": _hostiles_near(first),
         "hostiles_max": max((_hostiles_near(r) for r in seq_walk), default=0),

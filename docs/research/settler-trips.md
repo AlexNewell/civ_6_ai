@@ -54,7 +54,8 @@ What the planner could see at the first decision: the `path_threat` flag of the 
 hostiles within 6 tiles (the logged threats), whether the first action was an escort action, and the
 threat-map heat on the straight route from the settler to the target, and within one tile of it
 (from `<base>_threatmap.jsonl` for that turn; available for 158 of the 231 founded trips). The
-straight hex line is not the real path, so these are proxies.
+straight hex line is not the real path, so these are proxies. Distances and the line use the
+repo's own wrap-aware helpers (x wraps at the 74-column standard map width).
 
 ## Results
 
@@ -76,31 +77,33 @@ shown apart):
 
 | cause | STD_T1_01 | STD_T1_03 | STD_T1_04 | all |
 |---|---|---|---|---|
-| retarget | 41% | 26% | 51% | 41% |
+| retarget | 35% | 23% | 50% | 38% |
 | escort_gather | 9% | 9% | 15% | 11% |
-| refused move | 6% | 1% | 15% | 8% |
-| slower than estimated (plain move) | 12% | 3% | 7% | 8% |
+| slower than estimated (plain move) | 15% | 4% | 8% | 10% |
+| refused move | 7% | 1% | 15% | 9% |
 | flee | 10% | 12% | 4% | 8% |
 | hold: escort could not move | 2% | 16% | 5% | 6% |
-| hold: waiting for an escort to join | 11% | 4% | 1% | 5% |
+| hold: waiting for an escort to join | 11% | 4% | 1% | 6% |
 | hold: hostiles near the city | 0% | 22% | 0% | 5% |
 | no_site (no acceptable site yet) | 8% | 1% | 0% | 3% |
-| escort_move (beyond the estimate) | 2% | 4% | 0% | 2% |
-| hold: every step refused, other holds, terrain step | 0-1% | 1% | 2% | 1% |
+| escort_move (beyond the estimate) | 4% | 5% | 0% | 3% |
+| hold: every step refused, other holds, terrain step | 0% | 1% | 2% | 1% |
 
-(-271 turns saved across all trips by settlers faster than their estimate.)
+(-253 turns saved across all trips by settlers faster than their estimate.)
 
-About 38% of the delay is the settler waiting or stepping back because of threat and escort rules
-(holds, escort_gather, flee, escort_move). About 49% is the plan changing (retarget, 41%) or an
-order being refused (8%). About 8% is plain walking that took longer than the terrain estimate, and
-3% is waiting for a site to appear. A trip that targets A, then B, then A again is charged the
-walking turns before its last switch as retarget cost.
+About 40% of the delay is the settler waiting or stepping back because of threat and escort rules
+(holds, escort_gather, flee, escort_move). About 47% is the plan changing (retarget, 38%) or an
+order being refused (9%). About 10% is plain walking that took longer than the terrain estimate, and
+3% is waiting for a site to appear. A flee or a refused flee is not a target change: its target is
+a retreat tile, so a settler that flees and then resumes its site has not retargeted. A trip that
+targets A, then B, then A again is charged the walking turns before its last switch as retarget
+cost.
 
 Against what the planner could see (error = actual minus estimate):
 
 | signal | correlation with error | mean error by value |
 |---|---|---|
-| route threat on the straight route (heat) | r = +0.47 (n = 158) | none: +3.2; 1 to 29: +4.7; 30 or more: +12.6 |
+| route threat on the straight route (heat) | r = +0.47 (n = 158) | none: +3.0; 1 to 29: +4.8; 30 or more: +12.6 |
 | route threat within one tile of the route | r = +0.49 (n = 158) | |
 | `path_threat` flag on the first target | r = +0.23 (n = 231) | false: +5.3; true: +9.6 |
 | hostiles within 6 tiles at the first decision | r = +0.29 (n = 231) | 0: +5.8; 1: +6.2; 2: +5.1; 3 or more: +17.7 |
@@ -108,7 +111,7 @@ Against what the planner could see (error = actual minus estimate):
 | the estimate itself | r = -0.04 (n = 231) | |
 
 Adding a constant (the median error) to every estimate lowers the in-sample mean absolute error from
-6.77 to 5.15; adding the median error of each route-threat bucket gives 4.60. A constant helps
+6.77 to 5.15; adding the median error of each route-threat bucket gives 4.58. A constant helps
 because the bias is large; the threat bucket adds a little, which shows the signals are real but
 weak and that the error is heavy-tailed.
 

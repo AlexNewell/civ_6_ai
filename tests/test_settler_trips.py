@@ -263,3 +263,42 @@ def test_captured_needs_a_matching_settler_capture_record(tmp_path):
     far = good.replace("[61, 11]", "[20, 20]")
     assert classify_lost(trip, _capture_log(tmp_path, far)) == "lost"
     assert classify_lost(trip, tmp_path / "missing.log") == "lost"
+
+
+def test_flee_destination_is_not_a_retarget():
+    rows = [
+        row(10, "move", (12, 10), est=2),
+        row(11, "flee", (9, 9), reason="2 hostile unit(s) close, retreating to the nearest city"),
+        row(12, "move", (12, 10)),
+        row(13, "move", (12, 10)),
+        found(14, (12, 10)),
+    ]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["retargets"] == 0
+    assert t["causes"] == {"flee": 1, "slower than estimated": 1}
+    assert "retarget" not in t["causes"]
+
+
+def test_first_decision_flee_does_not_start_the_trip():
+    rows = [
+        row(10, "flee", (9, 9), est=1, reason="hostile unit close, retreating to the nearest city"),
+        row(11, "move", (12, 10), est=2),
+        found(13, (12, 10)),
+    ]
+    (t,) = build_trips(rows, run_end=90)
+    assert t["first_turn"] == 11 and t["first_target"] == (12, 10)
+
+
+def test_step_and_found_on_the_first_turn_is_a_walking_trip():
+    step = {**found(10, (11, 10)), "x": 10, "y": 10, "result": "FOUNDED|11,10"}
+    on_spot = {**found(20, (10, 10), unit=8), "x": 10, "y": 10}
+    trips = {t["unit_id"]: t for t in build_trips([step, on_spot], run_end=90)}
+    assert not trips[7]["walk_first"] and trips[7]["site"] == (11, 10)
+    assert trips[8]["walk_first"]
+
+
+def test_route_geometry_wraps_across_the_seam():
+    assert hex_distance((73, 10), (0, 10)) == 1
+    assert set(hex_line((73, 10), (0, 10))) == {(73, 10), (0, 10)}
+    on, near = route_threat({(40, 10): 90.0, (0, 10): 7.0}, (73, 10), (0, 10))
+    assert on == 7.0 and near == 7.0

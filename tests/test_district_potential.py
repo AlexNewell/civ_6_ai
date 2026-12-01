@@ -274,3 +274,21 @@ def test_every_blocking_feature_holds_no_district_of_any_type():
     # Geothermal fissures and reefs still give their neighbours Campus adjacency.
     fissure = {(12, 10): tile(12, 10, feature="FEATURE_GEOTHERMAL_FISSURE")}
     assert best_placements(SITE, grid_with(fissure), (), W)["CAMPUS"][0] == 2
+
+
+def test_the_prospective_centre_is_cleared_before_adjacency():
+    # Codex P2 on PR 438: rainforest on the site and at (12, 10) made a +1 Campus at (11, 10),
+    # but founding the city clears the site's rainforest, so the Campus gets +0 (jungle // 2).
+    over = {
+        (10, 10): tile(10, 10, feature="FEATURE_JUNGLE", improvement="IMPROVEMENT_MINE"),
+        (12, 10): tile(12, 10, feature="FEATURE_JUNGLE"),
+    }
+    assert best_placements(SITE, grid_with(over), (), W)["CAMPUS"][0] == 0
+    # Neighbouring jungle outside the centre still counts: two of them give +1.
+    two = {**over, (11, 11): tile(11, 11, feature="FEATURE_JUNGLE")}
+    assert best_placements(SITE, grid_with(two), (), W)["CAMPUS"][0] == 1
+    # A mine under the centre is no Industrial Zone adjacency; the centre's Harbor bonus stays.
+    mine = {(10, 10): tile(10, 10, improvement="IMPROVEMENT_MINE")}
+    assert best_placements(SITE, grid_with(mine), (), W)["INDUSTRIAL_ZONE"][0] == 0
+    water = {(11, 10): tile(11, 10, terrain="TERRAIN_COAST")}
+    assert best_placements(SITE, grid_with({**mine, **water}), (), W)["HARBOR"] == (2, (11, 10))

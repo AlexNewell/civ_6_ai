@@ -28,6 +28,7 @@ Rules used (yield per district, rounded down where a share is given):
 """
 
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 
 from civ6_ai.state.models import Tile
 from civ6_ai.state.reader import STANDARD_MAP_WIDTH, hex_distance
@@ -148,6 +149,13 @@ def _valid(
     return not _is_water(tile) and not _is_mountain(tile)
 
 
+def _cleared_centre(tile: Tile) -> Tile:
+    """The site as it will be once the city stands: founding clears woods, jungle, marsh and any
+    improvement, and the tile becomes the city centre. Terrain, river and coast stay (the centre
+    still gives a Harbor its +2); a resource stays under it but gives no adjacency here."""
+    return replace(tile, feature=None, improvement=None, district=None)
+
+
 def best_placements(
     site: tuple[int, int],
     tiles: Iterable[Tile],
@@ -163,6 +171,8 @@ def best_placements(
     is skipped too, though it still gives adjacency to its neighbours. Unowned is owner -1.
     """
     by_xy = {(t.x, t.y): t for t in tiles}
+    if site in by_xy:
+        by_xy[site] = _cleared_centre(by_xy[site])
     others = [c for c in own_cities if c != site]
     best: dict[str, tuple[int, tuple[int, int]] | None] = dict.fromkeys(DISTRICT_TYPES)
     for xy in sorted(by_xy):

@@ -85,6 +85,28 @@ def _walk_turns(policy: Any, mv: Any, unit: Any, goal: tuple[int, int], here: tu
     return None if got is None else float(got)
 
 
+def settlers_needing_escort(t: Any, map_width: int | None) -> list[Any]:
+    """Settlers with no escort yet. Settling reserves each settler's escort before any military
+    stage runs (`t.reserved`), and those units are not in the allocator's pool, so a settler that
+    has one already needs no escort job (Codex, PR 449). Each reserved combat unit that is not a
+    scout covers the nearest settler within settling's escort search radius, one each."""
+    radius = 5  # SettlingSettings.escort_search_radius.
+    free = [
+        u for u in t.units
+        if u.unit_id in t.reserved and u.is_combat and "SCOUT" not in u.unit_type
+    ]  # fmt: skip
+    need = []
+    for u in sorted((u for u in t.units if _SETTLER in u.unit_type and not u.is_combat),
+                    key=lambda x: x.unit_id):  # fmt: skip
+        near = [(hex_distance(e.x, e.y, u.x, u.y, map_width), e.unit_id, e) for e in free]
+        near = [n for n in near if n[0] <= radius]
+        if near:
+            free.remove(min(near)[2])  # Taken by this settler.
+        else:
+            need.append(u)
+    return need
+
+
 def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     """The allocator's inputs from the policy and the turn's `_Turn`. Reads memory only."""
     s = policy.settings
@@ -137,13 +159,12 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
             )  # fmt: skip
         )
     settlers = []
-    for u in t.units:
-        if _SETTLER in u.unit_type and not u.is_combat:
-            near = [
-                r for h in hostile if (r := reach((h.x, h.y), (u.x, u.y))) is not None
-                and r <= cfg.route_reach_turns
-            ]  # fmt: skip
-            settlers.append(SettlerIn(u.unit_id, u.x, u.y, cfg.route_hostile_weight * len(near)))
+    for u in settlers_needing_escort(t, w):
+        near = [
+            r for h in hostile if (r := reach((h.x, h.y), (u.x, u.y))) is not None
+            and r <= cfg.route_reach_turns
+        ]  # fmt: skip
+        settlers.append(SettlerIn(u.unit_id, u.x, u.y, cfg.route_hostile_weight * len(near)))
     recon = _recon_needs(policy, t, cities, cfg)
     targets = {
         **{city_key(c): (c.x, c.y) for c in cities},
@@ -151,6 +172,12 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
         **{settler_key(x): (x.x, x.y) for x in settlers},
         **{recon_key(r): (r.x, r.y) for r in recon},
     }
+    # Units already sent at a camp (a mission within its window) start on that camp, so the plan
+    # treats them as holding it rather than free.
+    previous = dict(previous)
+    for uid, (where, sent) in getattr(policy, "_mission", {}).items():
+        if t.turn - sent <= s.camp_mission_turns and camp_key(CampIn(*where)) in targets:
+            previous.setdefault(uid, camp_key(CampIn(*where)))
     walk: dict[tuple[int, str], float | None] = {}
     by_id = {u.unit_id: u for u in t.mine}
     for au in units:

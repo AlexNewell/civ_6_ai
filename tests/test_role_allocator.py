@@ -615,3 +615,25 @@ def test_the_live_adapter_keeps_an_unreachable_route_unreachable():
     mv2 = NS(walk_turns=lambda start, goal, moves: 4)
     assert _walk_turns(pol, mv2, unit, (5, 5), (0, 0)) == 4.0
     assert _walk_turns(pol, None, unit, (5, 5), (0, 0)) == 3.0  # No terrain: the hex estimate.
+
+
+def test_a_settler_with_a_reserved_escort_gets_no_escort_job():
+    # Codex 4759903590: settling already reserved the escort; the allocator must not add a job.
+    from types import SimpleNamespace as NS
+
+    from civ6_ai.role_plan import settlers_needing_escort
+
+    def u(uid, kind, x, y, combat):
+        return NS(unit_id=uid, unit_type=kind, x=x, y=y, is_combat=combat)
+
+    settler = u(9, "UNIT_SETTLER", 5, 5, False)
+    far = u(10, "UNIT_SETTLER", 40, 5, False)
+    escort = u(1, "UNIT_WARRIOR", 5, 5, True)
+    scout = u(2, "UNIT_SCOUT", 6, 5, True)
+    free = u(3, "UNIT_WARRIOR", 6, 6, True)  # In the pool: not reserved.
+    t = NS(units=[settler, far, escort, scout, free], reserved={1, 2})
+    assert [x.unit_id for x in settlers_needing_escort(t, None)] == [10]  # Scouts do not escort.
+    t2 = NS(units=[settler, escort], reserved=set())
+    assert [x.unit_id for x in settlers_needing_escort(t2, None)] == [9]  # Not reserved: needs one.
+    one = NS(units=[settler, u(11, "UNIT_SETTLER", 6, 5, False), escort], reserved={1})
+    assert len(settlers_needing_escort(one, None)) == 1  # One escort covers one settler.

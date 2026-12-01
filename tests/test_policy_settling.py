@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 
 import pytest
 from civ_mcp import lua as lq
@@ -1440,8 +1441,6 @@ def _t(unit_type, x, y, strength=0, **changes):
 
 
 def _stand_in_city(strength=12):
-    from types import SimpleNamespace
-
     return SimpleNamespace(x=10, y=10, defense_strength=strength)
 
 
@@ -2342,8 +2341,6 @@ def test_a_refused_step_stays_avoided_for_the_whole_trip_so_the_pair_does_not_bo
     assert trips.trip(7).blocked(1, ("stacking",)) == refused | {(9, 9)}  # Stacking: this turn.
     assert trips.trip(7).blocked(2, ("stacking",)) == refused  # Not on a later turn.
     # From a different tile the pair is still steered clear of the refused tiles.
-    from types import SimpleNamespace
-
     policy._last_turn = 2
     other = SimpleNamespace(unit_id=7, x=12, y=13, moves=2.0)
     step = policy._next_step(other, (14, 6))
@@ -2357,8 +2354,6 @@ def test_a_refused_step_stays_avoided_for_the_whole_trip_so_the_pair_does_not_bo
 def test_the_escort_step_skips_a_tile_our_own_unit_holds():
     # Issue 377: the order to a tile a friendly Warrior stood on was refused three turns running.
     game, policy = _escort_pair_game({})
-    from types import SimpleNamespace
-
     from civ6_ai.state.reader import build_unit
 
     settler_unit = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0)
@@ -2427,8 +2422,6 @@ def test_a_refused_long_move_does_not_mark_the_site_as_a_refused_tile():
     run(policy, game)
     trip = policy._movement().trips.trip(7)
     assert trip is None or (14, 6) not in trip.refused
-    from types import SimpleNamespace
-
     s = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0)
     assert policy._next_step(s, (14, 6), stop_short=False) is not None
     game.actions.clear()
@@ -2834,3 +2827,90 @@ def test_ranking_uses_the_walk_while_the_flag_is_off_and_expected_turns_when_on(
         assert c.net_score == pytest.approx(c.site_score - travel * c.expected_turns)
     assert (off_order[0].x, off_order[0].y) == (14, 10)  # the better, nearer site wins on turns
     assert (on_order[0].x, on_order[0].y) == (10, 16)  # the hot route costs it the lead
+
+
+# Epic #440 slice 3: target stability.
+
+
+def _cand(x, y, net, rejected=None, path_threat=False):
+    from civ6_ai.policies.settling import CandidateLog
+
+    return CandidateLog(x, y, net, 5, 3, net, rejected, path_threat)
+
+
+def _held(current_net, challenger_net, walked, current_rejected=None, escort=None):
+    """Run `_held_target` with a settler walking to (5, 5) that has a challenger at (9, 9)."""
+    policy = SettlingPolicy(SettlingSettings())
+    settler = SimpleNamespace(unit_id=7)
+    current = _cand(5, 5, current_net, current_rejected)
+    top = _cand(9, 9, challenger_net)
+    policy._site_claims[7] = (5, 5)
+    policy._walk[7] = ((5, 5), walked)
+    usable = [c for c in (top, current) if c.rejected is None]
+    note: dict = {}
+    got = policy._held_target(settler, top, usable, [top, current], escort, note)
+    return got, note
+
+
+def test_a_settler_keeps_its_target_against_a_slightly_better_site():
+    got, note = _held(100.0, 105.0, walked=0)
+    assert (got.x, got.y) == (5, 5)
+    assert note["current"] == [5, 5, 100.0] and note["challenger"] == [9, 9, 105.0]
+    assert note["margin"] == SettlingSettings().target_hold_margin
+
+
+def test_a_settler_switches_for_a_clearly_better_site():
+    got, note = _held(100.0, 140.0, walked=0)
+    assert (got.x, got.y) == (9, 9) and not note
+
+
+def test_a_settler_switches_when_its_target_is_rejected():
+    got, note = _held(100.0, 101.0, walked=4, current_rejected="too close to a city")
+    assert (got.x, got.y) == (9, 9) and not note
+
+
+def test_the_hold_margin_grows_with_the_turns_walked():
+    s = SettlingSettings()
+    assert _held(100.0, 100.0 + s.target_hold_margin + 1, walked=0)[0].x == 9
+    assert _held(100.0, 100.0 + s.target_hold_margin + 1, walked=3)[0].x == 5
+    from civ6_ai.policies.settling import target_hold_margin
+
+    assert target_hold_margin(s, 4) == s.target_hold_margin + 4 * s.target_hold_turn_value
+
+
+def test_the_first_decision_has_no_current_target_to_hold():
+    policy = SettlingPolicy(SettlingSettings())
+    top = _cand(9, 9, 80.0)
+    got = policy._held_target(SimpleNamespace(unit_id=1), top, [top], [top], None, {})
+    assert got is top
+
+
+def test_a_target_needing_an_escort_is_not_held_without_one():
+    got, note = _held_with_threat()
+    assert (got.x, got.y) == (9, 9) and not note
+
+
+def _held_with_threat():
+    policy = SettlingPolicy(SettlingSettings())
+    current, top = _cand(5, 5, 100.0, path_threat=True), _cand(9, 9, 101.0)
+    policy._site_claims[7] = (5, 5)
+    policy._walk[7] = ((5, 5), 2)
+    note: dict = {}
+    got = policy._held_target(
+        SimpleNamespace(unit_id=7), top, [top, current], [top, current], None, note
+    )
+    return got, note
+
+
+def test_smoothing_damps_a_one_turn_heat_spike():
+    from civ6_ai.policies.settling import smooth_heat
+
+    policy = SettlingPolicy(SettlingSettings())
+    site = SimpleNamespace(x=3, y=4)
+    readings = [20.0, 20.0, 60.0, 20.0]
+    seen = [policy._smoothed_heat(1, site, r, turn) for turn, r in enumerate(readings)]
+    assert seen[0] == 20.0  # the first reading is taken as is
+    assert seen[2] == smooth_heat(20.0, 60.0, 0.5) == 40.0  # the spike is halved
+    assert seen[2] < 60.0 and seen[3] < seen[2]
+    assert policy._smoothed_heat(1, site, 999.0, 3) == seen[3]  # same turn, same value
+    assert policy._smoothed_heat(1, site, 50.0, 20) == 50.0  # long unseen: afresh

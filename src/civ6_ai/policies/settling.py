@@ -121,6 +121,19 @@ class SettlingSettings:
     # expected turns are only logged. Exists for the live A/B of slice 3, not as a standing
     # option (the opt-in freeze, #401).
     use_expected_trip_turns: bool = False
+    # Epic #440 slice 3, target stability. Retargets are 37% of the extra trip turns over 339
+    # archived trips (docs/research/settler-trips.md). A settler keeps its target unless another
+    # site's net score beats it by `target_hold_margin` plus `target_hold_turn_value` for each
+    # turn already walked toward it (the walk a switch throws away). A clearly better site still
+    # wins; a target that is rejected is dropped at once. Set both to 0 for the old behaviour.
+    target_hold_margin: float = 8.0  # About a turn and a third of travel cost (6 a turn).
+    target_hold_turn_value: float = 3.0  # Half a travel turn: the walk is partly on the way.
+    # Route heat swung 36, 16, 26, 33 over four turns on STD_T1_03 (PR 442) and flipped the first
+    # settler's target into a capture. Each candidate's heat is an exponential moving average:
+    # alpha is the weight of the newest reading (1.0 is no smoothing); a candidate unseen for more
+    # than `heat_memory_turns` starts afresh.
+    heat_smoothing_alpha: float = 0.5
+    heat_memory_turns: int = 3
     # Site score. The weights follow the ones civ6-mcp ranks its list with, minus its hidden terms.
     food_weight: float = 2.0
     production_weight: float = 2.0
@@ -534,8 +547,9 @@ class CandidateLog:
     # Epic #440: the highest threat-map value on the straight route from the settler, and the
     # walk plus the delay such a route tends to pick up. Logged beside `turns`; the ranking uses
     # them only when `use_expected_trip_turns` is on.
-    route_heat: float = 0.0
+    route_heat: float = 0.0  # Smoothed over recent turns (`heat_smoothing_alpha`).
     expected_turns: float = 0.0
+    route_heat_raw: float = 0.0  # This turn's reading, before smoothing.
 
 
 @dataclass(frozen=True)
@@ -572,6 +586,9 @@ class SettleDecision:
     own_cities: tuple[tuple[int, int, int], ...] = ()
     rival_cities: tuple[tuple[int, int, int], ...] = ()
     phantom_cities: tuple[tuple[int, int, int], ...] = ()  # Border evidence, not seen cities.
+    # Epic #440 slice 3: set when the settler kept its current target though another site ranked
+    # higher: {"current": [x, y, net], "challenger": [x, y, net], "margin": m, "walked": n}.
+    target_hold: dict | None = None
 
 
 class SettlingGame(GameReads, Protocol):
@@ -582,6 +599,32 @@ class SettlingGame(GameReads, Protocol):
     async def found_city(self, unit_index: int) -> str: ...
 
     async def automate_explore(self, unit_index: int) -> str: ...
+
+
+def smooth_heat(previous: float | None, raw: float, alpha: float) -> float:
+    """Exponential moving average of a route-heat reading; the first reading is taken as is."""
+    if previous is None:
+        return raw
+    return alpha * raw + (1.0 - alpha) * previous
+
+
+def target_hold_margin(settings: SettlingSettings, walked_turns: int) -> float:
+    """How far a challenger's net score must exceed the current target's to take the settler
+    off it: a base plus a value for each turn already walked toward the target."""
+    return settings.target_hold_margin + settings.target_hold_turn_value * max(0, walked_turns)
+
+
+def keep_current_target(
+    current: CandidateLog | None,
+    best: CandidateLog,
+    settings: SettlingSettings,
+    walked_turns: int,
+) -> bool:
+    """Whether the settler stays on `current` though `best` ranks above it. `current` is None
+    when the settler has no valid target (none yet, or it was rejected): then it switches freely."""
+    if current is None or (current.x, current.y) == (best.x, best.y):
+        return False
+    return best.net_score - current.net_score < target_hold_margin(settings, walked_turns)
 
 
 def _land_military(unit: Unit) -> bool:
@@ -1124,6 +1167,15 @@ class SettlingPolicy:
     # for these ahead of the plain frontier.
     _look_points: list[tuple[int, int]] = field(default_factory=list, init=False, repr=False)
 
+    # Epic #440 slice 3: per settler, the target being walked to and the turns walked toward it.
+    _walk: dict[int, tuple[tuple[int, int], int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # Smoothed route heat by (settler, site): (turn read, value).
+    _heat: dict[tuple[int, int, int], tuple[int, float]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
     async def run(self, game: SettlingGame) -> None:
         units = await read_units(game)
         settlers = [u for u in units if u.unit_type == SETTLER and u.can_move]
@@ -1414,6 +1466,8 @@ class SettlingPolicy:
         """Drop what is kept per unit once the unit is gone, and any expired set-asides."""
         alive = {u.unit_id for u in units}  # Including units with no moves left this turn.
         self._site_claims = {k: v for k, v in self._site_claims.items() if k in alive}
+        self._walk = {k: v for k, v in self._walk.items() if k in alive}
+        self._heat = {k: v for k, v in self._heat.items() if k[0] in alive}
         trips = self._movement().trips
         for u in units:
             if u.unit_type == SETTLER:
@@ -1713,9 +1767,11 @@ class SettlingPolicy:
             )
             path_threat = path_threat or fog_risk
             breakdown = score_site_breakdown(site, s, [c[:2] for c in self._own_cities], capital)
-            heat, expected = self._expected_trip(
+            raw_heat, _ = self._expected_trip(
                 settler, site, turns, hostiles_near, path_threat, turn
             )
+            heat = self._smoothed_heat(settler.unit_id, site, raw_heat, turn)
+            expected = self._expected_from_heat(turns, heat, hostiles_near, path_threat)
             trip_turns = expected if s.use_expected_trip_turns else turns
             found.append(
                 CandidateLog(
@@ -1739,6 +1795,7 @@ class SettlingPolicy:
                     breakdown_total(breakdown),
                     route_heat=heat,
                     expected_turns=expected,
+                    route_heat_raw=raw_heat,
                 )
             )
         found.sort(key=lambda c: (-c.net_score, c.distance, c.x, c.y))
@@ -1799,6 +1856,8 @@ class SettlingPolicy:
                 if c.rejected == HOSTILE_NEAR_SITE
             ]
 
+        hold_note: dict = {}  # Set when the target is kept over a higher-ranked site.
+
         def record(action: str, reason: str, target=None, result: str = "") -> None:
             if action in _HELD_ACTIONS:
                 self._held_now.add(settler.unit_id)
@@ -1842,6 +1901,7 @@ class SettlingPolicy:
                     own_cities=tuple(self._own_cities),
                     rival_cities=tuple(self._rival_cities),
                     phantom_cities=tuple(self._phantoms),
+                    target_hold=dict(hold_note) or None,
                 )
             )
 
@@ -2017,6 +2077,9 @@ class SettlingPolicy:
             )
             return
         reason = "heading for the best site"
+        target = self._held_target(settler, target, better, candidates, escort, hold_note)
+        if hold_note:
+            reason = "keeping the current target, the better site does not clearly beat it"
         self._site_claims[settler.unit_id] = (target.x, target.y)
         moved = await self._advance(
             game,
@@ -2033,6 +2096,39 @@ class SettlingPolicy:
             leaving=in_city,
         )
         self._holds[settler.unit_id] = 0 if moved else holds + 1
+        if moved:
+            goal, walked = self._walk.get(settler.unit_id, (None, 0))
+            goal_now = (target.x, target.y)
+            self._walk[settler.unit_id] = (goal_now, walked + 1 if goal == goal_now else 1)
+
+    def _held_target(self, settler, top, better, candidates, escort, note: dict):
+        """Epic #440 slice 3: the settler's current target if it should keep it over `top`
+        (see `keep_current_target`), else `top`. `note` is filled with the evidence when it is
+        kept. The current target counts only if this turn's scan still accepts it (not rejected,
+        not a site that needs an escort the settler lacks)."""
+        goal, walked = self._walk.get(settler.unit_id, (None, 0))
+        if goal is None or goal != self._site_claims.get(settler.unit_id):
+            return top
+        accepted = {(c.x, c.y) for c in candidates if c.rejected is None}
+        current = next(
+            (
+                c
+                for c in better
+                if (c.x, c.y) == goal
+                and goal in accepted
+                and (not c.path_threat or escort is not None)
+            ),
+            None,
+        )
+        if not keep_current_target(current, top, self.settings, walked):
+            return top
+        note.update(
+            current=[current.x, current.y, round(current.net_score, 1)],
+            challenger=[top.x, top.y, round(top.net_score, 1)],
+            margin=round(target_hold_margin(self.settings, walked), 1),
+            walked=walked,
+        )
+        return current
 
     async def _advance(
         self,
@@ -2196,6 +2292,26 @@ class SettlingPolicy:
             heat = route_heat(tiles, lambda x, y: threat_at(x, y, turn), floor)
         expected = expected_trip_turns(walk, heat, hostiles_near, path_threat, movement.settings)
         return heat, expected
+
+    def _expected_from_heat(
+        self, walk: int, heat: float, hostiles_near: int, path_threat: bool
+    ) -> float:
+        return expected_trip_turns(
+            walk, heat, hostiles_near, path_threat, self._movement().settings
+        )
+
+    def _smoothed_heat(self, unit_id: int, site, raw: float, turn: int) -> float:
+        """The route heat to the site averaged over recent turns, so one turn's swing does not
+        reorder the candidates. Read again on the same turn, it gives the same value."""
+        s = self.settings
+        key = (unit_id, site.x, site.y)
+        seen = self._heat.get(key)
+        if seen is not None and seen[0] == turn:
+            return seen[1]
+        previous = seen[1] if seen is not None and turn - seen[0] <= s.heat_memory_turns else None
+        value = smooth_heat(previous, raw, s.heat_smoothing_alpha)
+        self._heat[key] = (turn, value)
+        return value
 
     def _open_trip(self, settler, target, turn: int) -> None:
         """Start logging the walk to the site, unless this settler is already on it."""

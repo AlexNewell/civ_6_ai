@@ -1,13 +1,15 @@
-"""The role allocator's log-only wiring (issue 448, slice 1).
+"""The role allocator's wiring into the military policy (issue 448).
 
 Builds the allocator's inputs from what the military policy already holds each turn (its units,
-cities, threats, camps and the movement service) and logs what it would assign, beside what the
-handlers did. It reads no game state of its own, orders nothing and no handler reads its output:
-every entry point is wrapped so that a failure is logged and swallowed, never changing play.
+cities, threats, camps and the movement service) and logs what it assigned, beside what the
+handlers did. It reads no game state of its own and orders nothing. Slice 2: the handlers follow
+the plan (`job_of`); a failure while planning is logged and swallowed and leaves no plan, and the
+handlers then act as they did before the allocator.
 
 `role_plan` lines carry, per unit: the allocator's job (`job`, its target `key`), its value `v`,
 the runner-up `ru` and its value `ruv`, whether the previous job was kept, and what the handlers
-did (`role`, `act`, from the `military_roles` rows). A line is logged at the turn's end and at each
+did (`role`, `act`, from the `military_roles` rows, and `did`, every action ordered for it).
+A line is logged at the turn's end and at each
 re-plan. `take_stats` hands the orchestrator the turn's timing for the turn record.
 """
 
@@ -16,12 +18,13 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from civ6_ai.role_allocator import (
     AllocatorSettings,
     AllocState,
+    Assignment,
     CampIn,
     CityIn,
     GuardIn,
@@ -53,7 +56,7 @@ class RolePlanStats:
     replans: int = 0
     allocator_ms: float = 0.0  # Inside `allocate` and `replan`: the pure assignment.
     build_ms: float = 0.0  # Building the inputs from the policy (walks come from the service).
-    extra_reads: int = 0  # Game reads made for the allocator: none, it has no game.
+    extra_reads: int = 0  # Game reads the handlers made to re-plan after an event (slice 2).
 
     def fields(self) -> dict[str, Any]:
         return {
@@ -66,6 +69,30 @@ class RolePlanStats:
 
 
 _STATS = RolePlanStats()
+
+
+def note_reads(count: int) -> None:
+    """The handlers re-read the game to re-plan after an event: count the calls (slice 2)."""
+    _STATS.extra_reads += count
+
+
+def settings_for(policy: Any) -> AllocatorSettings:
+    """The allocator's weights, with the ones that must agree with the handlers taken from the
+    policy: a unit heals below the same health in both."""
+    return replace(AllocatorSettings(), heal_below=policy.settings.weights.heal_below)
+
+
+def job_of(policy: Any, unit_id: int) -> Assignment | None:
+    """The unit's job in the turn's current plan, or None with no plan (the allocator failed or
+    has not run): the handlers then act as they did before the allocator."""
+    plan = getattr(policy, "_role_plan", None)
+    if plan is None:
+        return None
+    cached = getattr(policy, "_job_cache", None)
+    if cached is None or cached[0] is not plan:  # One map per plan: the handlers ask often.
+        cached = (plan, plan.by_unit())
+        policy._job_cache = cached
+    return cached[1].get(unit_id)
 
 
 def take_stats() -> dict[str, Any] | None:
@@ -127,7 +154,7 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
         got = mv.walk_turns(src, goal, s.camp_hostile_moves) if mv is not None else None
         return None if got is None else float(got)
 
-    cfg = AllocatorSettings()
+    cfg = settings_for(policy)
     defence = policy.defence
     cities = []
     for c in t.cities:
@@ -146,7 +173,10 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
             CityIn(c.city_id, c.x, c.y, net, min((r for r, _ in near), default=None), hostiles)
         )
     camps = []
+    aside = getattr(policy, "_camp_aside", {})
     for x, y in sorted(policy._known_camps()):
+        if aside.get((x, y), -1) >= t.turn:
+            continue  # Set aside (failing, or out of reach for now): no unit is sent at it.
         guards = policy._known_defenders(t, (x, y))
         camps.append(
             CampIn(
@@ -246,7 +276,7 @@ def start_plan(policy: Any, t: Any) -> None:
         started = time.perf_counter()
         state = build_state(policy, t, getattr(policy, "_role_prev", {}))
         built = (time.perf_counter() - started) * 1000.0
-        plan = allocate(state)
+        plan = allocate(state, settings_for(policy))
         _STATS.plans += 1
         _STATS.build_ms += built
         _STATS.allocator_ms += plan.elapsed_ms
@@ -268,7 +298,7 @@ def replan_after_reread(policy: Any, t: Any, changed: str) -> None:
         state = build_state(policy, t, plan.keys())
         built = (time.perf_counter() - started) * 1000.0
         acted = set(t.acted) | set(t.placed)  # A unit that moved has acted.
-        new = replan(state, plan, acted, (changed,))
+        new = replan(state, plan, acted, (changed,), settings_for(policy))
         _STATS.replans += 1
         _STATS.build_ms += built
         _STATS.allocator_ms += new.elapsed_ms - plan.elapsed_ms
@@ -285,14 +315,19 @@ def log_plan(policy: Any, t: Any, rows: list[dict[str, Any]]) -> None:
         if plan is None:
             return
         done = {r["u"]: r for r in rows if "u" in r}
-        _emit(plan, "end", done)
+        _emit(plan, "end", done, getattr(t, "did", {}))
         policy._role_prev = plan.keys()
         policy._role_plan = None
     except Exception:
         log.warning("role_plan line failed", exc_info=True)
 
 
-def _emit(plan: Plan, phase: str, done: dict[int, dict[str, Any]]) -> None:
+def _emit(
+    plan: Plan,
+    phase: str,
+    done: dict[int, dict[str, Any]],
+    did: dict[int, list[str]] | None = None,
+) -> None:
     units = []
     for a in plan.assignments:
         row: dict[str, Any] = {
@@ -302,6 +337,8 @@ def _emit(plan: Plan, phase: str, done: dict[int, dict[str, Any]]) -> None:
         if a.unit_id in done:
             row["role"] = done[a.unit_id].get("role")
             row["act"] = done[a.unit_id].get("act")
+        if did and a.unit_id in did:
+            row["did"] = did[a.unit_id]  # Every action the handlers ordered for it, in order.
         units.append(row)
     line = {
         "turn": plan.turn,

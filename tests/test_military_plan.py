@@ -1,0 +1,470 @@
+"""The military handlers follow the role allocator (issue 448, slice 2).
+
+The handlers' tests are run with a hand-made plan where the point is that a handler obeys the plan
+(`with_plan`), and with the real allocator where the point is the re-planning inside the turn.
+"""
+
+import dataclasses
+import json
+import logging
+
+import pytest
+
+from civ6_ai.camp_exec import (
+    ExecSettings,
+    ShotOption,
+    choose_shot,
+    commit_verdict,
+    mission_phase,
+    strike_order,
+    team_verdict,
+)
+from civ6_ai.policies import military as military_module
+from civ6_ai.policies.military import MilitaryPolicy, MilitarySettings, MilitaryWeights
+from civ6_ai.role_allocator import Assignment, Plan
+from civ6_ai.role_plan import take_stats
+from civ6_ai.state.reader import build_unit
+from fixtures.civ_state import city_info, tile
+from test_policy_military import (
+    RANGED_KILL,
+    STRONG,
+    MilitaryGame,
+    _land,
+    _store,
+    archer,
+    barbarian,
+    camp_game,
+    run,
+    target,
+    warrior,
+)
+
+pytestmark = pytest.mark.planned
+
+# The old duel rule on the doorstep (`defend_damage_ratio` 1.0), so that the trade is judged on
+# its ratio and the support, not on survival alone.
+DUEL = MilitarySettings(map_width=74, weights=MilitaryWeights(defend_damage_ratio=1.0))
+CITY = "city:65536"
+CAMP_KEY = "camp:14,10"
+
+
+@pytest.fixture
+def with_plan(monkeypatch):
+    """Make the turn's plan by hand: `jobs` maps a unit id to (job, key)."""
+
+    def install(jobs):
+        def start(policy, t):
+            policy._role_plan = Plan(
+                t.turn,
+                tuple(Assignment(u, j, k, 1.0, "", 0.0, False) for u, (j, k) in jobs.items()),
+            )
+
+        monkeypatch.setattr(military_module, "start_plan", start)
+
+    return install
+
+
+def decisions(policy, unit_id, action=None):
+    return [d for d in policy.decisions if d.unit_id == unit_id and action in (None, d.action)]
+
+
+def policy_with_camp(**changes):
+    policy = MilitaryPolicy()
+    if changes:
+        policy.settings = dataclasses.replace(policy.settings, **changes)
+    policy._camps[(14, 10)] = 0  # Seen on an earlier turn: known when the plan is made.
+    return policy
+
+
+# ----- execution follows the plan -----
+
+
+def test_a_unit_the_plan_gave_a_camp_is_not_called_to_a_threatened_city(with_plan):
+    # The demand-driven garrison would walk unit 1 into the empty, threatened city.
+    with_plan({1: ("mission", CAMP_KEY), 2: ("spare", "spare")})
+    game = MilitaryGame(
+        [warrior(uid=1, x=12, y=10), warrior(uid=2, x=13, y=11)],
+        [barbarian(x=11, y=10), barbarian(x=11, y=11), barbarian(x=10, y=11)],
+    )
+    policy = MilitaryPolicy()
+    run(policy, game)
+    assert not [m for m in game.orders("move") if m[1] == 1 and m[2:] == (10, 10)]
+    assert not decisions(policy, 1, "garrison")
+
+
+def test_a_defender_the_plan_names_walks_into_the_city(with_plan):
+    with_plan({1: ("defend", CITY)})
+    game = MilitaryGame([warrior(uid=1, x=12, y=10)])
+    run(MilitaryPolicy(), game)
+    assert game.orders("move") == [("move", 1, 10, 10)]
+
+
+def test_a_cover_unit_the_plan_names_steps_beside_the_city(with_plan):
+    with_plan({1: ("defend", CITY), 2: ("cover", CITY)})
+    game = MilitaryGame([warrior(uid=1, x=10, y=10), warrior(uid=2, x=14, y=10)])
+    run(MilitaryPolicy(), game)
+    moved = game.orders("move")
+    assert len(moved) == 1 and moved[0][1] == 2
+    assert moved[0][2:] in {(11, 10), (11, 9), (11, 11), (10, 9), (10, 11), (9, 10), (9, 9)}
+
+
+def test_a_unit_holding_a_calm_city_always_gets_an_order(with_plan):
+    with_plan({1: ("defend", CITY)})
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)])
+    policy = MilitaryPolicy()
+    run(policy, game)
+    assert game.orders("fortify") == [("fortify", 1)]  # Fortified: an order, no longer none.
+    assert [d.action for d in decisions(policy, 1)] == ["fortify"]
+    again = MilitaryGame([warrior(uid=1, x=10, y=10)])
+    run(policy, again)
+    assert not again.orders("fortify")  # Already holding: a logged hold, no call.
+    assert decisions(policy, 1)[-1].action == "skip"
+    assert "already holding" in decisions(policy, 1)[-1].reason
+
+
+def test_a_unit_in_a_city_without_a_defend_job_still_has_a_logged_hold(with_plan):
+    with_plan({1: ("scout", "recon:city:65536")})  # Told to scout, but exploring is not possible.
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)])
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, spare_explorers=0)
+    run(policy, game)
+    assert decisions(policy, 1)  # Never none.
+
+
+def test_a_cover_unit_beside_the_city_holds_with_a_fortify(with_plan):
+    with_plan({1: ("defend", CITY), 2: ("cover", CITY)})
+    game = MilitaryGame([warrior(uid=1, x=10, y=10), warrior(uid=2, x=11, y=10)])
+    run(MilitaryPolicy(), game)
+    assert not game.orders("move")
+    assert sorted(game.orders("fortify")) == [("fortify", 1), ("fortify", 2)]
+
+
+def test_the_plan_gives_each_units_actions_to_the_role_plan_line(with_plan, caplog):
+    with_plan({1: ("defend", CITY)})
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)])
+    with caplog.at_level(logging.INFO):
+        run(MilitaryPolicy(), game)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("role_plan ")]
+    end = json.loads(lines[-1].removeprefix("role_plan "))
+    assert end["phase"] == "end"
+    assert end["units"][0]["did"] == ["fortify"]
+
+
+def test_without_a_plan_the_handlers_act_as_before(monkeypatch):
+    monkeypatch.setattr(
+        military_module, "start_plan", lambda policy, t: setattr(policy, "_role_plan", None)
+    )
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)])
+    run(MilitaryPolicy(), game)
+    assert not game.orders("fortify")  # A calm city, no demand: no order, as it was.
+
+
+# ----- re-planning inside the turn -----
+
+
+def _terrain_policy():
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy.terrain = _store(_land(x_range=range(6, 15), y_range=range(6, 15)))
+    return policy
+
+
+def test_a_reveal_replans_the_units_that_have_not_acted_and_keeps_the_ones_that_did(caplog):
+    take_stats()
+    units = [
+        warrior(uid=1, x=11, y=10),
+        archer(uid=2, x=9, y=10),
+    ]
+    game = MilitaryGame(units, [])
+    revealed = []
+
+    async def explore(unit_index):
+        # The explorer's move shows a barbarian beside the city.
+        game.data["threats"].append(barbarian(x=11, y=11, cs=20))
+        revealed.append(unit_index)
+        return game.did("explore", unit_index, default="EXPLORING")
+
+    game.automate_explore = explore
+    policy = _terrain_policy()
+    with caplog.at_level(logging.INFO):
+        run(policy, game)
+    stats = take_stats()
+    lines = [
+        json.loads(r.getMessage().removeprefix("role_plan "))
+        for r in caplog.records
+        if r.getMessage().startswith("role_plan ")
+    ]
+    replans = [ln for ln in lines if ln["phase"] == "replan"]
+    assert revealed, "the plan sent nobody exploring on this fixture"
+    assert replans and "explore" in replans[0]["changed"]
+    assert stats["extra_reads"] >= 2  # The units and the threats were read again.
+    after = {u["u"]: u for u in replans[0]["units"]}
+    explorer = revealed[0]
+    # The unit that explored acted: the re-plan leaves it where it was.
+    assert after[explorer]["kept"] is True
+    assert game.calls.count("get_threat_scan") >= 2  # Once at the start, once for the re-plan.
+
+
+def test_an_event_without_a_game_read_still_replans(with_plan, caplog):
+    with_plan({1: ("defend", CITY)})
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)])
+    policy = MilitaryPolicy()
+    take_stats()
+
+    async def go():
+        t = await _turn(policy, game)
+        policy._event(t, "refused move", read=False)
+        calls = len(game.calls)
+        await policy._refresh(game, t)
+        return calls, len(game.calls), t
+
+    import asyncio
+
+    before, after, t = asyncio.run(go())
+    assert before == after  # No read for a refusal.
+    assert not t.events
+
+
+async def _turn(policy, game):
+    from civ6_ai.state import read_cities, read_threats, read_units
+
+    units = await read_units(game)
+    cities = await read_cities(game)
+    threats = await read_threats(game)
+    t = military_module._Turn(20, tuple(units), cities, threats, list(units), frozenset())
+    policy._count_defenders(t)
+    military_module.start_plan(policy, t)
+    return t
+
+
+def test_reads_for_replanning_are_capped_per_turn(with_plan):
+    with_plan({1: ("defend", CITY)})
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)])
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, execution=ExecSettings(replan_reads=1))
+
+    async def go():
+        t = await _turn(policy, game)
+        for _ in range(3):
+            policy._event(t, "attack")
+            await policy._refresh(game, t)
+        return t
+
+    import asyncio
+
+    t = asyncio.run(go())
+    assert t.reads == 1  # The first event read; the later two re-planned from what was known.
+
+
+# ----- the camp mission -----
+
+
+def test_a_short_force_advances_to_the_muster(with_plan, caplog):
+    far = tile(x=22, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    with_plan({1: ("mission", "camp:22,10")})
+    game = camp_game([warrior(uid=1, x=11, y=10, **STRONG)], [barbarian(x=24, y=10)], camp=far)
+    policy = MilitaryPolicy()
+    policy._camps[(22, 10)] = 0
+    with caplog.at_level(logging.INFO):
+        run(policy, game)
+    moved = game.orders("move")
+    assert moved and moved[0][1] == 1 and moved[0][2] > 11  # One unit, no waiting for more.
+    line = next(
+        json.loads(r.getMessage().removeprefix("camp_mission "))
+        for r in caplog.records
+        if r.getMessage().startswith("camp_mission ")
+    )
+    assert line["phase"] == "gather" and line["camp"] == [22, 10]
+    assert line["units"][0]["u"] == 1 and line["units"][0]["did"]
+    assert "reason" in line and "need" in line and "muster" in line
+
+
+def test_a_short_force_at_the_muster_goes_in_with_what_it_has(with_plan):
+    with_plan({1: ("mission", CAMP_KEY)})
+    game = camp_game([warrior(uid=1, x=12, y=10, **STRONG)], [barbarian(x=15, y=10, cs=5)])
+    policy = MilitaryPolicy()
+    policy._camps[(14, 10)] = 0
+    run(policy, game)
+    assert (14, 10) in policy._committed  # Everyone assigned has rallied: it commits.
+    assert policy._mission[1][0] == (14, 10)
+
+
+def test_an_empty_camp_is_taken_by_the_melee_unit_not_the_shooter(with_plan):
+    with_plan({1: ("mission", CAMP_KEY), 2: ("mission", CAMP_KEY)})
+    units = [
+        archer(uid=2, x=13, y=11),
+        warrior(uid=1, x=13, y=10, **STRONG),
+    ]
+    game = camp_game(units, [])
+    policy = MilitaryPolicy()
+    policy._camps[(14, 10)] = 0
+    run(policy, game)
+    assert game.orders("move") == [("move", 1, 14, 10)]
+
+
+def test_ranged_shoots_first_and_the_melee_unit_finishes(with_plan):
+    with_plan({1: ("mission", CAMP_KEY), 2: ("mission", CAMP_KEY)})
+    units = [
+        warrior(uid=1, x=11, y=10, targets=[target(x=12, y=10, hp=45)]),
+        archer(uid=2, x=10, y=10, targets=[target(x=12, y=10, hp=45)]),
+    ]
+    game = MilitaryGame(units, [barbarian(x=12, y=10, hp=45)])
+    run(MilitaryPolicy(), game)
+    # The warrior has the lower id, but the archer shoots first, and the warrior then kills.
+    assert [a[1] for a in game.orders("attack")] == [2, 1]
+
+
+def test_a_ranged_unit_steps_to_a_tile_and_shoots_a_guard(with_plan):
+    with_plan({2: ("mission", CAMP_KEY)})
+    game = camp_game(
+        [archer(uid=2, x=11, y=10)],
+        [barbarian(x=14, y=10, hp=30, cs=8)],
+        cities=[city_info(x=8, y=10)],
+    )
+    game.replies["attack"] = RANGED_KILL
+    policy = policy_with_camp()
+    run(policy, game)
+    names = [a[0] for a in game.actions if a[0] in ("move", "attack")]
+    assert names[:2] == ["move", "attack"]  # Stepped, then shot, in the same turn.
+    assert game.orders("attack")[0][2:] == (14, 10)
+
+
+def test_a_hurt_melee_unit_of_the_mission_pulls_back_beside_the_city(with_plan):
+    with_plan({1: ("heal", "heal"), 3: ("defend", CITY)})
+    game = MilitaryGame(
+        [warrior(uid=1, x=13, y=10, health=40), warrior(uid=3, x=10, y=10)],
+        [],
+    )
+    run(MilitaryPolicy(), game)
+    moved = game.orders("move")
+    assert moved and moved[0][1] == 1  # Toward the city: the tile is held, so a tile beside it.
+    assert game.orders("heal") or game.orders("fortify")
+
+
+def test_the_campaign_clock_stands_still_while_a_unit_heals(with_plan):
+    def aside(healing):
+        with_plan({1: ("mission", CAMP_KEY), 4: ("heal", "heal")})
+        units = [warrior(uid=1, x=11, y=10, **STRONG)]
+        if healing:
+            units.append(warrior(uid=4, x=10, y=10, health=40))
+        game = camp_game(units, [barbarian(x=15, y=10, cs=5)])
+        policy = policy_with_camp()
+        policy._camp_turns[(14, 10), True] = (policy.settings.max_camp_turns, 20)
+        policy._camp_turns[(14, 10), False] = (policy.settings.camp_travel_turns, 20)
+        policy._mission[4] = ((14, 10), 19)
+        run(policy, game)
+        return (14, 10) in policy._camp_aside
+
+    assert aside(healing=False)  # Out of turns: set aside.
+    assert not aside(healing=True)  # A unit is healing: the clock waits for it.
+
+
+# ----- the attack counts the force behind it (issue 450) -----
+
+
+def _attack_game(with_plan, near_home, archer_step):
+    with_plan({1: ("mission", CAMP_KEY), 2: ("mission", CAMP_KEY)})
+    x = 12 if near_home else 40
+    units = [warrior(uid=1, x=x, y=10, targets=[target(x=x + 1, y=10)])]
+    if archer_step:
+        units.append(archer(uid=2, x=x - 2, y=10))  # Three from the target, range two.
+    game = MilitaryGame(units, [barbarian(x=x + 1, y=10)], cities=[city_info(x=10, y=10)])
+    run(MilitaryPolicy(DUEL), game)
+    return game
+
+
+def test_an_even_trade_next_to_our_city_with_ranged_support_is_taken(with_plan):
+    game = _attack_game(with_plan, near_home=True, archer_step=True)
+    assert [a[1] for a in game.orders("attack")] == [1]
+
+
+def test_the_same_trade_far_from_home_with_no_follow_up_is_not(with_plan):
+    game = _attack_game(with_plan, near_home=False, archer_step=False)
+    assert not game.orders("attack")
+
+
+def test_the_same_trade_next_to_our_city_without_support_is_not(with_plan):
+    game = _attack_game(with_plan, near_home=True, archer_step=False)
+    assert not game.orders("attack")
+
+
+def test_a_unit_on_no_job_of_the_plan_judges_its_attack_alone(with_plan):
+    with_plan({1: ("spare", "spare"), 2: ("mission", CAMP_KEY)})
+    x = 12
+    units = [
+        warrior(uid=1, x=x, y=10, targets=[target(x=x + 1, y=10)]),
+        archer(uid=2, x=x - 2, y=10),
+    ]
+    game = MilitaryGame(units, [barbarian(x=x + 1, y=10)], cities=[city_info(x=10, y=10)])
+    run(MilitaryPolicy(DUEL), game)
+    assert not game.orders("attack")
+
+
+# ----- the pure decisions -----
+
+S = ExecSettings()
+
+
+def verdict(**kw):
+    base = dict(
+        dealt=18.9, taken=30.5, hp_after=60, floor_hp=40, target_hp=100, followup=0.0,
+        near_home=False, ratio=1.0, variance=0.2, s=S,
+    )  # fmt: skip
+    return team_verdict(**{**base, **kw})[0]
+
+
+def test_team_verdict_refuses_the_even_trade_alone():
+    assert not verdict()
+
+
+def test_team_verdict_takes_it_beside_our_city_with_support_and_not_without():
+    assert verdict(near_home=True, followup=30)
+    assert not verdict(near_home=True, followup=0)
+    assert not verdict(near_home=False, followup=30)
+
+
+def test_team_verdict_takes_a_kill_the_follow_up_makes_anywhere():
+    assert verdict(target_hp=35, followup=40)
+
+
+def test_team_verdict_never_leaves_the_unit_under_its_floor():
+    assert not verdict(near_home=True, followup=500, hp_after=30)
+
+
+def test_strike_order_is_ranged_first_then_the_strongest_melee():
+    units = [
+        build_unit(u) for u in (warrior(uid=1), archer(uid=2), warrior(uid=3, combat_strength=12))
+    ]
+    assert [u.unit_id for u in strike_order(units)] == [2, 3, 1]
+
+
+def test_choose_shot_prefers_the_tile_the_guards_cannot_reach():
+    safe = ShotOption((12, 10), (14, 10), 0.4, False, 0.0, 0, True)
+    exposed = ShotOption((13, 10), (14, 10), 0.4, False, 0.3, 0, True)
+    best, nets = choose_shot([exposed, safe], 4.0, 2.0, 0.5, S)
+    assert best is safe and len(nets) == 2
+
+
+def test_choose_shot_declines_when_the_risk_outweighs_the_hit():
+    exposed = ShotOption((13, 10), (14, 10), 0.2, False, 0.6, 0, True)
+    assert choose_shot([exposed], 4.0, 2.0, 0.5, S)[0] is None
+
+
+def test_choose_shot_counts_a_screen_beside_the_tile():
+    bare = ShotOption((13, 10), (14, 10), 0.2, False, 0.05, 0, True)
+    screened = dataclasses.replace(bare, screens=1)
+    assert choose_shot([bare], 4.0, 2.0, 0.5, S)[0] is None
+    assert choose_shot([screened], 4.0, 2.0, 0.5, S)[0] is not None
+
+
+def test_commit_verdict_goes_in_when_everyone_assigned_has_rallied():
+    assert commit_verdict(3, 3, False)[0]
+    assert commit_verdict(3, 1, True)[0]
+    assert not commit_verdict(3, 1, False)[0]
+    assert not commit_verdict(2, 0, True)[0]
+
+
+def test_mission_phase_names_gather_approach_and_assault():
+    assert mission_phase(False, False, 0) == "gather"
+    assert mission_phase(True, False, 2) == "approach"
+    assert mission_phase(True, True, 2) == "assault"

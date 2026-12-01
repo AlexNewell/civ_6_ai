@@ -357,8 +357,12 @@ def camp_fight_turns(
         if not live:
             return turn
         standing = [u for u in units if u[1] > 0 and not u[2]]
-        screen = [u for u in standing if not u[0].ranged] or standing
         for g in live:
+            # Each guard picks among the fighters still standing after the blows before it: the
+            # melee screen while one is up, else a ranged unit (Codex, PR 449: a dead screen unit
+            # drew every later blow).
+            standing = [u for u in standing if u[1] > 0]
+            screen = [u for u in standing if not u[0].ranged] or standing
             if not screen:
                 break
             tgt = min(screen, key=lambda u: u[1])
@@ -636,6 +640,8 @@ def allocate(
             return s.spare_value
         if key == "heal":
             return heal_value(u, s)
+        if key not in targets:
+            return None  # The target is gone (a camp cleared, a city lost, a settler founded).
         walk = _walk(state, u, key, targets[key], s)
         if walk is None:
             return None
@@ -657,6 +663,8 @@ def allocate(
     fixed = dict(fixed or {})
     for uid, key in fixed.items():
         if uid in units:
+            if key not in targets and key not in ("heal", "spare"):
+                key = "spare"  # Its target is gone: the unit acted, its job is void.
             chosen[uid] = key
             if key in members:
                 members[key].append(units[uid])
@@ -687,6 +695,11 @@ def allocate(
         if key in members:
             members[key].append(units[uid])
             version[key] += 1
+            # A job's marginals can rise as it fills (the rounds model rewards complementary
+            # units), so a stale entry is no upper bound: value every waiting unit afresh.
+            for other in state.units:
+                if other.unit_id not in chosen:
+                    push(other, key)
 
     out = []
     for u in sorted(state.units, key=lambda x: x.unit_id):

@@ -568,3 +568,50 @@ def test_scouting_fades_with_the_game_turn_and_is_capped():
     assert scout_value(need, [warrior(2)], warrior(1), S, 10) < early
     two = [warrior(2), warrior(3)]
     assert scout_value(need, two, warrior(1), S, 10) < 0.1 * early
+
+
+# ----- Codex review findings on PR 449 -----
+
+
+def test_a_units_mission_value_is_refreshed_when_a_complementary_force_joins():
+    # Codex 4758836610: three Archers and a Warrior, a city at net 2, a camp of two guards.
+    camp = CampIn(5, 0, (GuardIn(30), GuardIn(25)), city_distance=5)
+    city = CityIn(1, 0, 0, net=2.0, hostile_turns=1.0)
+    units = [archer(1, 2, 0), archer(2, 2, 0), warrior(4, 2, 0)]
+    plan = allocate(camp_state(units, [city], camp=camp))
+    # Alone the Warrior adds nothing to the camp (it would cover the city); after the Archers
+    # join, it completes the force.
+    assert sorted(plan.on(camp_key(camp))) == [1, 2, 4]
+
+
+def test_replan_survives_a_fixed_units_target_being_removed():
+    # Codex 4759106353: the camp a unit acted on is gone.
+    camp = CampIn(10, 0, (GuardIn(25),), city_distance=5)
+    state = camp_state([archer(1, 0, 0), archer(2, 0, 0)], [CityIn(1, 0, 0)], camp=camp)
+    plan = allocate(state)
+    assert plan.by_unit()[1].key == camp_key(camp)
+    new = replan(replace(state, camps=()), plan, {1})
+    assert {a.unit_id for a in new.assignments} == {1, 2}
+    assert new.by_unit()[1].job == "spare"  # Its job is void; it has acted.
+
+
+def test_a_dead_fighter_is_not_a_guards_target():
+    # Codex 4759595992: two Archers and two 50 HP Warriors against four strength-20 guards.
+    force = [fighter(archer(1)), fighter(archer(2)), fighter(warrior(3, hp=50)),
+             fighter(warrior(4, hp=50))]  # fmt: skip
+    assert camp_fight_turns(force, (GuardIn(20),) * 4, S) == 14
+
+
+def test_the_live_adapter_keeps_an_unreachable_route_unreachable():
+    # Codex 4758836630: the movement service says None; the policy's hex fallback must not hide it.
+    from types import SimpleNamespace as NS
+
+    from civ6_ai.role_plan import _walk_turns
+
+    mv = NS(walk_turns=lambda start, goal, moves: None)
+    pol = NS(_walk_turns=lambda unit, goal, here: 3)
+    unit = NS(max_moves=2.0)
+    assert _walk_turns(pol, mv, unit, (5, 5), (0, 0)) is None
+    mv2 = NS(walk_turns=lambda start, goal, moves: 4)
+    assert _walk_turns(pol, mv2, unit, (5, 5), (0, 0)) == 4.0
+    assert _walk_turns(pol, None, unit, (5, 5), (0, 0)) == 3.0  # No terrain: the hex estimate.

@@ -76,6 +76,15 @@ def take_stats() -> dict[str, Any] | None:
     return stats.fields() if stats.plans else None
 
 
+def _walk_turns(policy: Any, mv: Any, unit: Any, goal: tuple[int, int], here: tuple[int, int]):
+    """Walk turns of the unit to the goal. With terrain known the movement service's answer is
+    kept, None (no route) included; the policy's hex estimate stands in only with no terrain."""
+    if mv is None:
+        return float(policy._walk_turns(unit, goal, here))
+    got = mv.walk_turns(here, goal, max(1.0, unit.max_moves))
+    return None if got is None else float(got)
+
+
 def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     """The allocator's inputs from the policy and the turn's `_Turn`. Reads memory only."""
     s = policy.settings
@@ -146,9 +155,7 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
     by_id = {u.unit_id: u for u in t.mine}
     for au in units:
         for key, goal in targets.items():
-            walk[(au.unit_id, key)] = float(
-                policy._walk_turns(by_id[au.unit_id], goal, (au.x, au.y))
-            )
+            walk[(au.unit_id, key)] = _walk_turns(policy, mv, by_id[au.unit_id], goal, (au.x, au.y))
     return AllocState(t.turn, units, tuple(cities), tuple(camps), tuple(settlers), tuple(recon),
                       walk, previous)  # fmt: skip
 

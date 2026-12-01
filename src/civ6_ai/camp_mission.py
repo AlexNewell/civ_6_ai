@@ -93,11 +93,11 @@ class MissionSettings:
     # per unit still to be built (production fills it only when the camp blocks expansion), and a
     # flat cost where no drafted unit can walk to the camp at all.
     target_walk_weight: float = 0.5
-    need_weight: float = 0.15
-    # Attacks beyond this add no cost: such a camp is out of reach of any force this empire could
-    # draft (production adds at most `camp_max_build` units), and a guard that swings from 20 to
-    # 190 attacks seen on one turn and not the next must not swing the target with it.
-    need_cap: float = 30.0
+    need_weight: float = 0.3  # Per turn the rounds model says the force takes (issue 398).
+    # Turns beyond this add no cost: such a camp is out of reach of any force this empire could
+    # draft (production adds at most `camp_max_build` units), and a guard seen on one turn and not
+    # the next must not swing the target with it.
+    need_cap: float = 15.0  # Turns: the model's horizon is 14.
     shortfall_weight: float = 1.0
     unreachable_cost: float = 10.0
     # The camp the force is on stays the target while its score is within this of the best
@@ -135,6 +135,19 @@ class MissionSettings:
     keep_defenders: int = 1  # Units a city keeps (inside and beside it) when one is drafted.
     # A unit costing more than this is not drafted: garrison 4.0 plus about 10 turns of walking.
     draft_ceiling: float = 8.0
+    # ----- frontier and interior cities (issue 398, the owner's peninsula) -----
+    # A city is interior when no known hostile unit or camp can walk to it within this many turns
+    # (the movement service's walk) and the ground around it is read. Clearing the eastern camp
+    # left Antioch with no threat that could reach it, and its garrison joined the offence.
+    interior_walk_turns: float = 4.0
+    # Unread ground around a city counts as risk, not as safe: this times the unread share of the
+    # tiles within `interior_fog_radius`, against `frontier_threshold` (half unread is frontier).
+    fog_risk_weight: float = 2.0
+    interior_fog_radius: int = 4
+    frontier_threshold: float = 1.0
+    # An interior city's garrison costs this to draft (a frontier one `garrison_cost`), and the
+    # keep-a-defender rule does not apply to it.
+    interior_garrison_cost: float = 1.0
     # ----- muster tile (ported from PR 411; lower scores better) -----
     muster_walk_weight: float = 1.0
     muster_near_weight: float = 0.6
@@ -407,6 +420,7 @@ class Draftee:
     defenders: int = 0
     city_threatened: bool = False
     city_short: bool = False
+    interior: bool = False  # Its city is interior: no hostile or camp reaches it (issue 398).
     recent_escort: bool = False  # Settling reserved it as an escort last turn.
     on_mission: bool = False  # Already in this camp's force.
     survey_over: bool = True  # An explorer's survey window has closed.
@@ -424,6 +438,14 @@ def draft_cost(
 ) -> float:
     """What drafting the unit costs: its tier, its walk, a threatened city, the last defender of
     its city; less the bonus for a unit already in the force."""
+    if d.tier == GARRISON and d.interior:
+        return (
+            s.interior_garrison_cost
+            + s.draft_walk_weight
+            * (s.unreachable_cost * 10 if d.walk_turns is None else d.walk_turns)
+            - (s.stick_bonus if d.on_mission else 0.0)
+            + (s.escort_cost if d.recent_escort else 0.0)
+        )
     if d.tier == GARRISON:
         cost = s.garrison_cost
     elif d.tier == EXPLORER:
@@ -491,6 +513,21 @@ def draft_force(
         else:
             left[d.unit_id] = "not needed"
     return Draft(tuple(drafted), done, left)
+
+
+# ----- frontier or interior (new) -----
+
+
+def frontier_score(walks: Iterable[float | None], unread_share: float, s: MissionSettings) -> float:
+    """How exposed a city is: each known hostile unit or camp that walks to it within
+    `interior_walk_turns` counts one (a walk of None, no way, counts none), and the unread share of
+    the ground around it counts `fog_risk_weight` times: unexplored approaches are a risk."""
+    near = sum(1 for w in walks if w is not None and w <= s.interior_walk_turns)
+    return near + s.fog_risk_weight * unread_share
+
+
+def is_interior(score: float, s: MissionSettings) -> bool:
+    return score < s.frontier_threshold
 
 
 # ----- the muster tile (ported) -----
@@ -582,6 +619,7 @@ class CampMission:
     waits: list[int] = field(default_factory=list)  # Units whose moves were ended this turn.
     # A committed force that fell short of the need and is gathering again: still the camp the
     # force is on, so the target keeps its stick (alternating guards must not flip it).
+    cities: dict[str, str] = field(default_factory=dict)  # City name to frontier or interior.
     regrouping: bool = False
     aborted_setbacks: int = 0  # The setbacks that ended it, kept against a reopening.
 
@@ -626,6 +664,7 @@ class CampMission:
             "setbacks": self.setbacks,
             "losses": self.losses,
             "waits": sorted(self.waits),
+            "cities": dict(sorted(self.cities.items())),
             "left": {str(k): v for k, v in sorted(self.released.items())},
             "outcome": self.outcome,
             "reason": self.reason,

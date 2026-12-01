@@ -1986,7 +1986,7 @@ def test_a_camp_near_a_city_becomes_a_plan_when_nothing_is_spare(caplog):
     assert plan is not None and plan.target == (55, 7)
     assert not camp_orders(policy)  # Too few spare units: nothing is sent yet.
     assert plan.units_wanted >= 1 and not plan.met
-    assert plan.needed > plan.available  # Attacks from simulated combat, not strength.
+    assert plan.needed <= plan.available and plan.ranged_needed >= 1  # Rounds, in roles.
     assert plan.units_available == 1  # One of Constantinople's two is released.
     assert plan.eta >= plan.units_wanted * MilitarySettings().camp_build_turns
     lines = [r.message for r in caplog.records if "military_camp_plan" in r.message]
@@ -2027,9 +2027,9 @@ def test_a_weak_defender_needs_a_smaller_force_than_a_strong_one():
     _, _, strong = run20_turn100()
     game, policy, weak = run20_turn100(defender_cs=10)
     run(policy, game)
-    assert weak.camp_plan.needed < camp_attacks_needed(
-        [], [man_at_arms(45)], W
-    )  # Reference units, since the weak camp's force is on hand: fewer attacks.
+    from civ6_ai.policies.military import camp_need
+
+    assert weak.camp_plan.needed < camp_need([], [man_at_arms(45)], W, MilitarySettings()).turns
     assert strong.camp_plan is None  # Not run yet.
 
 
@@ -2084,15 +2084,17 @@ def test_the_plan_is_cleared_when_no_camp_is_known():
 
 
 def test_plan_camp_force_counts_units_to_build():
-    from civ6_ai.policies.military import plan_camp_force
+    from civ6_ai.policies.military import camp_need, plan_camp_force
 
     settings = MilitarySettings()
     thug = man_at_arms(45)
     ours = [build_unit(unit_info(unit_id=i, unit_index=i, combat_strength=20)) for i in (1, 2)]
-    needed, have, wanted, kind = plan_camp_force(ours, [thug], W, settings)
-    assert needed == camp_attacks_needed(ours, [thug], W) > have == 2 * W.camp_strike_turns
-    assert wanted == min(settings.camp_max_build, math.ceil((needed - have) / W.camp_strike_turns))
-    assert kind == "ranged"  # The force is all melee.
+    turns, allowed, wanted, kind = plan_camp_force(ours, [thug], W, settings)
+    assert turns <= allowed == settings.camp_max_turns  # The completed force clears it.
+    assert 1 <= wanted <= settings.camp_max_build
+    assert kind == "ranged"  # Ranged first: it attacks without taking the blow back.
+    need = camp_need(ours, [thug], W, settings)
+    assert need.ranged >= 1 and need.melee == 2 and not need.met
     assert plan_camp_force(ours, [], W, settings)[2] == 0
 
 
@@ -2230,7 +2232,7 @@ def test_the_gathered_force_waits_until_it_meets_the_need():
     policy._camp_memory[(14, 10)] = [(20, (man_at_arms(24),))]
     run(policy, game)
     waits = [d for d in camp_orders(policy) if "waiting" in d.reason]
-    assert {d.unit_id for d in waits} == {1, 2}
+    assert {d.unit_id for d in waits} == {2}  # Unit 1 is not needed: the pair 2 and 3 clear it.
     assert not policy._committed
     (move,) = [m for m in game.orders("move") if m[1] == 3]
     assert hex_distance(move[2], move[3], 14, 10) == MilitarySettings().camp_muster_radius
@@ -2365,8 +2367,7 @@ def test_each_turn_the_force_does_not_commit_the_reason_need_gap_and_city_holds_
         run(policy, game)
     (row,) = hold_lines(caplog)
     assert row["turn"] == 100 and row["camp"] == [55, 7]
-    assert row["reason"] and row["needed"] > row["available"]
-    assert row["gap"] == pytest.approx(row["needed"] - row["available"])
+    assert row["reason"] and row["gap"] == state.camp_plan.units_wanted >= 1
     assert set(row["held"]) == {"Constantinople", "Thessalonica"}
     assert row["held"]["Constantinople"]["inside"] == 2
     assert row["held"]["Thessalonica"]["free"] == 0

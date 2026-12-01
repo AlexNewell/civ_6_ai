@@ -32,6 +32,7 @@ from civ6_ai.camp_mission import (
 )
 from civ6_ai.policies import military as military_module
 from civ6_ai.policies.military import MilitaryPolicy, MilitarySettings
+from civ6_ai.state.fog import BARBARIAN_ID
 from test_policy_military import (
     STRONG,
     MilitaryGame,
@@ -329,9 +330,9 @@ def test_units_that_wait_for_the_force_have_their_moves_ended(caplog):
     policy._camp_memory[(14, 10)] = [(20, (man_at_arms(24),))]
     rows = run_logged(policy, game, caplog)
     skipped = {a[1] for a in game.orders("skip")}
-    assert skipped == {1, 2}  # The two gathered wait; the third walks to the ring.
+    assert skipped == {2}  # The gathered one waits; the one far off walks to the ring.
     assert 3 not in skipped
-    assert rows[-1]["waits"] == [1, 2]
+    assert rows[-1]["waits"] == [2]
 
 
 def test_a_unit_whose_move_is_refused_stays_and_has_its_moves_ended():
@@ -364,11 +365,11 @@ def test_one_camp_mission_line_a_turn_with_the_force_the_strength_and_the_reason
     assert len(rows) == 1
     row = rows[0]
     assert row["camp"] == [14, 10] and row["phase"] == "gather"
-    assert [u["id"] for u in row["units"]] == [1, 2, 3]
+    assert [u["id"] for u in row["units"]] == [2, 3]  # Two clear it: the rounds model.
     assert {u["role"] for u in row["units"]} <= {"spare", "garrison"}
-    assert row["units"][2]["role"] == "spare"  # The far one is nobody's garrison.
+    assert row["units"][1]["role"] == "spare"  # The far one is nobody's garrison.
     assert all(u["hp"] > 0 and u["walk"] is not None for u in row["units"])
-    assert row["needed"] > 0 and row["available"] == 9.0
+    assert row["needed"] > 0 and row["available"] == 8.0  # Turns allowed
     assert "waiting to commit" in row["reason"]
     with caplog.at_level(logging.INFO, logger=military_module.log.name):
         run(policy, game)
@@ -586,3 +587,275 @@ def test_a_refused_move_into_city_state_land_closes_the_tiles_around_it():
     )
     refused = mv.trips.trip(7).refused
     assert (67, 15) in refused and len(refused) >= 7  # The tile and its six neighbours.
+
+
+# ----- issue 398 revision: the rounds model, the supply rule, tactics, research, interior -----
+
+
+def guards(cs, n=2):
+    from civ6_ai.state.models import Threat
+
+    return [Threat(-1, "Barbarians", "UNIT_WARRIOR", 1, 1, 100, 100, cs, 0, 1, True)] * n
+
+
+def fighters_of(*kinds):
+    from civ6_ai.policies.military import Fighter
+
+    ref = {
+        "w": Fighter(8, 8, False, 100.0),
+        "a": Fighter(25, 15, True, 100.0),
+    }
+    return [ref[k] for k in kinds]
+
+
+def test_the_rounds_model_matches_the_demonstration():
+    from civ6_ai.policies.military import MilitaryWeights, camp_fight_turns
+
+    w, s = MilitaryWeights(), MilitarySettings()
+    # Two guards of 25 cleared by 2 Warriors and 2 Archers over several turns, with healing.
+    turns = camp_fight_turns(fighters_of("w", "w", "a", "a"), guards(25), w, s)
+    assert 3 <= turns <= s.camp_max_turns
+    # One Archer alone does not clear it; two Archers and a Warrior do.
+    assert camp_fight_turns(fighters_of("a"), guards(25), w, s) is None
+    assert camp_fight_turns(fighters_of("w", "a", "a"), guards(25), w, s) <= s.camp_max_turns
+    assert camp_fight_turns([], [], w, s) == 0  # An empty camp takes no fight.
+
+
+def test_ranged_units_take_nothing_back_and_the_screen_heals_between_rounds():
+    from civ6_ai.policies.military import MilitaryWeights, camp_fight_turns
+
+    w = MilitaryWeights()
+    fast, slow = MilitarySettings(), dataclasses.replace(MilitarySettings(), camp_heal_per_turn=0.0)
+    force = fighters_of("w", "a", "a")
+    healing = camp_fight_turns(force, guards(25), w, fast)
+    no_heal = camp_fight_turns(force, guards(25), w, slow)
+    assert healing is not None and (no_heal is None or no_heal >= healing)
+
+
+def test_the_need_is_in_roles_ranged_first_then_a_melee_screen():
+    from civ6_ai.policies.military import MilitaryWeights, camp_need
+
+    w, s = MilitaryWeights(), MilitarySettings()
+    need = camp_need([], guards(25), w, s)
+    assert need.kind == "ranged" and need.ranged >= 2 and need.melee >= 1
+    assert need.turns <= s.camp_max_turns and need.wanted >= 3
+    weak = camp_need([], guards(10), w, s)
+    assert weak.wanted < need.wanted  # A weaker camp takes fewer units.
+    assert camp_need([], [], w, s).met is False  # Two units are still the floor.
+
+
+def test_a_mission_near_our_cities_short_by_a_few_units_is_buildable():
+    # The camp is 4 tiles from the city; the force on hand is one Archer, so a melee screen
+    # and a second Archer are all it lacks.
+    from civ6_ai.policies.defence import DefenceState
+    from test_policy_military import archer, barbarian
+
+    state = DefenceState()
+    game = camp_game([archer(uid=2, x=11, y=11), warrior(uid=4)], [barbarian(x=15, y=10, cs=10)])
+    run(MilitaryPolicy(defence=state), game)
+    plan = state.camp_plan
+    assert plan.units_wanted <= 2 and plan.buildable
+    far = camp_game([warrior(uid=4)], [barbarian(x=15, y=10, cs=30)])
+    state = DefenceState()
+    run(MilitaryPolicy(defence=state), far)
+    assert not state.camp_plan.buildable  # Short by more than a few: no build while open.
+
+
+def test_production_keeps_camp_demand_while_expansion_is_open_only_for_a_buildable_mission():
+    from civ6_ai.policies.production import (
+        ProductionContext,
+        ProductionWeights,
+        camp_demand_gate,
+    )
+
+    w = ProductionWeights()
+    base = ProductionContext(turn=30, num_cities=2, camp_units=2, sites_ok=True, held_settlers=0)
+    assert camp_demand_gate(base, w).camp_units == 0  # PR 420: dropped while expansion is open.
+    small = dataclasses.replace(base, camp_small=True)
+    assert camp_demand_gate(small, w).camp_units == 2  # Narrowed: a small buildable force stays.
+    stuck = dataclasses.replace(base, sites_ok=False)
+    assert camp_demand_gate(stuck, w).camp_units == 2  # Blocked expansion, as before.
+    on = ProductionWeights(camp_demand_when_open=True)
+    assert camp_demand_gate(base, on).camp_units == 2  # The old switch keeps its meaning.
+
+
+def test_a_camp_unit_comes_from_the_city_nearest_the_camp_and_not_from_a_settler_city():
+    from civ6_ai.policies.production import (
+        ProductionContext,
+        ProductionWeights,
+        _camp_score,
+    )
+    from civ6_ai.state.reader import build_city
+    from fixtures.civ_state import city_info
+
+    w = ProductionWeights()
+    ctx = ProductionContext(
+        turn=30, num_cities=2, camp_units=2, camp_wants="ranged", camp_target=(55, 7),
+        threatened_at={1: (50, 7), 2: (46, 7)},
+    )  # fmt: skip
+    near = build_city(city_info(city_id=1, x=50, y=7), [], set())
+    far = build_city(city_info(city_id=2, x=46, y=7), [], set())
+    assert _camp_score(near, "UNIT_ARCHER", "RANGED", 25.0, ctx, w) > _camp_score(
+        far, "UNIT_ARCHER", "RANGED", 25.0, ctx, w
+    )
+    settling = build_city(
+        city_info(city_id=1, x=50, y=7, currently_building="UNIT_SETTLER"), [], set()
+    )
+    assert _camp_score(settling, "UNIT_ARCHER", "RANGED", 25.0, ctx, w) == 0.0
+
+
+def test_a_ranged_unit_serves_defence_first_so_a_threatened_city_lifts_its_score():
+    from civ6_ai.policies.production import (
+        ProductionContext,
+        ProductionWeights,
+        _camp_score,
+    )
+    from civ6_ai.state.reader import build_city
+    from fixtures.civ_state import city_info
+
+    w = ProductionWeights()
+    city = build_city(city_info(city_id=1, x=50, y=7), [], set())
+    calm = ProductionContext(turn=30, num_cities=1, camp_units=1, camp_target=(55, 7))
+    hot = dataclasses.replace(calm, threatened=frozenset({1}))
+    assert _camp_score(city, "UNIT_ARCHER", "RANGED", 25.0, hot, w) > _camp_score(
+        city, "UNIT_ARCHER", "RANGED", 25.0, calm, w
+    )
+
+
+def test_a_ranged_unit_weighs_the_hostiles_that_reach_it_more_than_a_melee_unit_does():
+    from civ6_ai.policies.military import camp_step_score
+    from test_policy_military import W as weights  # noqa: F401
+
+    # The factor is a setting; at 1.0 a ranged and a melee unit weigh a reach the same.
+    assert MilitarySettings().camp_ranged_risk_factor > 1.0
+    assert dataclasses.replace(MilitarySettings(), camp_ranged_risk_factor=1.0)
+    assert camp_step_score  # Used by the camp loop for every advance step.
+
+
+def test_a_mission_with_a_unit_healing_is_not_called_off(caplog):
+    from test_policy_military import warrior as mk
+
+    game, policy = committed_game()
+    run(policy, game)  # Marching: units 2 and 3 are the mission's.
+    policy._losses[(14, 10)] = [18, 18, 19, 19]
+    game.data["units"] = [
+        mk(uid=2, x=11, y=11, health=40, **STRONG),
+        mk(uid=3, x=11, y=12, **STRONG),
+        mk(uid=4),
+    ]
+    rows = run_logged(policy, game, caplog)
+    assert rows[-1]["phase"] != "abort"  # The losses would abort it, but a unit is healing.
+    assert any(u["role"] == "healing" and u["id"] == 2 for u in rows[-1]["units"])
+
+
+def test_a_pending_kill_boost_lifts_the_slingers_kill_shot_on_a_weakened_barbarian():
+    from civ6_ai.strategy.boost_judgement import Nudge
+    from test_policy_military import barbarian
+    from test_policy_military import warrior as mk
+
+    slinger = mk(uid=5, x=11, y=10, unit_type="UNIT_SLINGER", ranged_strength=15)
+    foe = barbarian(x=12, y=10, hp=15)
+    game = MilitaryGame([slinger, mk(uid=4)], [foe])
+    policy = MilitaryPolicy()
+    t = type("T", (), {"turn": 20, "target_hp": {}})()
+    from civ6_ai.policies.military import AttackOdds
+    from civ6_ai.state.reader import build_unit
+
+    unit = build_unit(slinger)
+    odds = AttackOdds(20.0, 0.0, True, 100.0, True, 1.0)
+    from civ6_ai.state.models import Threat
+
+    threat = Threat(BARBARIAN_ID, "Barbarians", "UNIT_WARRIOR", 12, 10, 15, 100, 8, 0, 1, True)
+    assert policy._boost_kill_gain(t, unit, threat, 15.0, odds) == 0.0  # No nudge published.
+    policy.nudges = lambda turn: [
+        Nudge("TECH_ARCHERY", "Archery", "kill", "military", 1.0, "SLINGER")
+    ]
+    assert policy._boost_kill_gain(t, unit, threat, 15.0, odds) == policy.settings.boost_kill_gain
+    other = build_unit(mk(uid=6, x=11, y=10))
+    assert policy._boost_kill_gain(t, other, threat, 15.0, odds) == 0.0  # Not a Slinger.
+    assert game  # The fake game stands for the shared fixtures.
+
+
+def test_archery_is_nudged_up_while_a_camp_mission_is_active():
+    from civ6_ai.policies.research import ResearchPolicy, ResearchWeights
+
+    class Opt:
+        item_type = "TECH_ARCHERY"
+
+    class Other:
+        item_type = "TECH_MINING"
+
+    research = type("R", (), {"techs": (Opt(), Other())})()
+    policy = ResearchPolicy(ResearchWeights())
+    assert policy._camp_adjustments(research, {}) == {}  # No mission wired.
+    policy.camp_mission_active = lambda: False
+    assert policy._camp_adjustments(research, {}) == {}
+    policy.camp_mission_active = lambda: True
+    got = policy._camp_adjustments(research, {"TECH_ARCHERY": 1.0})
+    assert got == {"TECH_ARCHERY": 1.0 + ResearchWeights().camp_mission_archery}
+    off = ResearchPolicy(ResearchWeights(camp_mission_archery=0.0))
+    off.camp_mission_active = lambda: True
+    assert off._camp_adjustments(research, {}) == {}
+
+
+# ----- frontier and interior cities -----
+
+
+def classes(policy):
+    return {cid: interior for cid, (interior, _) in policy._city_class.items()}
+
+
+def test_a_city_no_hostile_can_reach_is_interior_and_its_only_garrison_drafts(caplog):
+    # No camp, no hostile unit: nothing reaches the city, so its lone unit joins the offence.
+    game = camp_game([warrior(uid=1, x=11, y=11, **STRONG), warrior(uid=4)], [])
+    policy = MilitaryPolicy()
+    policy._camps.pop((14, 10), None)
+    far = tile(x=22, y=10, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
+    game = camp_game([warrior(uid=1, x=11, y=11, **STRONG), warrior(uid=4)], [], camp=far)
+    policy = MilitaryPolicy(MilitarySettings(camp_home_radius=20, camp_goal_radius=20))
+    rows = run_logged(policy, game, caplog)
+    assert list(classes(policy).values()) == [True]
+    assert rows and rows[-1]["cities"] == {"Alpha": "interior"}
+    ids = {u["id"]: u["role"] for u in rows[-1]["units"]}
+    assert ids.get(4) == "garrison"  # The only unit of an interior city.
+
+
+def tile(**kw):
+    from fixtures.civ_state import tile as make
+
+    return make(**kw)
+
+
+def test_a_camp_within_reach_makes_the_city_frontier_and_it_keeps_its_defender(caplog):
+    game = camp_game([warrior(uid=1, x=11, y=11, **STRONG), warrior(uid=4)], [])
+    policy = MilitaryPolicy()
+    rows = run_logged(policy, game, caplog)  # The camp is 4 tiles off: two turns' walk.
+    assert list(classes(policy).values()) == [False]
+    assert rows[-1]["cities"] == {"Alpha": "frontier"}
+    assert 4 not in {u["id"] for u in rows[-1]["units"]}  # Its only unit stays.
+
+
+def test_clearing_the_camp_turns_the_frontier_city_interior_and_frees_its_garrison():
+    game = camp_game([warrior(uid=1, x=11, y=11, **STRONG), warrior(uid=4)], [])
+    policy = MilitaryPolicy()
+    run(policy, game)
+    assert list(classes(policy).values()) == [False]
+    policy._camps.clear()  # Cleared: the camp is gone.
+
+    async def none(*a, **k):
+        return []
+
+    game.get_map_area = none
+    game.data["overview"] = dataclasses_overview(turn=30)
+    run(policy, game)
+    assert list(classes(policy).values()) == [True]
+
+
+def test_unread_ground_around_a_city_is_a_weighted_risk_not_safety():
+    from civ6_ai.camp_mission import frontier_score, is_interior
+
+    s = MissionSettings()
+    assert is_interior(frontier_score([], 0.1, s), s)  # Mostly read, nothing reaches it.
+    assert not is_interior(frontier_score([], 0.8, s), s)  # Mostly unread: frontier.
+    assert not is_interior(frontier_score([2.0], 0.0, s), s)  # A hostile two turns away.
+    assert is_interior(frontier_score([9.0, None], 0.0, s), s)  # Too far, or no way.

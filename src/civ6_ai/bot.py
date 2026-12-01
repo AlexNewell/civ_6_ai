@@ -408,6 +408,8 @@ def build_orchestrator(
         boost_inputs=BoostInputs(game=lambda: shared_game[0], builder=builder, military=military),
         nudge_board=nudge_board,
     )
+    research_policy.camp_mission_active = lambda: bool(military.missions.live())  # Archery (398).
+    military.nudges = nudge_board.current  # The Archery kill boost (398, 344).
     gold = GoldPolicy(
         defence=defence,
         plans=production.planner.book,

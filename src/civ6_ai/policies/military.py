@@ -73,6 +73,8 @@ from civ6_ai.camp_mission import (
     choose_target,
     commit_verdict,
     draft_force,
+    frontier_score,
+    is_interior,
     next_phase,
     progressed,
     reopen_verdict,
@@ -337,6 +339,29 @@ class MilitarySettings:
     # nothing spare, so never attacked).
     camp_goal_radius: int = 8
     camp_max_build: int = 4  # Units asked of production for one camp at a time.
+    # Issue 398: the rounds model of a camp fight (`camp_fight_turns`). Calibrated on the owner's
+    # demonstration on STD_T1_03: two guards cleared by 2 to 4 units over several turns, the
+    # ranged units never hit, the melee screen healing between fights (84 to 32 to 92 health).
+    camp_max_turns: int = 8  # A force clears the camp when the model says it takes this or fewer.
+    camp_horizon: int = 14  # Rounds simulated before a camp is called out of reach of the force.
+    camp_retreat_hp: float = 0.5  # A unit under this share of its health steps back to heal.
+    camp_heal_per_turn: float = 15.0  # Health a stepped-back unit regains a turn (32 to 92 in 4).
+    camp_guard_sortie: float = 0.5  # The share of a guard's blow that lands: guards often stay.
+    camp_melee_attack_ratio: float = 0.5  # A melee unit attacks when the blow back is under this.
+    camp_ref_ranged: float = 25.0  # A ranged unit still to be built (an Archer's attack).
+    camp_ref_ranged_defence: float = 15.0
+    camp_ref_melee: float = 8.0  # A melee screen still to be built (a Warrior).
+    # The mission is short by few enough units to build: at most this many, in a camp whose walk
+    # from our nearest city is at most `camp_build_walk` turns (the movement service's cost).
+    camp_small_shortfall: int = 2
+    camp_build_walk: float = 6.0
+    # A ranged unit weighs the hostiles that reach a tile this many times a melee unit does: it
+    # attacks from tiles a guard cannot reach this turn (`threat_reach`), or not at all.
+    camp_ranged_risk_factor: float = 2.0
+    # Gain for the unit that gets the kill a pending boost wants (the Archery eureka: kill a
+    # barbarian with a Slinger, issues 302, 322, 344). Read from the research policy's nudges.
+    boost_kill_gain: float = 3.0
+    use_boost_nudges: bool = True  # Inert unless the research policy makes nudges (off by default).
     camp_build_turns: int = 4  # Turns counted for each unit still to be built, in the ETA.
     # Issue 398: the camp mission's weights (target value, force drafting, commit and abort). The
     # timers they replace (an 8-turn assault limit, a 20-turn travel limit, a 25-turn suspension
@@ -505,6 +530,11 @@ class CampPlan:
     defender: float = 0.0
     defender_ranged: float = 0.0
     committed: bool = False  # The gathered force met the need and is going in.
+    # Issue 398: the camp is near our cities and short by a few units: production may build them
+    # while expansion is open (PR 420's rule, narrowed).
+    buildable: bool = False
+    melee_needed: int = 0  # Roles the camp takes in all (the rounds model), and the turns.
+    ranged_needed: int = 0
 
     @property
     def met(self) -> bool:
@@ -807,6 +837,8 @@ def camp_step_score(
     gain += s.camp_cover_gain * min(len(soldiers), 2)
     gain += s.camp_escape_gain * max(0.0, here_exposure - exposure)
     risk = s.camp_risk_weight * exposure * (s.camp_advance_risk_factor if advancing else 1.0)
+    if unit.ranged_strength > 0:
+        risk *= s.camp_ranged_risk_factor  # A ranged unit shoots from where no guard reaches.
     penalty = s.camp_group_weight * gap
     return StepScore(risk, penalty, gain, gain - risk - penalty, exposure, gap)
 
@@ -843,39 +875,164 @@ def camp_matchup(
     return odds
 
 
+@dataclass(frozen=True)
+class Fighter:
+    """One unit of a camp fight as the rounds model sees it (issue 398)."""
+
+    strength: float  # What it attacks with (ranged strength for a ranged unit).
+    defence: float  # Its combat strength: what a guard's blow is weighed against.
+    ranged: bool
+    hp: float
+    max_hp: float = 100.0
+
+
+def fighter(unit: Unit) -> Fighter:
+    ranged = unit.ranged_strength > 0
+    strength = unit.ranged_strength if ranged else unit.combat_strength
+    return Fighter(float(strength), float(unit.combat_strength), ranged, float(unit.hp),
+                   float(unit.max_hp))  # fmt: skip
+
+
+def reference_fighter(kind: str, settings: "MilitarySettings") -> Fighter:
+    """A unit still to be built: a ranged unit (an Archer) or a melee screen (a Warrior)."""
+    if kind == "ranged":
+        r = settings.camp_ref_ranged
+        return Fighter(r, settings.camp_ref_ranged_defence, True, 100.0)
+    return Fighter(settings.camp_ref_melee, settings.camp_ref_melee, False, 100.0)
+
+
+def camp_fight_turns(
+    force: Iterable[Fighter],
+    defenders: Iterable[Threat],
+    weights: MilitaryWeights,
+    settings: "MilitarySettings",
+) -> int | None:
+    """Turns the force takes to kill every guard of a camp, fought in rounds over several turns
+    (issue 398, calibrated on the owner's demonstration: two guards cleared by 2 to 4 units over
+    several turns, with healing between rounds). Each turn:
+
+    - ranged units shoot the strongest guard and take nothing back from a melee guard;
+    - a melee unit attacks when the blow it takes back is under `camp_melee_attack_ratio` of its
+      health, and otherwise stands as the screen;
+    - each live guard then strikes (`camp_guard_sortie` of the expected blow: a camp's guards
+      do not always leave it), at the melee screen while one is up, else at a ranged unit;
+    - a unit under `camp_retreat_hp` of its health steps back and heals `camp_heal_per_turn`
+      a turn, and rejoins at `camp_min_hp`; a unit at 0 is dead.
+
+    None when the guards are still alive after `camp_horizon` turns or no unit is left."""
+    guards = [
+        [d.combat_strength + weights.assumed_defender_bonus, float(d.hp), float(d.combat_strength)]
+        for d in defenders
+    ]
+    if not guards:
+        return 0
+    units = [[f, f.hp, False] for f in force]  # fighter, hp, stepped back
+    s = settings
+    for turn in range(1, s.camp_horizon + 1):
+        for u in units:
+            f, hp, away = u
+            live = [g for g in guards if g[1] > 0]
+            if hp <= 0 or away or not live:
+                continue
+            g = max(live, key=lambda x: x[0])
+            dealt = expected_damage(f.strength, g[0])
+            if f.ranged:
+                g[1] -= dealt
+                continue
+            back = expected_damage(g[2], f.defence)
+            if back < s.camp_melee_attack_ratio * hp:
+                g[1] -= dealt
+                if g[1] > 0:
+                    u[1] -= back
+        live = [g for g in guards if g[1] > 0]
+        if not live:
+            return turn
+        standing = [u for u in units if u[1] > 0 and not u[2]]
+        screen = [u for u in standing if not u[0].ranged] or standing
+        for g in live:
+            if not screen:
+                break
+            tgt = min(screen, key=lambda u: u[1])
+            tgt[1] -= s.camp_guard_sortie * expected_damage(g[2], tgt[0].defence)
+        for u in units:
+            f, hp, away = u
+            if hp <= 0:
+                continue
+            if away:
+                u[1] = min(f.max_hp, hp + s.camp_heal_per_turn)
+                u[2] = u[1] < s.weights.camp_min_hp * f.max_hp
+            elif hp < s.camp_retreat_hp * f.max_hp:
+                u[2] = True
+        if not any(u[1] > 0 for u in units):
+            return None
+    return None
+
+
+@dataclass(frozen=True)
+class CampNeed:
+    """What a camp asks of units (issue 398), in roles and turns, not attacks."""
+
+    turns: int  # Turns the completed force takes (`camp_horizon` + 1 when it never does).
+    melee: int  # Melee screens the whole force holds, with those still to be built.
+    ranged: int
+    wanted: int  # Units to add.
+    kind: str  # The first to add: "ranged", "melee" or "" when nothing is lacking.
+    met: bool
+
+
+def camp_need(
+    force: Iterable[Unit],
+    defenders: Iterable[Threat],
+    weights: MilitaryWeights,
+    settings: "MilitarySettings",
+) -> CampNeed:
+    """Units of each role the camp takes, and the turns: the force on hand is run through the
+    rounds model, and reference units are added (ranged first, then a melee screen, then a second
+    ranged unit, then alternately) until the camp falls within `camp_max_turns`, up to
+    `camp_max_build` of them."""
+    defenders = list(defenders)
+    ours = [fighter(u) for u in force if u.hp >= weights.camp_min_hp * u.max_hp]
+    melee = sum(not f.ranged for f in ours)
+    ranged = sum(f.ranged for f in ours)
+    turns = camp_fight_turns(ours, defenders, weights, settings)
+    shown = settings.camp_horizon + 1 if turns is None else turns
+    if (
+        turns is not None
+        and turns <= settings.camp_max_turns
+        and len(ours) >= settings.camp_min_units
+    ):
+        return CampNeed(shown, melee, ranged, 0, "", True)
+    first, added = "", 0
+    fleet = list(ours)
+    while added < settings.camp_max_build:
+        nr, nm = sum(f.ranged for f in fleet), sum(not f.ranged for f in fleet)
+        kind = "ranged" if nr < 1 else "melee" if nm < 1 else "ranged" if nr < 2 else (
+            "melee" if nm <= nr else "ranged"
+        )  # fmt: skip
+        fleet.append(reference_fighter(kind, settings))
+        added += 1
+        first = first or kind
+        t = camp_fight_turns(fleet, defenders, weights, settings)
+        shown = settings.camp_horizon + 1 if t is None else t  # The completed force's turns.
+        if t is not None and t <= settings.camp_max_turns and len(fleet) >= settings.camp_min_units:
+            break
+    nr, nm = sum(f.ranged for f in fleet), sum(not f.ranged for f in fleet)
+    return CampNeed(shown, nm, nr, added, first, False)
+
+
 def plan_camp_force(
     force: Iterable[Unit],
     defenders: Iterable[Threat],
     weights: MilitaryWeights,
     settings: "MilitarySettings",
 ) -> tuple[float, float, int, str]:
-    """What a camp force lacks: (attacks needed, attacks available, units to build, kind wanted).
+    """What a camp lacks: (turns the force on hand takes, turns allowed, units to build, kind).
 
-    A healthy force that meets `camp_force_ok` (two units, one of them melee, and enough attacks
-    in `camp_strike_turns` turns) lacks nothing. Otherwise the missing attacks are counted in
-    units (one attack a turn each), at least enough to make two and to include a melee unit, and
-    no more than `camp_max_build`.
-    """
-    defenders = list(defenders)
-    ours = [u for u in force if u.hp >= weights.camp_min_hp * u.max_hp]
-    needed = camp_attacks_needed(ours, defenders, weights)
-    have = float(len(ours) * weights.camp_strike_turns)
-    if camp_force_ok(ours, defenders, weights, settings.camp_min_units, True, needed):
-        return needed, have, 0, ""
-    gap = max(0.0, needed - have)
-    wanted = max(
-        settings.camp_min_units - len(ours),
-        math.ceil(gap / weights.camp_strike_turns) if gap > 0 else 0,
-        0 if any(_is_melee(u) for u in ours) else 1,
-        1,
-    )
-    if not any(_is_melee(u) for u in ours):
-        kind = "melee"
-    elif defenders and not any(u.ranged_strength > 0 for u in ours):
-        kind = "ranged"
-    else:
-        kind = "any"
-    return needed, have, min(wanted, settings.camp_max_build), kind
+    A force that clears the camp within `camp_max_turns` in the rounds model lacks nothing;
+    otherwise reference units are added (ranged first, then a melee screen) up to
+    `camp_max_build`. A melee unit is still wanted when there is none (it takes the tile)."""
+    need = camp_need(force, defenders, weights, settings)
+    return float(need.turns), float(settings.camp_max_turns), need.wanted, need.kind
 
 
 def choose_promotion(options: Iterable[Any], preference: tuple[str, ...]) -> Any | None:
@@ -925,6 +1082,11 @@ class MilitaryGame(GameReads, Protocol):
     async def get_unit_promotions(self, unit_id: int) -> Any: ...
 
     async def promote_unit(self, unit_id: int, promotion_type: str) -> str: ...
+
+
+def _ways_open(rows: Iterable[UnitRow]) -> bool:
+    """Every unit of the force that is not healing has a walk to the camp."""
+    return all(r.role == "healing" or r.walk_turns is not None for r in rows)
 
 
 @dataclass(frozen=True)
@@ -1025,6 +1187,11 @@ class MilitaryPolicy:
     # blocks expansion is worth more (issue 398). None: expansion is taken to be open.
     expansion: Any = field(default=None, repr=False)
     _escorts: set[int] = field(default_factory=set, init=False, repr=False)
+    _no_way: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
+    # Issue 398: each city's frontier score and class, made each turn (`_classify_cities`).
+    _city_class: dict[int, tuple[bool, float]] = field(default_factory=dict, init=False, repr=False)
+    # The research policy's boost nudges (`NudgeBoard.current`): a pending kill boost.
+    nudges: Any = field(default=None, repr=False)
     _camps: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _sightings: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _recon: dict[int, tuple[tuple[int, int], int]] = field(
@@ -1944,7 +2111,11 @@ class MilitaryPolicy:
         kept = []
         for unit in sorted(units, key=lambda u: u.unit_id):
             tile = (unit.x, unit.y)
-            if tile in left and self._city_at(t, unit) is not None:
+            city = self._city_at(t, unit)
+            if city is not None and self._city_class.get(city.city_id, (False,))[0]:
+                kept.append(unit)  # An interior city keeps none: nothing can reach it.
+                continue
+            if tile in left and city is not None:
                 if left[tile] <= 1:
                     continue
                 left[tile] -= 1
@@ -1966,6 +2137,8 @@ class MilitaryPolicy:
         """
         city = self._city_at(t, unit)
         if city is not None:
+            if self._city_class.get(city.city_id, (False,))[0]:
+                return not self._city_short(city)  # Interior: no hostile reaches it.
             return t.at_city.get((unit.x, unit.y), 0) > 1 and not self._city_short(city)
         w = self.settings.map_width
         beside = [c for c in t.cities if hex_distance(c.x, c.y, *self._pos(t, unit), w) == 1]
@@ -2006,7 +2179,9 @@ class MilitaryPolicy:
                     "reason": reason,
                     "needed": needed,
                     "available": have,
-                    "gap": round(max(0.0, needed - have), 1),
+                    # Issue 398: `needed` is the turns the completed force takes, `available` the
+                    # turns allowed, and the gap the units it still lacks.
+                    "gap": float(plan.units_wanted) if plan is not None else 0.0,
                     "units_free": len(free),
                     "units_gathered": len(gathered) if gathered is not None else None,
                     "held": held,
@@ -2500,7 +2675,27 @@ class MilitaryPolicy:
 
     def _target_score(self, t: _Turn, unit: Unit, foe: Threat, odds: AttackOdds) -> TargetScore:
         hp = t.target_hp.get((foe.x, foe.y), foe.hp)
-        return score_target(unit, foe, hp, odds, self._followup_damage(t, unit, foe), self.settings)
+        got = score_target(unit, foe, hp, odds, self._followup_damage(t, unit, foe), self.settings)
+        gain = self._boost_kill_gain(t, unit, foe, hp, odds)
+        return replace(got, total=got.total + gain) if gain else got
+
+    def _boost_kill_gain(
+        self, t: _Turn, unit: Unit, foe: Threat, hp: float, odds: AttackOdds
+    ) -> float:
+        """A weighted preference for the unit whose kill a pending boost wants (the Archery
+        eureka: kill a barbarian with a Slinger, issues 302, 322 and 344) to take the shot that
+        kills a weakened barbarian. The research policy's boost nudges say which killer types
+        are wanted; with none published, or `use_boost_nudges` off, it is zero."""
+        s = self.settings
+        if not s.use_boost_nudges or self.nudges is None or foe.owner_id != BARBARIAN_ID:
+            return 0.0
+        wanted = {
+            n.target for n in self.nudges(t.turn) if n.policy == "military" and n.target
+        }  # Killer types, `SLINGER`, as `kills` is keyed.
+        if unit.unit_type.removeprefix("UNIT_") not in wanted:
+            return 0.0
+        finishes = odds.sure_kill or odds.dealt >= hp * (1 - s.weights.damage_variance)
+        return s.boost_kill_gain if finishes else 0.0
 
     def _log_rejections(self, t: _Turn) -> None:
         """Once per target, the best option turned down, so a quiet turn can be audited."""
@@ -2844,6 +3039,16 @@ class MilitaryPolicy:
             and any(hex_distance(b.x, b.y, c.x, c.y, s.map_width) <= s.camp_search_radius
                     for c in t.cities)
         ]  # fmt: skip
+        if t.camp_scanned:
+            return
+        t.camp_scanned = True
+        await self._scan_camps(game, t, barbarians)
+        if self.defence is not None:  # The strongest barbarian about, for the army floor (279).
+            self.defence.hostile = (
+                max((b.combat_strength for b in barbarians), default=0.0),
+                max((b.ranged_strength for b in barbarians), default=0.0),
+            )
+        self._classify_cities(t)  # After the scan: the camps it found are sources.
         spare = [
             u
             for u in t.mine
@@ -2868,15 +3073,6 @@ class MilitaryPolicy:
         ]
         first = spare
         spare = self._keep_one_garrison(t, spare)
-        if t.camp_scanned:
-            return
-        t.camp_scanned = True
-        await self._scan_camps(game, t, barbarians)
-        if self.defence is not None:  # The strongest barbarian about, for the army floor (279).
-            self.defence.hostile = (
-                max((b.combat_strength for b in barbarians), default=0.0),
-                max((b.ranged_strength for b in barbarians), default=0.0),
-            )
         known = self._known_camps()
         self._gone_noted -= known  # A camp that is back is a new one.
         vanished = (self._known_last or set()) - known
@@ -2912,8 +3108,13 @@ class MilitaryPolicy:
         if where in self._committed and not mission.committed:
             mission.move_to(Phase.APPROACH, t.turn, "committed")  # The commit set elsewhere.
         previous = mission.unit_ids()
-        self._note_force(t, mission, force, draft, previous)
-        full = self._facts(t, where, force, defenders)
+        # A unit of the mission that is hurt heals and rejoins (issue 398: the owner's Warrior went
+        # 84 to 32 and back to 92): it still counts in the rounds model, and while any heals the
+        # mission is not called off.
+        floor = s.weights.camp_min_hp
+        healing = [u for u in t.mine if u.unit_id in previous and u.hp < floor * u.max_hp]
+        self._note_force(t, mission, force, draft, previous, healing)
+        full = self._facts(t, where, [*force, *healing], defenders)
         rallied = [u for u in force if self._rallied(t, u, where)]
         losses = len(self._losses.get(where, []))
         hit = t.turn - self._camp_hit.get(where, -999) <= 1
@@ -2923,7 +3124,7 @@ class MilitaryPolicy:
         )  # fmt: skip
         events = setback_events(
             mission.last_need, full.need, mission.last_losses, losses, mission.last_open,
-            all(r.walk_turns is not None for r in mission.units),
+            _ways_open(mission.units),
         )  # fmt: skip
         mission.setbacks = (0 if got_on else mission.setbacks) + events
         mission.losses = losses
@@ -2940,8 +3141,8 @@ class MilitaryPolicy:
         mission.last_cost, mission.last_rallied = full.mean_cost, len(rallied)
         mission.last_units, mission.last_need = len(force), full.need
         mission.last_losses = losses
-        mission.last_open = all(r.walk_turns is not None for r in mission.units)
-        if verdict.go and mission.committed:
+        mission.last_open = _ways_open(mission.units)
+        if verdict.go and mission.committed and not healing:
             # A gathering force has nothing at stake (its units are idle ones): it is never called
             # off, it waits. Live STD_T1_03: a mission with no unit at all was aborted on T70
             # (risk of the lone unit, one setback) and stayed aborted to T90.
@@ -2953,7 +3154,7 @@ class MilitaryPolicy:
         melee = any(
             _is_melee(u) for u in spare if self._walk_cost(self._pos(t, u), where) <= s.camp_reach
         )
-        if not camp_force_ok(force, defenders, s.weights, s.camp_min_units, melee):
+        if not self._force_ok(force, defenders, melee):
             if mission.committed:
                 mission.move_to(Phase.GATHER, t.turn, "regrouping: the force fell short")
                 mission.regrouping = True  # Still the camp the force is on, until it is called off.
@@ -2980,7 +3181,9 @@ class MilitaryPolicy:
         muster = s.camp_muster_radius
         committed = mission.committed
         in_contact = any(hex_distance(*self._pos(t, u), *where, s.map_width) <= 1 for u in force)
-        ready = camp_force_ok(rallied, defenders, s.weights, s.camp_min_units, melee, need=0.0)
+        ready = len(rallied) >= s.camp_min_units and (
+            not melee or any(_is_melee(u) for u in rallied)
+        )
         rally = self._facts(t, where, rallied, defenders)
         go = commit_verdict(rally.have, rally.need, full.walk, rally.risk, ms)
         commit_now = not committed and ready and go.go
@@ -3039,6 +3242,11 @@ class MilitaryPolicy:
                 if self._mv() is not None and goals:
                     aims = self._stretches(t, unit, goals)
                     goals = list(aims)
+                    if not goals:
+                        # Every way on is refused or held (live STD_T1_04: two Slingers stood
+                        # ten turns at a city-state's border): the unit has no walk to the camp
+                        # from here, so the draft stops counting it until it stands elsewhere.
+                        self._no_way[unit.unit_id] = self._pos(t, unit)
                 t.map_use["muster_moves"] = t.map_use.get("muster_moves", 0) + 1
             else:
                 kind = "stage"
@@ -3231,7 +3439,12 @@ class MilitaryPolicy:
 
     def _log_missions(self, t: _Turn) -> None:
         """One `camp_mission` line for each mission, every turn (open, aborted or just closed)."""
+        names = {
+            c.name: "interior" if self._city_class.get(c.city_id, (False,))[0] else "frontier"
+            for c in t.cities
+        }  # Issue 398: each city's class, this turn, on every mission line.
         for mission in self.missions.missions.values():
+            mission.cities = names
             log.info(mission.log_line(t.turn))
 
     def _facts(
@@ -3269,16 +3482,23 @@ class MilitaryPolicy:
                 if near:
                     exposed += 1
                     break
+        turns = camp_fight_turns([fighter(u) for u in units], defenders, w, s)
         return _Facts(
-            have=float(len(units) * w.camp_strike_turns),
-            need=float(camp_attacks_needed(units, defenders, w)),
+            have=float(s.camp_max_turns),
+            need=float(s.camp_horizon * 2 if turns is None else max(turns, 0)),
             walk=float(max(walks, default=0)),
             risk=exposed / len(units) if units else 0.0,
             mean_cost=sum(finite) / len(finite) if finite else 0.0,
         )
 
     def _note_force(
-        self, t: _Turn, mission: CampMission, force: list[Unit], draft: Draft, previous: set[int]
+        self,
+        t: _Turn,
+        mission: CampMission,
+        force: list[Unit],
+        draft: Draft,
+        previous: set[int],
+        healing: list[Unit] = (),  # type: ignore[assignment]
     ) -> None:
         """Record who the force is (each unit's source, health and walk to the camp), and why a
         unit it held last turn is not in it now (one role per unit: a city's order wins)."""
@@ -3286,9 +3506,11 @@ class MilitaryPolicy:
         for u in sorted(force, key=lambda u: u.unit_id):
             d = self._draftee(t, u, mission.camp)
             mission.units.append(UnitRow(u.unit_id, d.tier, int(u.hp), d.walk_turns))
+        for u in healing:
+            mission.units.append(UnitRow(u.unit_id, "healing", int(u.hp), None))
         mission.released = dict(draft.left)  # Every candidate left out, with why.
         mission.waits = []
-        ids = {u.unit_id for u in force}
+        ids = {u.unit_id for u in force} | {u.unit_id for u in healing}
         for uid in sorted(previous - ids):
             if uid in t.roles:
                 mission.released[uid] = f"given the role {t.roles[uid]} this turn"
@@ -3406,6 +3628,48 @@ class MilitaryPolicy:
         )[1]
         return self._assume_unseen(t, camp, group)
 
+    def _hostile_walk(self, src: tuple[int, int], dst: tuple[int, int]) -> float | None:
+        """Turns a hostile unit takes to walk from `src` to `dst`, by the movement service (the
+        hex estimate with no terrain store); None with no walk."""
+        s = self.settings
+        mv = self._mv()
+        moves = max(1.0, s.camp_hostile_moves)
+        if mv is not None:
+            got = mv.walk_turns(src, dst, moves)
+            return None if got is None else float(got)
+        return float(-(-hex_distance(*src, *dst, s.map_width) // int(moves)))
+
+    def _classify_cities(self, t: _Turn) -> None:
+        """Each city is frontier or interior (issue 398), made again every turn: interior when no
+        known hostile unit or camp can walk to it within `interior_walk_turns` and the ground
+        around it is read (unread ground is a weighted risk, `fog_risk_weight`). Clearing a camp
+        can turn a frontier city interior, freeing its garrison for the next mission. The
+        threat map's sightings and our own camp memory are the sources; only the movement
+        service says how far they walk."""
+        ms = self.settings.mission
+        sources = [(b.x, b.y) for b in t.threats if b.hostile and not self._at_sea(b)]
+        sources += sorted(self._known_camps())
+        store = self._store()
+        total = 3 * ms.interior_fog_radius * (ms.interior_fog_radius + 1) + 1
+        classes: dict[int, tuple[bool, float]] = {}
+        for city in t.cities:
+            walks = [self._hostile_walk(src, (city.x, city.y)) for src in sources]
+            unread = 0.0
+            if store is not None and hasattr(store, "unknown_near"):
+                unread = store.unknown_near(city.x, city.y, ms.interior_fog_radius) / total
+            score = frontier_score(walks, unread, ms)
+            classes[city.city_id] = (is_interior(score, ms), round(score, 2))
+        self._city_class = classes
+
+    @staticmethod
+    def _at_sea(th: Threat) -> bool:
+        return any(w in th.unit_type for w in _SEA_UNITS)
+
+    def _nearest_city_walk(self, t: _Turn, camp: tuple[int, int]) -> float:
+        """Walk turns from our nearest city to the camp, by the movement service."""
+        walks = [self._hostile_walk(camp, (c.x, c.y)) for c in t.cities]
+        return min((w for w in walks if w is not None), default=float("inf"))
+
     def _expansion_blocked(self, t: _Turn) -> bool:
         """A settler is held, or no site is safe (production's `camp_blocks`, without its need for
         a camp unit). Open when no expansion state is wired."""
@@ -3424,6 +3688,8 @@ class MilitaryPolicy:
             city = min(beside, key=lambda c: c.city_id) if beside else None
         cost = self._walk_cost(here, camp)
         walk = None if cost == float("inf") else float(self._walk_turns(unit, camp, here))
+        if self._no_way.get(unit.unit_id) == here:
+            walk = None  # It could not step toward the camp from this tile.
         if city is not None:
             tier = GARRISON
         elif unit.unit_id in self._explorers:
@@ -3438,11 +3704,20 @@ class MilitaryPolicy:
             city=(city.x, city.y) if city is not None else None,
             defenders=(t.at_city.get((city.x, city.y), 0) + self._beside(t, city)) if city else 0,
             city_threatened=self._state_threatened(city) if city is not None else False,
+            interior=bool(city is not None and self._city_class.get(city.city_id, (False,))[0]),
             city_short=self._city_short(city) if city is not None else False,
             recent_escort=unit.unit_id in self._escorts,
             on_mission=mission is not None and unit.unit_id in mission.unit_ids(),
             survey_over=t.turn > s.spare_explore_until,
         )
+
+    def _force_ok(self, force: list[Unit], defenders: list[Threat], melee: bool) -> bool:
+        """The force clears the camp within `camp_max_turns` in the rounds model, with two units,
+        and a melee unit to take the tile when one can be had."""
+        s = self.settings
+        if melee and not any(_is_melee(u) for u in force):
+            return False
+        return camp_need(force, defenders, s.weights, s).met
 
     def _draft(
         self, t: _Turn, camp: tuple[int, int], spare: list[Unit], defenders: list[Threat]
@@ -3457,9 +3732,7 @@ class MilitaryPolicy:
         melee = any(_is_melee(u) for u in near)
 
         def enough(ids: list[int]) -> bool:
-            return camp_force_ok(
-                [by_id[i] for i in ids], defenders, s.weights, s.camp_min_units, melee
-            )
+            return self._force_ok([by_id[i] for i in ids], defenders, melee)
 
         draft = draft_force([self._draftee(t, u, camp) for u in near], enough, s.mission)
         return [by_id[i] for i in draft.units], draft
@@ -3487,11 +3760,14 @@ class MilitaryPolicy:
         barbs = [b for b in t.threats if b.owner_id == BARBARIAN_ID and b.hostile]
         blocked = self._expansion_blocked(t)
         options: list[CampOption] = []
-        sized: dict[tuple[int, int], tuple[list[Unit], float, float, int, str, int]] = {}
+        sized: dict[tuple[int, int], tuple[Any, ...]] = {}
         for camp in goals:
             group = self._known_defenders(t, camp)
             force, _ = self._draft(t, camp, spare, group)
-            needed, have, wanted, kind = plan_camp_force(force, group, w, s)
+            need = camp_need(force, group, w, s)
+            needed, have, wanted, kind = (
+                float(need.turns), float(s.camp_max_turns), need.wanted, need.kind
+            )  # fmt: skip
             walks = [self._walk_turns(u, camp, self._pos(t, u)) for u in force]
             options.append(
                 CampOption(
@@ -3509,7 +3785,7 @@ class MilitaryPolicy:
                     goal_radius=s.camp_goal_radius,
                 )
             )
-            sized[camp] = (force, needed, have, wanted, kind, max(walks, default=0))
+            sized[camp] = (force, needed, have, wanted, kind, max(walks, default=0), need)
         old = self._plan_target
         on = self.missions.get(old) if old is not None else None
         held = old is not None and (
@@ -3545,7 +3821,9 @@ class MilitaryPolicy:
         group = self._assume_unseen(t, target, self._remember(t, target, defenders)[0])
         strong = max((d.combat_strength for d in group), default=0.0)
         strong_ranged = max((d.ranged_strength for d in group), default=0.0)
-        force, needed, have, wanted, kind, walk = sized[target]
+        force, needed, have, wanted, kind, walk, roles = sized[target]
+        near_walk = self._nearest_city_walk(t, target)
+        buildable = 0 < wanted <= s.camp_small_shortfall and near_walk <= s.camp_build_walk
         plan = CampPlan(
             target=target,
             distance=self._home_distance(t, target),
@@ -3560,6 +3838,9 @@ class MilitaryPolicy:
             defender=round(strong, 1),
             defender_ranged=round(strong_ranged, 1),
             committed=self.missions.committed(target),
+            buildable=buildable,
+            melee_needed=roles.melee,
+            ranged_needed=roles.ranged,
         )
         if self.defence is not None:
             self.defence.camp_plan = plan

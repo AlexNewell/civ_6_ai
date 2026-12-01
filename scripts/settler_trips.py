@@ -20,7 +20,17 @@ terrain step, hold by reason). The extra turns (actual minus estimate) are then 
 Runs that replay the same save with the same code give identical trips, so trips are de-duplicated
 by (save, unit id, first decision turn, outcome and site).
 
+Slice 2 (the trip model, `expected_trip_turns` in `civ6_ai.movement`):
+
+* `--fit` fits the model's delay terms by least absolute error on the founded trips that have a
+  threat-map reading, and reports the error on a held-out half, the other way round, and with each
+  save left out in turn, against the plain walk estimate;
+* a run made with the model logs `expected_turns` and `route_heat` per candidate; when the logs
+  have them, the report scores the logged expected turns against the real trips, next to the walk
+  estimate (the live check of the model).
+
     settler_trips.py [runs folder ...]      (default: ./runs and its archive/*/ folders)
+    settler_trips.py --fit [runs folder ...]
 """
 
 import argparse
@@ -30,7 +40,10 @@ import re
 import statistics
 import sys
 from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
+
+from civ6_ai.movement import MovementSettings, expected_trip_turns
 
 WALKING = {"walk", "escort_move", "terrain_step"}
 NEAR_HOSTILE = 6  # A hostile this many tiles from the settler counts as "near".
@@ -161,6 +174,16 @@ def _path_threat(row: dict, target: tuple[int, int] | None) -> bool | None:
     return None
 
 
+def _logged(row: dict, target: tuple[int, int] | None, key: str) -> float | None:
+    """A candidate field the bot logged for the target (`expected_turns`, `route_heat`), if any."""
+    if target is None:
+        return None
+    for c in row.get("candidates") or []:
+        if (c.get("x"), c.get("y")) == target:
+            return c.get(key)
+    return None
+
+
 def _hostiles_near(row: dict) -> int:
     return sum(
         1 for t in row.get("threats") or [] if t.get("distance_to_settler", 99) <= NEAR_HOSTILE
@@ -262,6 +285,8 @@ def _trip(unit: int, seq: list[dict], end: int) -> dict:
         "causes": dict(causes),
         "walk_first": bool(first["action"] == "found"),
         "path_threat": _path_threat(first, target0),
+        "expected_logged": _logged(first, target0, "expected_turns"),
+        "heat_logged": _logged(first, target0, "route_heat"),
         "hostiles_near": _hostiles_near(first),
         "hostiles_max": max((_hostiles_near(r) for r in seq_walk), default=0),
         "escort_first": first["action"] in ("escort_move", "escort_gather"),
@@ -304,6 +329,8 @@ def load_heat(path: Path, turns: set[int]) -> dict[int, dict[tuple[int, int], fl
 
 def attach_threat(trips: list[dict], heat_by_turn: dict[int, dict]) -> None:
     for t in trips:
+        if t["heat_logged"] is not None:  # The bot logged the route heat it used.
+            t["route_threat"] = t["heat_logged"]
         heat = heat_by_turn.get(t["first_turn"])
         if heat is not None and t["first_target"] is not None and None not in t["start"]:
             t["route_threat"], t["route_threat_near"] = route_threat(
@@ -493,6 +520,150 @@ def offset_maes(done: list[dict]) -> dict:
     }
 
 
+# ---------------------------------------------------------------- trip model fit (slice 2)
+
+FIT_FORMS = {
+    "offset only": ("trip_delay_base",),
+    "offset + hot route": ("trip_delay_base", "trip_delay_heat"),
+    "offset + hot route + hostiles + path_threat": (
+        "trip_delay_base",
+        "trip_delay_heat",
+        "trip_delay_hostile",
+        "trip_delay_path",
+    ),
+}
+FIT_GRID = [v * 0.5 for v in range(0, 41)]  # Each delay term: 0 to 20 turns in half turns.
+
+
+def fit_rows(trips: list[dict]) -> list[dict]:
+    """Founded trips with an estimate and a route threat reading, in a fixed order."""
+    rows = [
+        t
+        for t in trips
+        if t["outcome"] == "founded" and t["estimate"] is not None and t["route_threat"] is not None
+    ]
+    return sorted(rows, key=lambda t: (t["save"], t["first_turn"], t["unit_id"], t["run"]))
+
+
+def model_turns(t: dict, settings: MovementSettings) -> float:
+    return expected_trip_turns(
+        t["estimate"],
+        t["route_threat"],
+        t["hostiles_near"],
+        bool(t["path_threat"]),
+        settings,
+    )
+
+
+def model_mae(rows: list[dict], settings: MovementSettings) -> float:
+    return statistics.fmean(abs(t["elapsed"] - model_turns(t, settings)) for t in rows)
+
+
+def fit_model(rows: list[dict], terms: tuple[str, ...]) -> MovementSettings:
+    """Delay terms that minimise the mean absolute error, by coordinate descent on a half-turn
+    grid, starting from the median error as the offset and the other terms 0."""
+    start = max(0.0, statistics.median(t["elapsed"] - t["estimate"] for t in rows))
+    settings = MovementSettings(
+        trip_delay_base=start, trip_delay_heat=0.0, trip_delay_hostile=0.0, trip_delay_path=0.0
+    )
+    for _ in range(8):
+        before = settings
+        for term in terms:
+            settings = min(
+                (replace(settings, **{term: v}) for v in FIT_GRID),
+                key=lambda cand, term=term: (model_mae(rows, cand), getattr(cand, term)),
+            )
+        if settings == before:
+            break
+    return settings
+
+
+def fit_report(trips: list[dict]) -> str:
+    """Fit on one half, score on the other (both ways), and leave each save out in turn."""
+    rows = fit_rows(trips)
+    if len(rows) < 8:
+        return "Not enough trips with a threat reading to fit."
+    saves = sorted({t["save"] for t in rows})
+    half_a, half_b = rows[0::2], rows[1::2]
+    plain = MovementSettings(trip_delay_base=0.0, trip_delay_heat=0.0)
+    counts = ", ".join(f"{s} {sum(1 for t in rows if t['save'] == s)}" for s in saves)
+    lines = [
+        f"Fit on {len(rows)} founded trips with a threat reading (saves: {counts}). Halves "
+        "alternate down the list ordered by save, turn and unit.",
+        f"The walk estimate alone: MAE {model_mae(rows, plain):.2f} on all, "
+        f"{model_mae(half_a, plain):.2f} on half A, {model_mae(half_b, plain):.2f} on half B.",
+        "",
+        "| form | fitted on all | in-sample MAE | fit A, score B | fit B, score A | "
+        "held-out mean | leave one save out (MAE per save) |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for name, terms in FIT_FORMS.items():
+        full = fit_model(rows, terms)
+        a_to_b = model_mae(half_b, fit_model(half_a, terms))
+        b_to_a = model_mae(half_a, fit_model(half_b, terms))
+        per_save = []
+        for save in saves:
+            train = [t for t in rows if t["save"] != save]
+            test = [t for t in rows if t["save"] == save]
+            if train and test:
+                per_save.append(f"{save} {model_mae(test, fit_model(train, terms)):.2f}")
+        coefs = ", ".join(f"{term[len('trip_delay_') :]} {getattr(full, term):g}" for term in terms)
+        lines.append(
+            f"| {name} | {coefs} | {model_mae(rows, full):.2f} | {a_to_b:.2f} | {b_to_a:.2f} | "
+            f"{(a_to_b + b_to_a) / 2:.2f} | {', '.join(per_save)} |"
+        )
+    per_save_plain = ", ".join(
+        f"{s} {model_mae([t for t in rows if t['save'] == s], plain):.2f}" for s in saves
+    )
+    shipped = MovementSettings()
+    bias = statistics.fmean(t["elapsed"] - model_turns(t, shipped) for t in rows)
+    lines += [
+        "",
+        f"The walk estimate alone, per save (MAE): {per_save_plain}.",
+        f"The shipped settings (base {shipped.trip_delay_base:g}, hot route "
+        f"{shipped.trip_delay_heat:g} at threat {shipped.trip_heat_at:g}, hostiles "
+        f"{shipped.trip_delay_hostile:g}, path_threat {shipped.trip_delay_path:g}): "
+        f"MAE {model_mae(rows, shipped):.2f}, bias {bias:+.2f}.",
+    ]
+    return "\n".join(lines)
+
+
+def logged_score(trips: list[dict]) -> str | None:
+    """Score the `expected_turns` a run logged against the real trips: the live check of the model.
+    Only founded trips whose first target candidate carried the field."""
+    done = [
+        t
+        for t in trips
+        if t["outcome"] == "founded"
+        and t["estimate"] is not None
+        and t["expected_logged"] is not None
+    ]
+    if not done:
+        return None
+
+    def mae(rows: list[dict], key: str) -> float:
+        return statistics.fmean(abs(t["elapsed"] - t[key]) for t in rows)
+
+    def bias(rows: list[dict], key: str) -> float:
+        return statistics.fmean(t["elapsed"] - t[key] for t in rows)
+
+    by_save = []
+    for save in sorted({t["save"] for t in done}):
+        grp = [t for t in done if t["save"] == save]
+        by_save.append(
+            f"{save} {mae(grp, 'estimate'):.2f} -> {mae(grp, 'expected_logged'):.2f} (n={len(grp)})"
+        )
+    return "\n".join(
+        [
+            f"{len(done)} founded trips with a logged expected_turns:",
+            f"- walk estimate: MAE {mae(done, 'estimate'):.2f}, bias {bias(done, 'estimate'):+.2f}",
+            f"- expected_turns: MAE {mae(done, 'expected_logged'):.2f}, "
+            f"bias {bias(done, 'expected_logged'):+.2f}",
+            "- by save (walk MAE -> expected MAE): " + ", ".join(by_save),
+        ]
+    )
+
+
 def fmt(v, spec=".1f") -> str:
     return "-" if v is None else format(v, spec)
 
@@ -554,7 +725,7 @@ def worst(trips: list[dict], n: int = 10) -> str:
     return "\n".join(lines)
 
 
-def report(trips: list[dict], info: dict) -> str:
+def report(trips: list[dict], info: dict, fit: bool = False) -> str:
     done = [t for t in trips if t["outcome"] == "founded" and t["estimate"] is not None]
     out = [
         f"Runs read {info['runs']}; settler trips {info['raw']}; "
@@ -606,6 +777,11 @@ def report(trips: list[dict], info: dict) -> str:
                 f"- {kind}: {len(grp)}, mean turns walked {statistics.fmean(el):.1f}, "
                 f"mean first estimate {fmt(statistics.fmean(es) if es else None)}"
             )
+    scored = logged_score(trips)
+    if scored:
+        out += ["", "## Logged expected_turns against the real trips", scored]
+    if fit:
+        out += ["", "## Trip model fit (held out)", fit_report(trips)]
     out += ["", "## 10 worst founded trips", worst(trips)]
     out += ["", "## Longest censored trips (still walking at run end)"]
     cens = sorted((t for t in others if t["outcome"] == "censored"), key=lambda t: -t["elapsed"])[
@@ -622,12 +798,13 @@ def report(trips: list[dict], info: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("roots", nargs="*", type=Path, default=[Path("runs")])
+    ap.add_argument("--fit", action="store_true", help="fit the trip model and score it held out")
     args = ap.parse_args(argv)
     trips, info = collect(args.roots)
     if not trips:
         print("no settle logs found", file=sys.stderr)
         return 1
-    print(report(trips, info))
+    print(report(trips, info, args.fit))
     return 0
 
 

@@ -4,12 +4,17 @@ import json
 
 import pytest
 
+from civ6_ai.movement import MovementSettings
 from settler_trips import (
     build_trips,
     classify_lost,
     collect,
+    fit_model,
+    fit_report,
     hex_distance,
     hex_line,
+    logged_score,
+    model_mae,
     pearson,
     route_threat,
     row_category,
@@ -215,3 +220,65 @@ def test_captured_settler_is_told_from_a_vanished_one(tmp_path):
     assert classify_lost({"unit_id": 55}, log) == "captured"
     assert classify_lost({"unit_id": 56}, log) == "lost"
     assert classify_lost({"unit_id": 55}, tmp_path / "missing.log") == "lost"
+
+
+def fake_trip(save, i, est, elapsed, heat, **kw):
+    return {
+        "save": save,
+        "run": "r",
+        "unit_id": i,
+        "first_turn": i,
+        "outcome": "founded",
+        "estimate": est,
+        "elapsed": elapsed,
+        "route_threat": heat,
+        "hostiles_near": 0,
+        "path_threat": False,
+        "expected_logged": None,
+        **kw,
+    }
+
+
+def hot_and_cool_trips():
+    """Cool routes run 2 turns over the walk, hot ones 9 over."""
+    out = []
+    for i in range(24):
+        hot = i % 3 == 0
+        out.append(
+            fake_trip("A" if i < 12 else "B", i, 3, 3 + (9 if hot else 2), 40.0 if hot else 0.0)
+        )
+    return out
+
+
+def test_fit_recovers_the_offset_and_the_hot_route_delay():
+    rows = hot_and_cool_trips()
+    fitted = fit_model(rows, ("trip_delay_base", "trip_delay_heat"))
+    assert (fitted.trip_delay_base, fitted.trip_delay_heat) == (2.0, 7.0)
+    assert model_mae(rows, fitted) == 0.0
+    assert model_mae(rows, MovementSettings(trip_delay_base=0.0, trip_delay_heat=0.0)) > 2
+
+
+def test_fit_report_scores_a_held_out_half_and_each_save():
+    text = fit_report(hot_and_cool_trips())
+    assert "fit A, score B" in text and "A 0.00" not in text.split("| form")[0]
+    assert "offset + hot route" in text and "leave one save out" in text
+    assert "Not enough" in fit_report([fake_trip("A", 1, 2, 3, 0.0)])
+
+
+def test_logged_expected_turns_are_scored_against_the_real_trips():
+    trips = [
+        fake_trip("A", 1, 2, 9, 0.0, expected_logged=8.0),
+        fake_trip("A", 2, 3, 8, 0.0, expected_logged=5.0),
+        fake_trip("A", 3, 3, 8, 0.0),  # No logged value: left out.
+    ]
+    text = logged_score(trips)
+    assert "2 founded trips" in text
+    assert "walk estimate: MAE 6.00" in text and "expected_turns: MAE 2.00" in text
+    assert logged_score([fake_trip("A", 1, 2, 3, 0.0)]) is None
+
+
+def test_trip_carries_the_logged_expected_turns_and_heat():
+    first = row(10, "move", (12, 10), est=2)
+    first["candidates"][0].update(expected_turns=7.0, route_heat=41.0)
+    (t,) = build_trips([first, row(11, "move", (12, 10)), found(12, (12, 10))], run_end=90)
+    assert (t["expected_logged"], t["heat_logged"]) == (7.0, 41.0)

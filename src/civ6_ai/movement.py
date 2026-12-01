@@ -50,9 +50,54 @@ class MovementSettings:
     trader_moves: float = 2.0  # A Trader's moves per turn; the trade-route read does not give it.
     trip_timeout_turns: int = 60  # A trip open this long is closed as abandoned.
     map_width: int | None = STANDARD_MAP_WIDTH  # Used only with no terrain store.
+    # Expected settler trip (epic #440, slice 2): the walk plus a delay. Fitted offline by
+    # `scripts/settler_trips.py --fit` on 124 deduplicated founded trips with a threat-map dump
+    # (docs/research/settler-trips.md). The walk estimate averages 3.8 turns against 10.1 real
+    # ones, nearly all of it lateness, so the delay has a base; a route through threat of 30 or
+    # more ran about 8 turns later than a clear one. Hostile units and the path_threat flag
+    # correlate with the error (r +0.27, +0.24) but add nothing once heat is in (the fit gave 0
+    # under absolute error), so their weights stay 0 and are kept to retune on fresh runs.
+    trip_delay_base: float = 2.0  # Turns added to any trip that has a walk.
+    trip_delay_heat: float = 7.0  # More turns when the route's threat reaches `trip_heat_at`.
+    trip_heat_at: float = 30.0  # Threat-map value on the route that counts as hot.
+    trip_delay_hostile: float = 0.0  # Per hostile unit near the settler, up to the cap.
+    trip_hostile_cap: int = 3
+    trip_hostile_radius: int = 6  # Tiles from the settler for a hostile to count as near.
+    trip_delay_path: float = 0.0  # When the planner flagged a hostile on the walk.
 
 
 # ----- pure functions -----
+
+
+def route_heat(
+    tiles: Iterable[Tile], heat_at: Callable[[int, int], float], floor: float = 0.0
+) -> float:
+    """The highest threat-map value on the route's tiles. A value under `floor` reads as 0, as
+    the threat-map dump leaves it out (the offline fit read the dump)."""
+    top = max((heat_at(x, y) for x, y in tiles), default=0.0)
+    return round(top, 1) if top >= floor else 0.0
+
+
+def expected_trip_turns(
+    walk_turns: int,
+    route_heat: float,
+    hostiles_near: int,
+    path_threat: bool,
+    settings: MovementSettings,
+) -> float:
+    """The walk plus the delay a settler's trip tends to pick up (holds, escort waits, flees,
+    refused moves, retargets). No walk, no delay. The terms are weighted, not gates: each is a
+    tunable cost whose fitted value may be 0."""
+    if walk_turns <= 0:
+        return float(walk_turns)
+    s = settings
+    delay = s.trip_delay_base
+    if route_heat >= s.trip_heat_at:
+        delay += s.trip_delay_heat
+    delay += s.trip_delay_hostile * min(max(hostiles_near, 0), s.trip_hostile_cap)
+    if path_threat:
+        delay += s.trip_delay_path
+    return walk_turns + delay
 
 
 def straight_line(x1: int, y1: int, x2: int, y2: int, map_width: int | None) -> list[Tile]:

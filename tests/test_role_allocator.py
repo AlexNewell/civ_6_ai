@@ -446,3 +446,69 @@ def test_report_says_not_measured_without_role_plan_lines(tmp_path, capsys):
     (tmp_path / "old_bot.log").write_text(roles_line(1, []), encoding="utf-8")
     rpr.report(str(tmp_path / "old"), None, None, 5.0)
     assert "not measured" in capsys.readouterr().out
+
+
+# ----- the adapter's scout inputs, from data the turn already read -----
+
+
+class _Store:
+    def __init__(self, unknown):
+        self.unknown = unknown
+
+    def unknown_near(self, x, y, radius):
+        return self.unknown
+
+
+def _scout_policy(unknown=0, fog=None, suspect=None, sightings=None, unmet=None, turn=5):
+    from types import SimpleNamespace as NS
+
+    rankings = None
+    if unmet is not None:
+        rankings = NS(current=lambda t: NS(unmet=unmet))
+    tmap = NS(suspected_camp=lambda: suspect)
+    return NS(
+        settings=NS(map_width=None), _store=lambda: _Store(unknown), threat_map=tmap,
+        settling_fog=(lambda: fog or {}), _sightings=sightings or {}, rankings=rankings,
+    )  # fmt: skip
+
+
+def _need(policy):
+    from types import SimpleNamespace as NS
+
+    from civ6_ai.role_plan import _recon_needs
+
+    t = NS(turn=5, cities=[NS(city_id=1, x=10, y=10)])
+    out = _recon_needs(policy, t, [CityIn(1, 10, 10)], S)
+    return out[0] if out else None
+
+
+def _worth(need):
+    return scout_value(need, [], warrior(1), S) if need else 0.0
+
+
+def test_each_scout_input_moves_the_scout_value():
+    from civ6_ai.state.reader import FogCount
+
+    base = _need(_scout_policy(unknown=30))
+    assert base is not None and base.sites == base.suspects == base.unmet == 0
+    fog = {(12, 10): FogCount(12, 10, 10, 8, 2, 0, 0)}  # 80% of its far side unread, near.
+    far = {(40, 10): FogCount(40, 10, 10, 8, 2, 0, 0)}  # Far from the city: not this need.
+    read = {(12, 10): FogCount(12, 10, 10, 1, 9, 0, 0)}  # Surveyed: counts for nothing.
+
+    sites = _need(_scout_policy(unknown=30, fog=fog))
+    assert sites.sites == 1 and _worth(sites) > _worth(base)
+    assert _need(_scout_policy(unknown=30, fog=far)).sites == 0
+    assert _need(_scout_policy(unknown=30, fog=read)).sites == 0
+    from civ6_ai.threat_map import Suspect
+
+    sus = Suspect(13, 10, 3, 2, 1, (10, 10))
+    camp = _need(_scout_policy(unknown=30, suspect=sus))
+    assert camp.suspects == 1 and camp.exposure == 1.0 and _worth(camp) > _worth(base)
+    seen = _need(_scout_policy(unknown=30, sightings={(12, 12): 4}))
+    assert seen.suspects == 1 and _worth(seen) > _worth(base)
+    met = _need(_scout_policy(unknown=30, unmet=2))
+    assert met.unmet == 2 and _worth(met) > _worth(base)
+    assert _need(_scout_policy(unknown=30, unmet=0)).unmet == 0
+    more = _need(_scout_policy(unknown=60))
+    assert _worth(more) > _worth(base)  # Less read, more to find.
+    assert _need(_scout_policy(unknown=0)) is None  # Everything read: nothing to explore.

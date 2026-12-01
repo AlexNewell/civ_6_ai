@@ -135,19 +135,7 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
                 and r <= cfg.route_reach_turns
             ]  # fmt: skip
             settlers.append(SettlerIn(u.unit_id, u.x, u.y, cfg.route_hostile_weight * len(near)))
-    recon = []
-    store = policy._store()
-    if store is not None:
-        radius = 6  # A few walk turns of a scout.
-        total = 3 * radius * (radius + 1) + 1  # Tiles within `radius` of a city.
-        by_city = {c.city_id: c for c in cities}
-        for c in t.cities:
-            share = store.unknown_near(c.x, c.y, radius) / total
-            if share > 0:
-                exposure = 1.0 if by_city[c.city_id].hostiles else 0.0
-                recon.append(
-                    ReconIn(f"city:{c.city_id}", c.x, c.y, min(1.0, share), exposure=exposure)
-                )
+    recon = _recon_needs(policy, t, cities, cfg)
     targets = {
         **{city_key(c): (c.x, c.y) for c in cities},
         **{camp_key(c): (c.x, c.y) for c in camps},
@@ -163,6 +151,59 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
             )
     return AllocState(t.turn, units, tuple(cities), tuple(camps), tuple(settlers), tuple(recon),
                       walk, previous)  # fmt: skip
+
+
+def _recon_needs(
+    policy: Any, t: Any, cities: list[CityIn], cfg: AllocatorSettings
+) -> list[ReconIn]:
+    """One exploration need per city, from data the turn has already read: the unread share of
+    the terrain store, the settling survey's fog by site (`settling._fog`), the threat map's
+    suspected camp and the barbarian sightings, and the world rankings' count of unmet civs.
+    Finds (goody huts, natural wonders) have no read yet and stay 0."""
+    s = policy.settings
+    w = s.map_width
+    store = policy._store()
+    radius = 6  # A few walk turns of a scout.
+    total = 3 * radius * (radius + 1) + 1  # Tiles within `radius` of a city.
+    fog_of = getattr(policy, "settling_fog", None)
+    fog = (fog_of() if callable(fog_of) else None) or {}
+    suspect = None
+    tmap = policy.threat_map
+    if tmap is not None and hasattr(tmap, "suspected_camp"):
+        suspect = tmap.suspected_camp()
+    rankings = getattr(policy, "rankings", None)
+    current = rankings.current(t.turn) if rankings is not None else None
+    unmet = int(current.unmet) if current is not None else 0
+    hostile_by_city = {c.city_id: bool(c.hostiles) for c in cities}
+    out = []
+    for c in t.cities:
+        share = store.unknown_near(c.x, c.y, radius) / total if store is not None else 0.0
+        sites = sum(
+            1
+            for (x, y), f in fog.items()
+            if f.total > 0
+            and f.unrevealed / f.total >= cfg.unsurveyed_share
+            and hex_distance(x, y, c.x, c.y, w) <= cfg.survey_radius
+        )
+        suspects = int(
+            suspect is not None
+            and hex_distance(suspect.x, suspect.y, c.x, c.y, w) <= cfg.survey_radius
+        ) + int(
+            any(
+                hex_distance(x, y, c.x, c.y, w) <= cfg.survey_radius
+                for x, y in getattr(policy, "_sightings", {})
+            )
+        )
+        if share <= 0 and not sites and not suspects:
+            continue
+        exposure = 1.0 if hostile_by_city.get(c.city_id) or suspects else 0.0
+        out.append(
+            ReconIn(
+                f"city:{c.city_id}", c.x, c.y, min(1.0, share), sites=sites, suspects=suspects,
+                unmet=unmet if share > 0 else 0, exposure=exposure,
+            )
+        )  # fmt: skip
+    return out
 
 
 def start_plan(policy: Any, t: Any) -> None:

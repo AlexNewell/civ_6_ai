@@ -1057,6 +1057,10 @@ class MilitaryPolicy:
     )
     # Issue 448: the role allocator's plan this turn and each unit's job key last turn (log only).
     _role_plan: Any = field(default=None, init=False, repr=False)
+    # Read-only sources the allocator's scout need uses, set by the bot builder: a callable giving
+    # the settling survey's fog by site, and the world rankings holder (unmet civs).
+    settling_fog: Any = field(default=None, init=False, repr=False)
+    rankings: Any = field(default=None, init=False, repr=False)
     _role_prev: dict[int, str] = field(default_factory=dict, init=False, repr=False)
 
     def blocker_policies(self) -> Mapping[str, Any]:

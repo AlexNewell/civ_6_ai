@@ -135,6 +135,8 @@ class AllocatorSettings:
     scout_weight: float = 4.0
     site_weight: float = 1.0  # Per settle site near the ground not yet surveyed (capped).
     site_cap: int = 3
+    survey_radius: int = 8  # Tiles from a city that sites and suspects count for its need.
+    unsurveyed_share: float = 0.3  # A site with this share of its far side unread is unsurveyed.
     suspect_weight: float = 1.5  # Per suspected camp near it: to look at before it raids.
     find_weight: float = 1.0  # Per natural wonder or goody hut known there (era score).
     find_cap: int = 2

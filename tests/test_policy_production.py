@@ -12,9 +12,11 @@ from civ6_ai.policies.production import (
     CityProductionPolicy,
     ProductionContext,
     ProductionWeights,
+    SettlerPeer,
     build_context,
     choose_for_city,
     drop_dominated,
+    faster_settler_peer,
     rank_production,
     score,
 )
@@ -2162,3 +2164,62 @@ def test_issue_416_camp_demand_is_dropped_while_the_camp_does_not_block_expansio
     kept = ProductionWeights(camp_demand_when_open=True)
     assert camp_demand_gate(open_ctx, kept).camp_units == 3
     assert camp_demand_gate(replace(open_ctx, camp_units=0), w).camp_units == 0
+
+
+# Issue 430: build the settler where it arrives soonest.
+_PEER_CTX = ProductionContext(turn=40, num_cities=2, builders=2, recon=1, army=3)
+
+
+def _peer_score(turns, peers, weights=None):
+    grown = city(population=3, buildings=["PALACE"])
+    opt = option("UNIT", "UNIT_SETTLER", turns, cost=60)
+    ctx = replace(_PEER_CTX, settler_peers=tuple(peers))
+    return score(opt, grown, ctx, weights or ProductionWeights())
+
+
+def test_slow_city_declines_the_settler_when_the_capital_frees_sooner():
+    capital = SettlerPeer(1, "Rome", 12.0, 2)  # 2 + 5 = 7 turns.
+    slow = _peer_score(18, [capital])
+    plain = _peer_score(18, [])
+    assert slow == pytest.approx(plain * ProductionWeights().settler_peer_factor)
+    assert slow < score_of("BUILDING_LIBRARY", city(population=3), _PEER_CTX)
+
+
+def test_slow_city_keeps_the_settler_without_a_faster_peer():
+    plain = _peer_score(18, [])
+    assert _peer_score(18, [SettlerPeer(1, "Rome", 3.0, 5)]) == plain  # 5 + 20: slower.
+    assert _peer_score(9, [SettlerPeer(1, "Rome", 12.0, 2)]) == _peer_score(
+        9, []
+    )  # 7 vs 9: inside margin.
+
+
+def test_peer_list_without_other_cities_changes_nothing():
+    grown = city(population=3, buildings=["PALACE"])
+    own = grown.city_id
+    peers = [SettlerPeer(own, grown.name, 12.0, 0)]
+    assert _peer_score(18, peers) == _peer_score(18, [])
+    assert faster_settler_peer(own, 60, peers) is None
+
+
+def test_peer_factor_of_one_turns_the_comparison_off():
+    off = ProductionWeights(settler_peer_factor=1.0)
+    peers = [SettlerPeer(1, "Rome", 12.0, 2)]
+    assert _peer_score(18, peers, off) == _peer_score(18, [])
+
+
+def test_faster_peer_eta_rounds_up_and_picks_the_soonest():
+    peers = [SettlerPeer(1, "A", 8.0, 0), SettlerPeer(2, "B", 12.0, 4)]
+    best = faster_settler_peer(9, 60, peers)
+    assert best == (peers[0], 8)  # ceil(60 / 8) = 8 beats 4 + 5.
+
+
+def test_std_t1_03_case_is_beyond_the_margin():
+    # STD_T1_03 T33 (pr427 run): Nicomedia's settler read 16 turns at cost 80; Constantinople at
+    # 8.0 production had about 2 turns left, an estimate of 2 + 10 = 12. A 6-turn margin missed it.
+    grown = city(population=3, buildings=["PALACE"])
+    opt = option("UNIT", "UNIT_SETTLER", 16, cost=80)
+    w = ProductionWeights()
+    peered = replace(_PEER_CTX, settler_peers=(SettlerPeer(1, "Constantinople", 8.0, 2),))
+    assert score(opt, grown, peered, w) == pytest.approx(
+        score(opt, grown, _PEER_CTX, w) * w.settler_peer_factor
+    )

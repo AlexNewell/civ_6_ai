@@ -91,6 +91,10 @@ class ResearchWeights:
     boost_delay_max_turns: int = 8  # The longest an item is held back for its boost.
     # Small: an already boosted item wins a close call. `eureka` already counts the saving.
     boost_prefer: float = 1.0
+    # Issue 398: while a camp mission is active and Archery is not known, Archery's score rises by
+    # this (ranged units attack without taking damage, and the owner's demonstration had Archery
+    # by turn 22). Added to the boost adjustments, so it is one more weight in the ranking.
+    camp_mission_archery: float = 3.0
 
 
 class ResearchGame(Protocol):
@@ -318,6 +322,23 @@ class ResearchPolicy:
         # Where the nudges go for other policies to take up (#344). None means they are dropped.
         self.nudge_board = nudge_board
         self._delays: dict[str, DelayRecord] = {}
+        # True while a camp mission is open (the military policy's missions); wired by the bot.
+        self.camp_mission_active: Callable[[], bool] | None = None
+
+    def _camp_adjustments(
+        self, research: Research, adjustments: Mapping[str, float]
+    ) -> dict[str, float]:
+        """The boost adjustments plus the Archery nudge of an active camp mission (issue 398).
+        Archery is among the options only while it is not known."""
+        out = dict(adjustments)
+        active = self.camp_mission_active
+        if self.weights.camp_mission_archery and active is not None and active():
+            for option in research.techs:
+                if _short(option.item_type) == "ARCHERY":
+                    out[option.item_type] = (
+                        out.get(option.item_type, 0.0) + self.weights.camp_mission_archery
+                    )
+        return out
 
     async def _boost_adjustments(self, research: Research) -> dict[str, float]:
         if not self.weights.boost_judgement or self.boost_inputs is None:
@@ -351,7 +372,7 @@ class ResearchPolicy:
     async def run(self, game: ResearchGame) -> None:
         research = await read_research_with_civic_progress(game)
         log_boosts(research)
-        adjustments = await self._boost_adjustments(research)
+        adjustments = self._camp_adjustments(research, await self._boost_adjustments(research))
         ok_tech = await _start_best(
             choose_tech(research, self.weights, adjustments),
             research.current_tech,

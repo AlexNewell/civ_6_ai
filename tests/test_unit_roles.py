@@ -89,7 +89,7 @@ def test_the_camp_plan_counts_one_unit_and_says_why_not_for_the_rest(caplog):
     game, policy, state = run20_turn100()
     run(policy, game)
     (line,) = lines(caplog)
-    assert line["plan"]["units"] == 1 and line["plan"]["have"] < line["plan"]["need"]
+    assert line["plan"]["units"] == 1
     units = by_id(line)
     assert [u["cnt"] for u in line["units"]].count(True) == 1
     lone = units[3]  # Thessalonica's lone Archer.
@@ -106,7 +106,9 @@ def test_a_spare_unit_walks_to_the_nearest_unmet_need_when_terrain_is_known(capl
     assert not any("nw" in u for u in plain.values())  # No terrain: nothing to measure.
 
     stub = types.SimpleNamespace(
-        walk_turns=lambda here, goal, moves: 3 if goal == (55, 7) else None,
+        walk_turns=lambda here, goal, moves: (
+            3 if goal == (55, 7) else 1
+        ),  # A hostile reaches a city.
         cost_field=lambda goal: None,
     )
     game, policy, state = run20_turn100()

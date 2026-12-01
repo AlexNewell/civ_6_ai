@@ -129,7 +129,18 @@ class ProductionWeights:
     # (STD_T1_04) and 258 to 321 (STD_T1_01), with STD_T1_03 unchanged; idle camp and spare
     # unit-turns fell by more than half. Costs: more units lost on STD_T1_04 and the T83 camp on
     # STD_T1_01. True restores demand whenever a camp force is short, as for a working camp mission.
+    # Issue 398 narrows PR 420's rule, it does not undo it: with expansion open the demand is
+    # still dropped unless the camp mission is near our cities and short by a few units
+    # (`CampPlan.buildable`, set by the military policy), when it stays. `camp_demand_when_open`
+    # keeps its meaning: True keeps demand whatever the plan says.
     camp_demand_when_open: bool = False
+    # Issue 398, the owner's demonstration (STD_T1_03: a Slinger, then two Archers and Warriors,
+    # built to answer barbarian probes first and then used against the camps): a ranged unit
+    # for the camp mission also defends, so it gets this lift while a city is threatened.
+    camp_defence_lift: float = 1.5
+    # Per tile a city is farther from the camp than the nearest city: the unit comes from the
+    # city nearest the muster. A city building a settler builds none.
+    camp_far_city_penalty: float = 0.5
     # Turns a one-city empire holds back builders to put the first settler first. 0 turns it off.
     builder_hold_turns: int = _FIRST_SETTLER_TURNS
     # Issue 299: score of a Monument in a city with no culture building and no threat, in place of
@@ -230,6 +241,9 @@ class ProductionContext:
     camp_units: int = 0
     camp_wants: str = ""
     camp_target: tuple[int, int] | None = None  # The camp, so only a city in reach builds.
+    # Issue 398: the camp mission near our cities is short by a small, buildable number of units
+    # (`CampPlan.buildable`): the one case where demand survives while expansion is open.
+    camp_small: bool = False
     # The strongest defender seen at the camp (melee and ranged strength), for the matchup; and
     # how many cities are already building a camp unit, for the share cap (issue 275).
     camp_defender: float = 0.0
@@ -327,7 +341,7 @@ def camp_demand_gate(ctx: "ProductionContext", weights: "ProductionWeights") -> 
     keep it. Call after `sites_ok` and `held_settlers` are set: they decide the blocking."""
     if weights.camp_demand_when_open or ctx.camp_units <= 0:
         return ctx
-    if ctx.held_settlers > 0 or not ctx.sites_ok:
+    if ctx.held_settlers > 0 or not ctx.sites_ok or ctx.camp_small:
         return ctx
     return replace(ctx, camp_units=0)
 
@@ -381,6 +395,7 @@ def build_context(
             camp_units=plan.units_wanted,
             camp_wants=plan.wants,
             camp_target=plan.target,
+            camp_small=bool(getattr(plan, "buildable", False)),
             camp_defender=getattr(plan, "defender", 0.0),
             camp_defender_ranged=getattr(plan, "defender_ranged", 0.0),
         )
@@ -872,14 +887,22 @@ def _camp_score(
     cap = ctx.num_cities if ctx.camp_blocks else camp_share_cap(ctx.num_cities, w.camp_share)
     if ctx.camp_building >= cap:
         return 0.0
+    if city.building == "UNIT_SETTLER":
+        return 0.0  # The city's production is a settler's: the camp unit comes from another.
     ranged = unit_class == "RANGED"
     lift = 0.0
+    if ctx.camp_target is not None and ctx.threatened_at:
+        nearest = min(hex_distance(x, y, *ctx.camp_target) for x, y in ctx.threatened_at.values())
+        far = hex_distance(city.x, city.y, *ctx.camp_target) - nearest
+        lift -= w.camp_far_city_penalty * max(0, far)
+    if ranged and ctx.threatened:
+        lift += w.camp_defence_lift  # A ranged unit also defends: the same unit serves both.
     if ctx.camp_wants == "melee":
         if ranged:
             return 0.0  # Only a melee unit takes the camp tile; the force's missing piece.
-        lift = 2.0
+        lift += 2.0
     elif ctx.camp_wants == "ranged":
-        lift = 2.0 if ranged else -1.0
+        lift += 2.0 if ranged else -1.0
     worth = camp_unit_value(item, unit_class, float(COMBAT_UNITS[item][3]), ctx)
     if worth is not None:
         if worth <= 0:

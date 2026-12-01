@@ -152,6 +152,9 @@ class MilitaryGame(FakeGame):
     async def city_attack(self, city_id, target_x, target_y):
         return self.did("city_attack", city_id, target_x, target_y, default=CITY_HIT)
 
+    async def skip_unit(self, unit_index):
+        return self.did("skip", unit_index, default="OK")
+
     async def automate_explore(self, unit_index):
         return self.did("explore", unit_index, default="EXPLORING")
 
@@ -773,16 +776,6 @@ def test_a_failed_camp_scan_is_logged_and_the_turn_goes_on(caplog):
     assert "barbarian camp failed" in caplog.text
 
 
-def test_a_camp_that_will_not_fall_is_set_aside_after_the_turn_limit():
-    game = camp_game(strong_pair(), [barbarian(x=15, y=10, cs=5)])
-    policy = MilitaryPolicy(MilitarySettings(max_camp_turns=2))
-    for _ in range(5):
-        run(policy, game)
-    assert len(camp_orders(policy)) == 4  # Two turns of two moves, then set aside.
-    assert (14, 10) in policy._camp_aside
-    assert (14, 10) not in policy._camp_turns
-
-
 def test_a_unit_on_a_camp_mission_does_not_flee_the_guards_until_it_is_hurt():
     def moves(policy, hp):
         unit = warrior(uid=3, x=12, y=10, health=hp)
@@ -1046,17 +1039,6 @@ def test_a_unit_that_attacked_fortifies_again_in_a_threatened_city():
     game.data["units"] = [archer()]
     run(policy, game)
     assert game.orders("fortify") == [("fortify", 2)]
-
-
-def test_a_camp_count_starts_again_after_the_camp_is_forgotten():
-    game = camp_game(strong_pair(), [barbarian(x=15, y=10, cs=5)])
-    policy = MilitaryPolicy()
-    run(policy, game)
-    assert any(where == (14, 10) for where, _ in policy._camp_turns)
-    game.data["units"] = []
-    game.data["overview"] = overview(turn=20 + policy.settings.camp_idle_turns + 1, num_cities=1)
-    run(policy, game)
-    assert policy._camp_turns == {}
 
 
 # ----- refused moves fall back -----
@@ -1640,22 +1622,14 @@ def test_a_force_is_released_from_its_mission_when_the_camp_is_gone():
     assert 3 not in policy._mission
 
 
-def test_a_force_still_walking_to_a_far_camp_is_not_cut_off_by_the_assault_limit():
+def test_a_force_still_walking_to_a_far_camp_is_never_called_off_for_taking_long():
     units = [warrior(uid=1, x=2, y=10, **STRONG), warrior(uid=2, x=2, y=11, **STRONG)]
     game = camp_game(units, [])
     policy = MilitaryPolicy()
-    for _ in range(policy.settings.max_camp_turns + 3):  # More turns than the assault limit.
+    for _ in range(40):  # Far longer than the old 8-turn assault and 20-turn travel limits.
         run(policy, game)
-    assert (14, 10) not in policy._camp_aside  # Still on its way: not set aside.
-
-
-def test_a_force_that_never_arrives_is_set_aside_after_the_travel_limit():
-    units = [warrior(uid=1, x=2, y=10, **STRONG), warrior(uid=2, x=2, y=11, **STRONG)]
-    game = camp_game(units, [])
-    policy = MilitaryPolicy()
-    for _ in range(policy.settings.camp_travel_turns + 2):
-        run(policy, game)
-    assert (14, 10) in policy._camp_aside
+    mission = policy.missions.get((14, 10))
+    assert mission is not None and mission.phase.value != "abort"  # Waiting is no setback.
 
 
 def test_a_unit_marching_on_a_camp_is_not_sent_exploring_when_only_it_is_free_to_move():
@@ -2012,7 +1986,7 @@ def test_a_camp_near_a_city_becomes_a_plan_when_nothing_is_spare(caplog):
     assert plan is not None and plan.target == (55, 7)
     assert not camp_orders(policy)  # Too few spare units: nothing is sent yet.
     assert plan.units_wanted >= 1 and not plan.met
-    assert plan.needed > plan.available  # Attacks from simulated combat, not strength.
+    assert plan.needed <= plan.available and plan.ranged_needed >= 1  # Rounds, in roles.
     assert plan.units_available == 1  # One of Constantinople's two is released.
     assert plan.eta >= plan.units_wanted * MilitarySettings().camp_build_turns
     lines = [r.message for r in caplog.records if "military_camp_plan" in r.message]
@@ -2053,9 +2027,9 @@ def test_a_weak_defender_needs_a_smaller_force_than_a_strong_one():
     _, _, strong = run20_turn100()
     game, policy, weak = run20_turn100(defender_cs=10)
     run(policy, game)
-    assert weak.camp_plan.needed < camp_attacks_needed(
-        [], [man_at_arms(45)], W
-    )  # Reference units, since the weak camp's force is on hand: fewer attacks.
+    from civ6_ai.policies.military import camp_need
+
+    assert weak.camp_plan.needed < camp_need([], [man_at_arms(45)], W, MilitarySettings()).turns
     assert strong.camp_plan is None  # Not run yet.
 
 
@@ -2110,15 +2084,17 @@ def test_the_plan_is_cleared_when_no_camp_is_known():
 
 
 def test_plan_camp_force_counts_units_to_build():
-    from civ6_ai.policies.military import plan_camp_force
+    from civ6_ai.policies.military import camp_need, plan_camp_force
 
     settings = MilitarySettings()
     thug = man_at_arms(45)
     ours = [build_unit(unit_info(unit_id=i, unit_index=i, combat_strength=20)) for i in (1, 2)]
-    needed, have, wanted, kind = plan_camp_force(ours, [thug], W, settings)
-    assert needed == camp_attacks_needed(ours, [thug], W) > have == 2 * W.camp_strike_turns
-    assert wanted == min(settings.camp_max_build, math.ceil((needed - have) / W.camp_strike_turns))
-    assert kind == "ranged"  # The force is all melee.
+    turns, allowed, wanted, kind = plan_camp_force(ours, [thug], W, settings)
+    assert turns <= allowed == settings.camp_max_turns  # The completed force clears it.
+    assert 1 <= wanted <= settings.camp_max_build
+    assert kind == "ranged"  # Ranged first: it attacks without taking the blow back.
+    need = camp_need(ours, [thug], W, settings)
+    assert need.ranged >= 1 and need.melee == 2 and not need.met
     assert plan_camp_force(ours, [], W, settings)[2] == 0
 
 
@@ -2256,7 +2232,7 @@ def test_the_gathered_force_waits_until_it_meets_the_need():
     policy._camp_memory[(14, 10)] = [(20, (man_at_arms(24),))]
     run(policy, game)
     waits = [d for d in camp_orders(policy) if "waiting" in d.reason]
-    assert {d.unit_id for d in waits} == {1, 2}
+    assert {d.unit_id for d in waits} == {2}  # Unit 1 is not needed: the pair 2 and 3 clear it.
     assert not policy._committed
     (move,) = [m for m in game.orders("move") if m[1] == 3]
     assert hex_distance(move[2], move[3], 14, 10) == MilitarySettings().camp_muster_radius
@@ -2301,27 +2277,6 @@ def test_a_wounded_unit_of_the_campaign_pulls_back_instead_of_attacking():
     assert game.orders("attack")  # Above the setting it fights on.
 
 
-def test_a_campaign_that_loses_units_without_hurting_the_camp_is_dropped(caplog):
-    game, policy, state = run20_turn100()
-    for uid in (91, 92, 93):  # Three units of the mission that no longer exist.
-        policy._mission[uid] = ((55, 7), 98)
-    with caplog.at_level(logging.INFO, logger=military_module.log.name):
-        run(policy, game)
-    assert (55, 7) in policy._camp_aside  # Set aside, so defence comes first.
-    assert state.camp_plan is None  # Production stops building for it.
-    assert any("military_camp_suspended" in r.message for r in caplog.records)
-
-
-def test_a_campaign_that_is_hurting_the_camp_is_kept_through_losses():
-    game, policy, state = run20_turn100()
-    for uid in (91, 92, 93):
-        policy._mission[uid] = ((55, 7), 98)
-    policy._camp_hit[(55, 7)] = 97  # One of our attacks hit its defenders lately.
-    run(policy, game)
-    assert (55, 7) not in policy._camp_aside
-    assert state.camp_plan is not None
-
-
 def test_a_melee_kill_is_not_confirmed_when_every_attacker_died(caplog):
     game = melee_game([])
     attack = game.attack_unit
@@ -2351,14 +2306,29 @@ def threatened_city(city_id, name, units_in=3, hostile=1):
     )  # fmt: skip
 
 
-def test_a_city_that_is_not_short_releases_all_but_one_unit_to_the_camp_force():
+def test_a_city_that_is_not_threatened_releases_all_but_one_unit_to_the_camp_force():
+    units = [archer(uid=i, x=50, y=7) for i in (4, 5, 6)]
+    game, policy, state = run20_turn100(extra_units=units)
+    run(policy, game)
+    # Constantinople holds warrior, archer and three more: it keeps one, four are free.
+    assert state.camp_plan.units_available == 4
+
+
+def test_a_threatened_city_that_is_not_short_spares_units_at_a_cost_a_tuning_can_raise():
     units = [archer(uid=i, x=50, y=7) for i in (4, 5, 6)]
     game, policy, state = run20_turn100(extra_units=units)
     state.cities = {65536: threatened_city(65536, "Constantinople", units_in=5)}
     assert not state.cities[65536].short  # Five defenders against one hostile unit.
     run(policy, game)
-    # Constantinople holds warrior, archer and three more: it keeps one, four are free.
-    assert state.camp_plan.units_available == 4
+    assert state.camp_plan.units_available == 4  # Threatened, not short: cost 3, under the ceiling.
+    game, policy, state = run20_turn100(extra_units=units)
+    policy.settings = dataclasses.replace(
+        policy.settings,
+        mission=dataclasses.replace(policy.settings.mission, threatened_city_cost=50.0),
+    )
+    state.cities = {65536: threatened_city(65536, "Constantinople", units_in=5)}
+    run(policy, game)
+    assert state.camp_plan.units_available == 0  # A tuning can close the threatened city.
 
 
 def test_a_short_city_keeps_every_unit_even_with_a_camp_to_clear():
@@ -2370,10 +2340,9 @@ def test_a_short_city_keeps_every_unit_even_with_a_camp_to_clear():
     assert state.camp_plan.units_available == 0
 
 
-def test_units_beside_a_city_that_is_not_short_are_available_but_not_beside_a_short_one():
+def test_units_beside_a_city_that_is_not_threatened_are_available_but_not_beside_a_short_one():
     beside = [archer(uid=7, x=51, y=7), archer(uid=8, x=51, y=8)]
     game, policy, state = run20_turn100(extra_units=beside)
-    state.cities = {65536: threatened_city(65536, "Constantinople", units_in=2, hostile=1)}
     run(policy, game)
     free = state.camp_plan.units_available
     game, policy, state = run20_turn100(extra_units=beside)
@@ -2398,8 +2367,7 @@ def test_each_turn_the_force_does_not_commit_the_reason_need_gap_and_city_holds_
         run(policy, game)
     (row,) = hold_lines(caplog)
     assert row["turn"] == 100 and row["camp"] == [55, 7]
-    assert row["reason"] and row["needed"] > row["available"]
-    assert row["gap"] == pytest.approx(row["needed"] - row["available"])
+    assert row["reason"] and row["gap"] == state.camp_plan.units_wanted >= 1
     assert set(row["held"]) == {"Constantinople", "Thessalonica"}
     assert row["held"]["Constantinople"]["inside"] == 2
     assert row["held"]["Thessalonica"]["free"] == 0
@@ -2548,7 +2516,7 @@ def test_the_rank_alone_may_change_the_target_while_no_force_is_on_a_camp(caplog
         run(policy, game)
     assert state.camp_plan.target == other
     switch = [r.message for r in caplog.records if "military_camp_switch" in r.message]
-    assert len(switch) == 1 and "rank decides" in switch[0]
+    assert len(switch) == 1 and "best score" in switch[0]
 
 
 def test_the_target_changes_when_the_camp_is_gone_and_the_switch_is_logged(caplog):
@@ -2641,20 +2609,6 @@ def test_an_urgent_redirect_sticks_while_its_force_is_short(caplog):
         run(policy, game)
         targets.append(state.camp_plan.target)
     assert targets == [(53, 11)] * 5
-
-
-def test_an_urgent_redirect_restarts_the_far_camps_campaign_clock():
-    near = tile(x=53, y=11, improvement="IMPROVEMENT_BARBARIAN_CAMP", owner_id=-1, units=[])
-    game, policy, state = two_camp_game(second=near)
-    run(policy, game)
-    policy._plan_target = (55, 7)
-    policy._committed[(55, 7)] = 100
-    policy._camp_turns[(55, 7), False] = (5, 100)
-    policy._camp_turns[(55, 7), True] = (7, 100)
-    at_turn(game, 101, [])
-    run(policy, game)
-    assert state.camp_plan.target == (53, 11)
-    assert (55, 7) not in {k[0] for k in policy._camp_turns}
 
 
 # ----- fallback and approach tiles skip water and mountains (issue 370) -----

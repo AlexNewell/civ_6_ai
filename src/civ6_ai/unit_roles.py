@@ -267,7 +267,7 @@ def _need_walk(policy: Any, t: Any, unit: Any, plan: Any) -> tuple[int, str] | N
             for i, found in policy.defence.cities.items()
             if found.short and i in by_id
         ]
-    if plan is not None and plan.available < plan.needed:
+    if plan is not None and plan.units_wanted > 0:  # Short of units (issue 398 rounds model).
         goals.append(("camp", tuple(plan.target)))
     here = _tile(policy, t, unit)
     moves = max(1.0, unit.max_moves)

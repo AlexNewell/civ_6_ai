@@ -121,6 +121,12 @@ def read_standing(overview: object) -> dict:
     except (AttributeError, TypeError, ValueError):
         for key in ("era", "era_score", "era_dark", "era_golden"):
             standing.pop(key, None)
+    try:  # Issue 462: how much land we have revealed, so exploration can be judged per turn.
+        standing["explored_land"] = int(overview.explored_land)  # type: ignore[attr-defined]
+        standing["total_land"] = int(overview.total_land)  # type: ignore[attr-defined]
+    except (AttributeError, TypeError, ValueError):
+        for key in ("explored_land", "total_land"):
+            standing.pop(key, None)
     return standing
 
 
@@ -197,6 +203,9 @@ class TurnRecord:
     era_score: int | None = None
     era_dark: int | None = None
     era_golden: int | None = None
+    # Land tiles we have revealed and the map's land tiles, from the same overview (issue 462).
+    explored_land: int | None = None
+    total_land: int | None = None
     # Every living major civ, met or not (issue 256), from the World Rankings read: how many are
     # alive, the others' scores best first (anonymous: no id), our true rank and the best score.
     players_alive: int | None = None

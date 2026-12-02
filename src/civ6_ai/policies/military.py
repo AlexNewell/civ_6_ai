@@ -1025,6 +1025,8 @@ class MilitaryPolicy:
     # passable, which is the old behaviour. Fallback, swap and approach tiles skip water and
     # mountains the store knows; a tile it has not read stays a candidate.
     terrain: Any = field(default=None, init=False, repr=False)
+    # The `RefusalWatch` (issue 451): the turn's refused unit orders so far, for the offense line.
+    refusals: Any = field(default=None, init=False, repr=False)
     _released: int = field(default=0, init=False, repr=False)
     # Camps marched on that have gone, reported once each on the next offense line.
     _camps_gone: int = field(default=0, init=False, repr=False)
@@ -1908,6 +1910,7 @@ class MilitaryPolicy:
             "camp_orders": sum(1 for d in mine if d.action == "camp" and "refused" not in d.reason),
             "map_use": {**t.map_use, "missions_released": self._released},
             "map_on": self.threat_map is not None,
+            "unit_refusals": self._refusals_now(t.turn),
         }
         self._count_kills(t, barb_tiles)
         self._released = 0
@@ -1915,6 +1918,12 @@ class MilitaryPolicy:
         self._recaptured = self._captured = 0
         self._camps_ours = 0
         log.info("military_offense %s", json.dumps(line, sort_keys=True))
+
+    def _refusals_now(self, turn: int) -> int:
+        """Unit orders the game refused this turn so far, from every policy (0 with no watch)."""
+        count = getattr(self.refusals, "count_for", None)
+        found = count(turn) if callable(count) else 0
+        return found if isinstance(found, int) else 0
 
     def _count_kills(self, t: _Turn, barb_tiles: set[tuple[int, int]]) -> None:
         """Add this turn's kills to `kills`: the killer's type, and barbarians and camps."""

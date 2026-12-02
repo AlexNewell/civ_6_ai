@@ -9,7 +9,7 @@ from civ_mcp import lua as lq
 from civ6_ai.policies.settling import SettlingPolicy
 from civ6_ai.role_allocator import AllocatorSettings
 from civ6_ai.scout_targets import ScoutContext, ScoutSettings, rank_scout_targets
-from civ6_ai.state.reader import build_exploration
+from civ6_ai.state.reader import build_exploration, hex_distance
 from test_policy_settling import SCOUT, _NoDanger, alpha, make_game, unit_info
 
 
@@ -57,7 +57,7 @@ def test_the_camp_bonus_decays_with_distance_from_the_camp():
 
 def test_the_breakdown_names_every_term():
     (sc,) = rank_scout_targets([(12, 10)], ctx(), S, A)
-    names = "reveal home site camp sighting look persist walk exposure total"
+    names = "reveal home broad site camp sighting look persist walk exposure total"
     assert set(sc.breakdown()) == set(names.split())
 
 
@@ -82,3 +82,44 @@ def test_our_own_border_tile_is_still_a_target():
     game = make_game([scout], cities=[alpha()], strategic=FOG)
     asyncio.run(policy._explore(game, scout, build_exploration(FOG, []), _NoDanger(), 5, None))
     assert game.actions[0] == ("move", 3, 10, 13)
+
+
+class _Region:
+    """Unread ground: every tile in `unread` (a predicate) has never been read."""
+
+    def __init__(self, unread):
+        self.unread = unread
+
+    def unknown_near(self, x, y, radius):
+        return sum(
+            1
+            for ty in range(y - radius, y + radius + 1)
+            for tx in range(x - radius - 1, x + radius + 2)
+            if hex_distance(x, y, tx, ty, 74) <= radius and self.unread(tx, ty)
+        )
+
+
+def test_the_unmapped_north_east_beats_the_mapped_west_by_turn_twenty():
+    # STD_T1_04 (pr458-v2, scout at (67,19), capital (67,22), T16-T20): the scout went west to
+    # (63,16) past a known camp at (62,17), the home and site terms all there. Little east of
+    # x=72 and north of y=18 was read; the camp at (73,13) lay there. Main's scout found it.
+    store = _Region(lambda x, y: (x >= 72 and y <= 18) or (x <= 61 and 15 <= y <= 16))
+    west, north_east = (63, 16), (71, 14)
+    walk = {west: 1, north_east: 3}
+    c = ctx(
+        cities=((67, 22),), unsurveyed=((64, 17),), scout=(67, 19), store=store, turn=18,
+        turns=walk, look=west,
+    )  # fmt: skip
+    # Without the broad term (v2) the west wins; with it the north-east does.
+    v2 = rank_scout_targets([west, north_east], c, ScoutSettings(broad_weight=0.0), A)
+    assert v2[0].target == west
+    ranked = rank_scout_targets([west, north_east], c, S, A)
+    assert ranked[0].target == north_east
+
+
+def test_barbarians_seen_coming_in_point_beyond_the_sighting():
+    # A unit seen at (64,19), west-north-west of the capital: the camp is further that way, so a
+    # target past the sighting outranks one equally far on the other side of the city.
+    c = ctx(cities=((67, 22),), sightings=((64, 19),), scout=(67, 22))
+    ranked = rank_scout_targets([(59, 16), (75, 28)], c, S, A)
+    assert ranked[0].target == (59, 16) and ranked[0].sighting > ranked[1].sighting

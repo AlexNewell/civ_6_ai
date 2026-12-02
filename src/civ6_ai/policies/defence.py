@@ -119,6 +119,8 @@ class DefenceState:
     # military policy, which runs before production. Empty with no plan: production then reads a
     # pressed city as before.
     cover: dict[int, Any] = field(default_factory=dict)
+    # Units the plan leaves free (spare, or a second defender at a city) to escort a settler.
+    escorts: int = 0
     # The diplomacy read the turn's assessment used, kept so a re-plan inside the turn can assess
     # the cities again from fresh units and threats (`reassess`) without another read.
     civs: tuple[Any, ...] = field(default=(), repr=False)
@@ -136,6 +138,7 @@ class DefenceState:
         self.notes = {}
         self.wary = wary
         self.hostile = (0.0, 0.0)
+        self.escorts = 0
         self.cover = {}  # Set again by the military policy's plan.
         self.camp_plan = None  # Made again by the military policy, which runs after this.
 

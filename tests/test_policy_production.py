@@ -2250,3 +2250,62 @@ def test_city_cover_counts_assigned_defenders_and_the_pressure_left():
     empty = city_cover(state, Plan(11, ()), AllocatorSettings())[CID]
     assert got.assigned == 1 and empty.assigned == 0
     assert got.residual == empty.residual > 0  # Pressure after the first defender, no floor.
+
+
+# ----- issue 453: the settler's own survival on the way to a site -----
+
+
+def trip(ctx, heat, turns, escorts):
+    return replace(ctx, route_heat=heat, route_turns=turns, escorts=escorts)
+
+
+def test_covered_city_with_a_quiet_route_builds_the_settler():
+    ctx = trip(with_cover(T11, 1, 2.5), heat=0.0, turns=5.0, escorts=0)
+    menu = [o for o in MENU if o.item != "BUILDING_WALLS"]
+    assert best(t11_city(), menu, ctx) == "UNIT_SETTLER"
+
+
+def test_covered_city_with_a_route_the_escort_cannot_protect_defers_the_settler():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    hot = trip(with_cover(T11, 1, 2.5), heat=90.0, turns=8.0, escorts=1)
+    assert settler_survival(hot, w) < 0.3
+    menu = [o for o in MENU if o.item != "BUILDING_WALLS"]
+    assert best(t11_city(), menu, hot) != "UNIT_SETTLER"
+
+
+def test_an_escort_and_a_cooler_route_raise_the_survival_between_the_two():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    base = with_cover(T11, 1, 2.5)
+    alone = settler_survival(trip(base, 30.0, 5.0, 0), w)
+    escorted = settler_survival(trip(base, 30.0, 5.0, 1), w)
+    cool = settler_survival(trip(base, 10.0, 5.0, 0), w)
+    assert 0.3 < alone < escorted < 1.0 and alone < cool < 1.0
+    assert settler_survival(base, w) == 1.0  # No reading: unchanged.
+
+
+def test_an_uncovered_city_still_defers_with_a_quiet_route():
+    ctx = trip(with_cover(T11, 0, 9.0), heat=0.0, turns=5.0, escorts=3)
+    assert score(MENU[1], t11_city(), ctx, ProductionWeights()) == 0.0
+
+
+def test_a_defender_that_cannot_arrive_before_the_hostiles_covers_nothing_yet():
+    from civ6_ai.role_allocator import (
+        AllocatorSettings,
+        AllocState,
+        Assignment,
+        CityIn,
+        Plan,
+        city_cover,
+    )
+
+    key = f"city:{CID}"
+    city_in = CityIn(CID, 10, 10, net=10.0, hostile_turns=1.0)
+    plan = Plan(11, (Assignment(7, "defend", key, 1.0, "", 0.0, False),))
+    far = AllocState(11, (), (city_in,), walk={(7, key): 5.0})
+    near = AllocState(11, (), (city_in,), walk={(7, key): 1.0})
+    assert city_cover(far, plan, AllocatorSettings())[CID].assigned == 0
+    assert city_cover(near, plan, AllocatorSettings())[CID].assigned == 1

@@ -466,9 +466,21 @@ class CityCover:
 
 def city_cover(state: AllocState, plan: Plan, s: AllocatorSettings) -> dict[int, CityCover]:
     """Per city id, the plan's defence for the city. Pure: reads the state and the plan only."""
+    arrive = {c.city_id: c.hostile_turns for c in state.cities}
+    by_key = {city_key(c): c.city_id for c in state.cities}
     given: dict[str, int] = {}
     for a in plan.assignments:
-        given[a.key] = given.get(a.key, 0) + 1
+        # A defender counts when it is there before the hostiles are (walk turns, from the
+        # movement service); one that cannot arrive in time covers nothing yet.
+        city_id = by_key.get(a.key)
+        walk = state.walk.get((a.unit_id, a.key), 0)
+        late = (
+            city_id is not None
+            and arrive[city_id] is not None
+            and (walk is None or walk > arrive[city_id])
+        )
+        if not late:
+            given[a.key] = given.get(a.key, 0) + 1
     out = {}
     for c in state.cities:
         n = given.get(city_key(c), 0)

@@ -57,6 +57,7 @@ from civ6_ai.policies.production import (
     hostiles_near,
     is_pressed,
     pressed_settler_factor,
+    settler_survival,
     under_threat,
 )
 from civ6_ai.policies.valuation import _EXTRA_BUILDINGS, DISCOUNT, HORIZON_CAP
@@ -228,6 +229,8 @@ class DecisionInputs:
     assigned_defence: int | None = None
     reachable_residual: float | None = None
     settler_factor: float | None = None
+    settler_survival: float | None = None  # Chance to reach the best site (threat map route).
+    route_heat: float | None = None
     holy_site_adjacency: int = 0  # 0: not read, or none fits.
     camp_in_reach: bool = False  # A camp force is short and this city is in reach of the camp.
     growth: dict[str, Any] | None = None  # stance, housing_gap, food_gap, gap.
@@ -661,6 +664,8 @@ def decision_record(
         assigned_defence=None if cover is None else cover.assigned,
         reachable_residual=None if cover is None else cover.residual,
         settler_factor=round(pressed_settler_factor(city, ctx, weights), 3),
+        settler_survival=round(settler_survival(ctx, weights), 3),
+        route_heat=ctx.route_heat,
         holy_site_adjacency=ctx.holy_site_adjacency,
         camp_in_reach=ctx.camp_units > 0
         and (

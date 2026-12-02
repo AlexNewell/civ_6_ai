@@ -305,6 +305,8 @@ def _publish_cover(policy: Any, state: AllocState, plan: Plan) -> None:
     defence = getattr(policy, "defence", None)
     if defence is not None:
         defence.cover = city_cover(state, plan, settings_for(policy))
+        # Free units (spare, or a second defender at a city) could walk with a settler.
+        defence.escorts = sum(1 for a in plan.assignments if a.job in ("spare", "cover"))
 
 
 def start_plan(policy: Any, t: Any) -> None:

@@ -1480,9 +1480,23 @@ class SettlingPolicy:
         state.safe_sites = len(sites)
         state.rejected = rejected
         state.best_site_score = max((c.site_score for c in sites), default=None)
+        state.best_site, state.route_heat, state.route_turns = self._best_trip(origin, sites, turn)
         state.settlers_on_map = sum(
             1 for u in units if u.unit_type == SETTLER and u.unit_id not in self._founded
         )
+
+    def _best_trip(
+        self, origin: Unit, sites: list[CandidateLog], turn: int
+    ) -> tuple[tuple[int, int] | None, float | None, float]:
+        """The best site, the threat-map value on the route to it and the expected trip turns,
+        for production (issue 453). Heat is None with no threat map."""
+        if not sites:
+            return None, None, 0.0
+        best = max(sites, key=lambda c: (c.site_score, -c.x, -c.y))
+        if getattr(self.threat_map, "threat_at", None) is None:
+            return (best.x, best.y), None, float(best.turns)
+        heat, expected = self._expected_trip(origin, best, best.turns, 0, best.path_threat, turn)
+        return (best.x, best.y), heat, expected
 
     def _choose_fog_sites(
         self, exploration: Exploration, city_tiles, settler_tiles: Iterable = ()

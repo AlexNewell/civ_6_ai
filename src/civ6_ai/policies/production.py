@@ -114,6 +114,17 @@ class ProductionWeights:
     # A covered city under threat still builds the settler at this share less, scaled by the
     # residual over `pressed_cover_residual` (0 ignores the threat, 1 defers at the limit).
     pressed_settler_discount: float = 0.4
+    # Settler survival on a threatened city's trip (owner's review of PR 455: a city can be so
+    # pressed that the settler, even with one escort, will likely fall). Per turn of the expected
+    # trip a settler is lost with `settler_hazard` at `settler_heat_ref` of route threat (the
+    # trip fit's "hot" mark, `MovementSettings.trip_heat_at` = 30, ran 8 turns late), scaled up to
+    # `settler_heat_cap` times that. An escort within reach cuts it by `escort_protection`.
+    # Starting values, not fitted: a hot route (30) of 5 turns keeps 0.44 alone, 0.75 escorted.
+    settler_hazard: float = 0.15
+    settler_heat_ref: float = 30.0
+    settler_heat_cap: float = 3.0
+    escort_protection: float = 0.6
+    settler_risk_weight: float = 1.0  # Share of the settler's score the loss chance takes.
     gold: float = 1.0
     science: float = 1.25  # Above 1: science compounds, and a science race is lost late.
     culture: float = 1.0
@@ -231,6 +242,11 @@ class ProductionContext:
     # with no plan: a pressed city is read as before.
     cover: Mapping[int, Any] = field(default_factory=dict, compare=False)
     covered: frozenset[int] = frozenset()
+    # Issue 453: the trip to the best safe site (threat-map value on the route, expected turns;
+    # heat None when unread) and the units the plan leaves free to escort a settler.
+    route_heat: float | None = None
+    route_turns: float = 0.0
+    escorts: int = 0
     mapped: frozenset[int] = frozenset()  # Of those, the ones the threat map judged (issue 264).
     # Issue 388: the threat map's reading (a `CityReading`) of each mapped city, so Walls
     # follow the reach-aware net threat and the damage walls save, not a count of units nearby.
@@ -664,6 +680,21 @@ def covered_cities(cover: Mapping[int, Any], w: "ProductionWeights") -> frozense
     )
 
 
+def settler_survival(ctx: ProductionContext, w: "ProductionWeights") -> float:
+    """Chance a settler built now reaches the best safe site (issue 453): each turn of the
+    expected trip it survives with 1 minus a hazard that grows with the threat-map value on the
+    route (`settler_hazard` at `settler_heat_ref`, up to `settler_heat_cap` times that), cut by
+    `escort_protection` when the plan leaves a unit free to go with it. 1.0 with no reading."""
+    if ctx.route_heat is None or ctx.route_turns <= 0:
+        return 1.0
+    hazard = w.settler_hazard * min(
+        max(ctx.route_heat, 0.0) / w.settler_heat_ref, w.settler_heat_cap
+    )
+    if ctx.escorts > 0:
+        hazard *= 1.0 - w.escort_protection
+    return max(0.0, 1.0 - min(hazard, 1.0)) ** ctx.route_turns
+
+
 def pressed_settler_factor(city: City, ctx: ProductionContext, w: "ProductionWeights") -> float:
     """Share of the settler's score a threatened city keeps (issue 453). 0 for a city that is
     pressed (short by the plan, or with no plan to say); 1 for a calm one; between, a covered
@@ -675,7 +706,10 @@ def pressed_settler_factor(city: City, ctx: ProductionContext, w: "ProductionWei
     if cover is None or not under_threat(city, ctx):
         return 1.0
     share = min(1.0, max(0.0, cover.residual / max(w.pressed_cover_residual, 1e-9)))
-    return 1.0 - w.pressed_settler_discount * share
+    kept = 1.0 - w.pressed_settler_discount * share
+    # The settler's own survival on the way to a site: weighted, so a hot route the escort cannot
+    # cover leaves a score the defence and other builds beat, and a quiet one leaves it whole.
+    return kept * (1.0 - w.settler_risk_weight * (1.0 - settler_survival(ctx, w)))
 
 
 def is_pressed(city: City, ctx: ProductionContext) -> bool:
@@ -1956,6 +1990,9 @@ class CityProductionPolicy:
             context,
             sites_ok=self.expansion.sites_ok(empire.turn),
             held_settlers=self.expansion.held_settlers,
+            route_heat=self.expansion.route_heat,
+            route_turns=self.expansion.route_turns,
+            escorts=int(getattr(self.defence, "escorts", 0) or 0),
             scouts_built=self.scouts_built,
             growth=growth,
         )

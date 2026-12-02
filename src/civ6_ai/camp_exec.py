@@ -60,11 +60,15 @@ class ExecSettings:
     # ----- replanning inside the turn -----
     # Game reads (units and threats, two calls) one turn may spend on re-planning after an event
     # (the owner's design, issue 448: a read is 0.3 s of fixed overhead). Past the cap an event
-    # still re-plans from what is known, without a read.
-    replan_reads: int = 3
+    # still re-plans from what is known, without a read. One: PR 452 live (bcc4a8f, STD_T1_03, 40
+    # turns) made 56 extra reads, 1.4 a turn, and the military handler cost 0.9 s a turn more
+    # than main; a first reveal is what changes the plan, the next ones rarely do.
+    replan_reads: int = 1
     # A move that ends with this many unread tiles within `reveal_radius` can reveal the map.
     reveal_radius: int = 2
-    reveal_unknown: int = 1
+    # Two unread tiles: a unit that ends beside one stray tile sees almost nothing new, and a read
+    # for it was most of the extra reads of PR 452's live run.
+    reveal_unknown: int = 2
 
 
 # ----- the attack with the force's follow-up -----

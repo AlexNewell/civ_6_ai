@@ -229,9 +229,18 @@ def build_state(policy: Any, t: Any, previous: dict[int, str]) -> AllocState:
             previous.setdefault(uid, camp_key(CampIn(*where)))
     walk: dict[tuple[int, str], float | None] = {}
     by_id = {u.unit_id: u for u in t.mine}
+    # The walks do not change between the plan and its re-plans unless a unit moved: keep them for
+    # the turn, by unit, tile and goal (the replans of PR 452's live run rebuilt all of them).
+    cache = getattr(policy, "_walk_cache", None)
+    if cache is None or cache[0] != t.turn:
+        cache = (t.turn, {})
+        policy._walk_cache = cache
     for au in units:
         for key, goal in targets.items():
-            walk[(au.unit_id, key)] = _walk_turns(policy, mv, by_id[au.unit_id], goal, (au.x, au.y))
+            ck = (au.unit_id, au.x, au.y, goal)
+            if ck not in cache[1]:
+                cache[1][ck] = _walk_turns(policy, mv, by_id[au.unit_id], goal, (au.x, au.y))
+            walk[(au.unit_id, key)] = cache[1][ck]
     return AllocState(t.turn, units, tuple(cities), tuple(camps), tuple(settlers), tuple(recon),
                       walk, previous)  # fmt: skip
 

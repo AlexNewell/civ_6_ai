@@ -890,3 +890,98 @@ def test_a_swap_does_not_displace_the_defender_the_plan_chose(with_plan):
     }
     run(policy, game)
     assert not [m for m in game.orders("move") if m[1] == 1]  # The chosen holder stays.
+
+
+# ----- review of PR 452, sixth round, and the live cost of re-reading -----
+
+
+def test_a_reread_refreshes_the_threat_maps_friendly_units():
+    from civ6_ai.threat_map import ThreatMap
+
+    policy = MilitaryPolicy()
+    policy.threat_map = ThreatMap()
+    game = MilitaryGame([warrior(uid=1, x=10, y=10)], [])
+
+    async def go():
+        t = await _turn(policy, game)
+        policy.threat_map.see_own(t.turn, t.units, t.cities)
+        assert any((a.x, a.y) == (10, 10) for a in policy.threat_map.allies if a.kind == "unit")
+        game.data["units"][0] = warrior(uid=1, x=13, y=10)  # The scout left the city.
+        await policy._reread(game, t)
+
+    import asyncio
+
+    asyncio.run(go())
+    units = [(a.x, a.y) for a in policy.threat_map.allies if a.kind == "unit"]
+    assert (10, 10) not in units and (13, 10) in units
+
+
+def test_a_supporting_blow_that_breaks_the_health_floor_is_no_follow_up():
+    def follow(foe_cs):
+        policy = MilitaryPolicy(MilitarySettings(map_width=74))
+        game = MilitaryGame(
+            [
+                warrior(uid=1, x=40, y=10, combat_strength=20, targets=[target(x=41, y=10, hp=15)]),
+                warrior(uid=2, x=40, y=11, combat_strength=8, targets=[target(x=41, y=10, hp=15)]),
+            ],
+            [barbarian(x=41, y=10, hp=15, cs=foe_cs)],
+            cities=[city_info(x=10, y=10)],
+        )
+
+        async def go():
+            t = await _turn(policy, game)
+            return policy._followup_damage(t, t.mine[0], t.threats[0])
+
+        import asyncio
+
+        return asyncio.run(go())
+
+    assert follow(8) > 0  # A weak foe: the supporter survives its blow, so it is credited.
+    assert follow(30) == 0  # A strength-30 foe: the weak supporter would be left under the floor.
+
+
+def _threat_reads(reply):
+    """Threat scans in a turn where an archer shoots (reply "hit" or "kill"), or does not (None)."""
+    shot = reply is not None
+    hp = 30 if reply == "kill" else 100
+    game = MilitaryGame(
+        [archer(uid=2, x=10, y=10, targets=[target(x=11, y=10, hp=hp)] if shot else [])],
+        [barbarian(x=11, y=10, hp=hp)],
+    )
+    if reply == "kill":
+        game.replies["attack"] = RANGED_KILL
+    run(MilitaryPolicy(), game)
+    return game.calls.count("get_threat_scan")
+
+
+def test_a_blow_that_kills_nothing_makes_no_extra_read(with_plan):
+    with_plan({2: ("defend", CITY)})
+    assert _threat_reads("hit") == _threat_reads(None)
+
+
+def test_a_kill_makes_one_extra_read_and_no_more(with_plan):
+    with_plan({2: ("defend", CITY)})
+    assert _threat_reads("kill") == _threat_reads(None) + 1
+
+
+def test_replan_reads_default_to_one_a_turn():
+    assert ExecSettings().replan_reads == 1
+
+
+def test_a_hurt_unit_beside_the_city_moves_to_a_tile_out_of_the_hostiles_reach(with_plan):
+    # Live: a Warrior at 31 hp "healed where it stood" beside the city, in reach of two barbarians,
+    # and was killed (PR 452 bcc4a8f, T26-T28).
+    with_plan({1: ("heal", "heal"), 3: ("defend", CITY)})
+    game = MilitaryGame(
+        [warrior(uid=1, x=11, y=10, health=40), warrior(uid=3, x=10, y=10)],
+        [barbarian(x=14, y=10)],
+    )
+    run(MilitaryPolicy(), game)
+    moved = [m for m in game.orders("move") if m[1] == 1]
+    assert moved and hex_far(moved[0][2:], (14, 10)) > 3  # A tile the barbarian cannot reach.
+
+
+def hex_far(a, b):
+    from civ6_ai.state.reader import hex_distance
+
+    return hex_distance(*a, *b, 74)

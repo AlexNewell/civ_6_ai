@@ -1085,6 +1085,7 @@ class MilitaryPolicy:
     rankings: Any = field(default=None, init=False, repr=False)
     _role_prev: dict[int, str] = field(default_factory=dict, init=False, repr=False)
     _job_cache: Any = field(default=None, init=False, repr=False)  # (plan, jobs by unit id).
+    _walk_cache: Any = field(default=None, init=False, repr=False)  # (turn, walks by unit, tile).
 
     def blocker_policies(self) -> Mapping[str, Any]:
         """Policies to pass to `BlockerResolver`, which takes over the promotion blocker."""
@@ -1135,7 +1136,7 @@ class MilitaryPolicy:
         self._note_civilians(t)
         if await self._split_stacks(game, t):
             # The moved units stand elsewhere now, with targets seen from their new tiles.
-            await self._reread(game, t)
+            await self._reread(game, t, capped=False)
             replan_after_reread(self, t, "stack split")  # The re-read above is the only one.
         planned = self._planned()
         # Units whose action can reveal the map act first (the owner's design, issue 448): the
@@ -1162,8 +1163,9 @@ class MilitaryPolicy:
         self._log_offense(t)
         log_unit_roles(self, t)  # Issue 416: one role per combat unit, with the reason.
 
-    async def _reread(self, game: MilitaryGame, t: _Turn) -> None:
-        """Read the units and the threats again into the turn: a move may reveal a new target."""
+    async def _reread(self, game: MilitaryGame, t: _Turn, capped: bool = True) -> None:
+        """Read the units and the threats again into the turn: a move may reveal a new target.
+        `capped`: the read counts against `execution.replan_reads` (the stack split's does not)."""
         units = await _read_units(game, self.settings.map_width)
         t.units = tuple(units)
         t.threats = await _read_threats(game)
@@ -1172,7 +1174,7 @@ class MilitaryPolicy:
             if u.unit_id in t.hp:
                 t.hp[u.unit_id] = float(u.hp)  # The game's own number replaces our estimate.
         self._count_defenders(t)
-        t.reads += 1
+        t.reads += 1 if capped else 0
         note_reads(2)  # Units and threats.
         # What the plan reads about the cities comes from the threat map and the threat state, made
         # at the start of the turn: bring both up to the read, or a hostile revealed beside a city
@@ -1180,6 +1182,10 @@ class MilitaryPolicy:
         if self.threat_map is not None and hasattr(self.threat_map, "see_threats"):
             self.threat_map.see_threats(t.turn, t.threats)
             self.threat_map.forget_units_at(t.confirmed)  # Ones we killed this turn stay gone.
+            if hasattr(self.threat_map, "see_own"):
+                # Our side as it stands now: a unit that left a city no longer covers it, and the
+                # city's reading (its garrison, its cover) must not count it.
+                self.threat_map.see_own(t.turn, t.units, t.cities)
         if self.defence is not None:
             self.defence.reassess(t.cities, t.units, t.threats, self.settings.map_width)
 
@@ -2509,12 +2515,13 @@ class MilitaryPolicy:
             return False
         t.acted.add(unit.unit_id)
         t.attacked.add(where)
-        self._event(t, "kill" if where in t.killed else "attack")
         if unit.ranged_strength <= 0:
             t.melee_hit.setdefault(where, set()).add(unit.unit_id)
         t.hp[unit.unit_id] = max(0.0, t.hp.get(unit.unit_id, unit.hp) - odds.taken)  # Expected.
         self._fortified.pop(unit.unit_id, None)  # Attacking ends a fortification.
         self._record_hit(t, where, result, odds.dealt, target.hp)
+        killed = where in t.killed
+        self._event(t, "kill" if killed else "attack", read=killed)  # A blow alone shows nothing.
         for camp in self._known_camps():
             if hex_distance(*where, *camp, self.settings.map_width) <= (
                 self.settings.camp_defender_radius
@@ -2614,8 +2621,8 @@ class MilitaryPolicy:
         for u in t.mine:
             if u.unit_id == unit.unit_id or not room or not self._available(t, u, "attack"):
                 continue
-            if self._healing(t, u):
-                continue  # It goes to heal this turn: no blow from it.
+            if self._healing(t, u) or not self._follow_survives(t, u, foe):
+                continue  # It heals this turn, or the blow would leave it under the health floor.
             if any((tg.x, tg.y) == where for tg in u.targets):
                 total += expected_damage(max(u.combat_strength, u.ranged_strength), guard)
         total += self._reach_followup(t, unit, foe)
@@ -2634,6 +2641,22 @@ class MilitaryPolicy:
         log.debug(
             "unit %s: attack on %s taken with the force behind it: %s", unit.unit_id, where, why
         )
+
+    def _follow_survives(self, t: _Turn, unit: Unit, foe: Threat) -> bool:
+        """The supporting attack would be taken at all: a bad roll leaves the unit at least the
+        group-attack floor (`planned_kill_hp_after`), the lowest floor any attack path uses. A blow
+        the unit would never be ordered to make is no follow-up."""
+        w = self.settings.weights
+        hp = t.target_hp.get((foe.x, foe.y), foe.hp)
+        odds = assess_attack(
+            replace(unit, hp=int(t.hp.get(unit.unit_id, unit.hp))),
+            Target(foe.unit_type, foe.x, foe.y, int(hp)),
+            foe,
+            w,
+            w.planned_kill_hp_after,
+            self.settings.map_width,
+        )
+        return odds is not None and odds.hp_after >= w.planned_kill_hp_after * unit.max_hp
 
     def _healing(self, t: _Turn, unit: Unit) -> bool:
         """The unit heals this turn (hurt by the turn's own estimate, or the plan says heal), so
@@ -2679,6 +2702,7 @@ class MilitaryPolicy:
                 or not self._available(t, u, "attack")
                 or t.calls.get(u.unit_id, 0) + 2 > s.attempts_per_unit
                 or self._healing(t, u)
+                or not self._follow_survives(t, u, foe)
                 or any((tg.x, tg.y) == where for tg in u.targets)
                 or not self._shot_scheduled(t, u, foe)
             ):
@@ -2803,8 +2827,30 @@ class MilitaryPolicy:
         found -= taken
         found.discard((unit.x, unit.y))
         found = {p for p in found if self._passable(p)}  # Not water or a mountain (issue 370).
-        ordered = sorted(found, key=lambda p: (hex_distance(unit.x, unit.y, *p, width), p))
+        # The tiles out of the hostiles' reach first (a hurt unit healing where they can hit it
+        # died: STD_T1_03 live, PR 452 bcc4a8f T26), then the nearest.
+        ordered = sorted(
+            found, key=lambda p: (self._exposure(t, p), hex_distance(unit.x, unit.y, *p, width), p)
+        )
         return ordered[: s.fallback_tiles]
+
+    def _exposure(self, t: _Turn, tile_: tuple[int, int]) -> int:
+        """How many hostile units can attack the tile next turn (the movement service's reach; the
+        hex distance `camp_step_reach` with no terrain)."""
+        reach = self._hostile_reach(t)
+        count = 0
+        for h in t.threats:
+            if not h.hostile or (h.x, h.y) in t.dead:
+                continue
+            tiles = reach(h)
+            if tiles is not None:
+                count += tile_ in tiles
+            else:
+                count += hex_distance(h.x, h.y, *tile_, self.settings.map_width) <= (
+                    self.settings.camp_ranged_reach if h.ranged_strength > 0
+                    else self.settings.camp_step_reach
+                )  # fmt: skip
+        return count
 
     async def _fallback(
         self, game: MilitaryGame, t: _Turn, unit: Unit, city: City, action: str
@@ -2816,8 +2862,18 @@ class MilitaryPolicy:
         s = self.settings
         if unit.unit_id in t.acted or not unit.can_move:
             return
-        if hex_distance(unit.x, unit.y, city.x, city.y, s.map_width) > 1:
-            for goal in self._fallback_tiles(t, unit, city):
+        beside = hex_distance(unit.x, unit.y, city.x, city.y, s.map_width) <= 1
+        # A hurt unit already beside the city but where hostiles can hit it moves to a safer tile
+        # beside it; one that is safe, or whose tiles are no safer, stays.
+        here_exposed = beside and action in ("retreat", "flee") and (
+            self._exposure(t, self._pos(t, unit)) > 0
+        )  # fmt: skip
+        if not beside or here_exposed:
+            tiles = self._fallback_tiles(t, unit, city)
+            if here_exposed:
+                here = self._exposure(t, self._pos(t, unit))
+                tiles = [p for p in tiles if self._exposure(t, p) < here]
+            for goal in tiles:
                 if t.actions >= s.max_actions:
                     return
                 result = await self._order(

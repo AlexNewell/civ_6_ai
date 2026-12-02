@@ -36,6 +36,7 @@ import math
 import time
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 Tile = tuple[int, int]
 
@@ -506,6 +507,25 @@ def camp_value(camp: CampIn, s: AllocatorSettings) -> float:
         + (s.blocks_value if camp.blocks_expansion else 0.0)
         + s.barbarian_weight * max(camp.barbarians, len(camp.guards))
     )
+
+
+def unread_share(store: Any, x: int, y: int, radius: int) -> float:
+    """Share (0 to 1) of the tiles within `radius` of (x, y) the terrain store has never read; 0
+    with no store. The allocator's unread input, shared with settling's scout targets."""
+    if store is None:
+        return 0.0
+    total = 3 * radius * (radius + 1) + 1
+    return min(1.0, store.unknown_near(x, y, radius) / total)
+
+
+def unsurveyed_sites(
+    fog: Mapping[tuple[int, int], Any], s: AllocatorSettings
+) -> list[tuple[int, int]]:
+    """Settle sites whose far side is unread by at least `unsurveyed_share` (the allocator's
+    sites input), from the settling survey's fog counts (`total`, `unrevealed`)."""
+    return [
+        xy for xy, f in fog.items() if f.total > 0 and f.unrevealed / f.total >= s.unsurveyed_share
+    ]
 
 
 def scout_fade(turn: int, s: AllocatorSettings) -> float:

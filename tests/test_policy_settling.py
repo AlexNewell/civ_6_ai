@@ -1729,6 +1729,9 @@ class _NoDanger:
     def recent_near(self, *a):
         return False
 
+    def count_near(self, *a):
+        return 0.0
+
 
 def test_a_fogged_rival_side_is_marked_down_not_refused(real_safe_rate):
     # Run 14: refusing these while a scout lived stalled expansion; the scout was on automatic

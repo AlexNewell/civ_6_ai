@@ -269,6 +269,7 @@ class DecisionInputs:
     # unit is known near us (the threat map's or a camp's defender).
     camp_wanted: int = 0
     camp_blocks: bool = False
+    camp_wants: str = ""  # The role the force lacks: "melee", "ranged", "any" or "" (unknown).
     archery_open: bool = False
     hostile_seen: bool = False
     growth: dict[str, Any] | None = None  # stance, housing_gap, food_gap, gap.
@@ -557,12 +558,20 @@ def military_terms(
     # Archery's Eureka asks for a Slinger kill: an Archer's kill does not earn it.
     slinger = canonical(option.item) == "UNIT_SLINGER"
     in_reach = inputs.camp_in_reach and inputs.camp_wanted > 0
+    stats = COMBAT_UNITS.get(option.item)
+    ranged = stats is not None and stats[4] == "RANGED"
+    # Only a unit of the missing role fills the force: a melee unit takes the tile, a ranged one
+    # softens a strong defender (the allocator's need; production's `_camp_score` the same).
+    fills = not (
+        (inputs.camp_wants == "melee" and ranged) or (inputs.camp_wants == "ranged" and not ranged)
+    )
+    camp_open = in_reach and fills
     if inputs.archery_open and slinger and (in_reach or inputs.hostile_seen):
         terms["boost"] = (
             s.boost_science * w.science * s.boost_kill_chance * keep**option.turns * decay
         )
     city = _expected_city(option, inputs, s, w)
-    if in_reach:
+    if camp_open:
         prize = s.camp_era_points * s.era_point_value
         if inputs.camp_blocks:
             prize += city * s.camp_unblock_share
@@ -847,6 +856,7 @@ def decision_inputs(
         ),
         camp_wanted=ctx.camp_units,
         camp_blocks=ctx.camp_blocks,
+        camp_wants=ctx.camp_wants,
         archery_open=ctx.archery_open,
         hostile_seen=ctx.hostile > 0 or ctx.hostile_ranged > 0,
         growth=None

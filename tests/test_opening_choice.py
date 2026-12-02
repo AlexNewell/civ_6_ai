@@ -235,3 +235,15 @@ def test_the_valued_military_winner_is_ranked_above_other_military_options():
     scores = {id(keep[0]): 9.0, id(keep[1]): 10.0, id(keep[2]): 15.0}
     apply_opening(keep, scores, OpeningChoice({}, "military", "UNIT_SLINGER"))
     assert scores[id(keep[1])] > scores[id(keep[2])] > scores[id(keep[0])]
+
+
+def test_the_camp_credit_goes_only_to_units_that_fill_the_missing_role():
+    w = ProductionWeights()
+    melee_need = t6(**PRESSED, camp_wants="melee")
+    ranged_need = t6(**PRESSED, camp_wants="ranged")
+    assert "camp" not in military_terms(SLINGER, melee_need, S, w)  # A ranged unit cannot take it.
+    assert "camp" in military_terms(WARRIOR, melee_need, S, w)
+    assert "camp" not in military_terms(WARRIOR, ranged_need, S, w)
+    assert "camp" in military_terms(SLINGER, ranged_need, S, w)
+    assert "camp" in military_terms(WARRIOR, t6(**PRESSED, camp_wants="any"), S, w)
+    assert "camp" in military_terms(SLINGER, t6(**PRESSED), S, w)  # Unknown role: credited.

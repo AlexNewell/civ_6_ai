@@ -445,12 +445,13 @@ def _settler_value(
         base * (s.new_city_start_share + span * min(1.0, k / ramp)) * keep ** (start + k)
         for k in range(n)
     )
+    if inputs.settler_survival is not None:
+        # Issue 459 (PR 455's model): the city only exists if the settler reaches its site, so
+        # the survival share applies to the city's yields and not to the citizen the build costs.
+        benefit *= min(max(inputs.settler_survival, 0.0), 1.0)
     # The settler also takes a citizen, regrown over `settler_pop_regrow_turns`.
     per_citizen = city_yield(inputs, w) / max(inputs.pop, 1)
     benefit -= per_citizen * s.settler_pop_regrow_turns
-    if inputs.settler_survival is not None:
-        # Issue 459 (PR 455's model): the city only exists if the settler reaches its site.
-        benefit *= min(max(inputs.settler_survival, 0.0), 1.0)
     reason = (
         f"expected city {s.new_city_start_share:g} to {s.new_city_mature_share:g} of this city's "
         f"{base:.1f} over {ramp} turns, minus a citizen"

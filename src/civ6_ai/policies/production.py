@@ -1428,6 +1428,7 @@ def opening_decision(
     scores: dict[int, float],
     ctx: ProductionContext,
     w: ProductionWeights,
+    unavailable: frozenset[str] = frozenset(),
 ) -> Any:
     """Value the early military unit, Builder and Settler (`build_value.opening_choice`), or None
     when the opening is not valued here. Uses the scores already computed as the civilian gates."""
@@ -1440,6 +1441,7 @@ def opening_decision(
         rows = [
             bv.OptionInput(o.item, o.category, o.cost, o.turns, scores[id(o)], o.is_repair)
             for o in keep
+            if o.item not in unavailable  # A build that cannot start decides nothing.
         ]
         return bv.opening_choice(rows, inputs, weights=w)
     except Exception:
@@ -1447,9 +1449,15 @@ def opening_decision(
         return None
 
 
-def apply_opening(keep: list[ProductionChoice], scores: dict[int, float], chosen: Any) -> None:
+def apply_opening(
+    keep: list[ProductionChoice],
+    scores: dict[int, float],
+    chosen: Any,
+    unavailable: frozenset[str] = frozenset(),
+) -> None:
     """Put the winning kind first, in place in `scores`: the best military unit just above the
     best Builder or Settler when military wins; every military unit just below it when not."""
+    keep = [o for o in keep if o.item not in unavailable]
     civil = [
         scores[id(o)]
         for o in keep
@@ -1495,9 +1503,9 @@ def rank_production(
             for o in keep:
                 if o.category == "DISTRICT" and scores[id(o)] >= top:
                     scores[id(o)] = top - 0.01
-    chosen = opening_decision(city, keep, scores, context, weights)
+    chosen = opening_decision(city, keep, scores, context, weights, unavailable)
     if chosen is not None and chosen.winner is not None:
-        apply_opening(keep, scores, chosen)
+        apply_opening(keep, scores, chosen, unavailable)
     else:
         _settler_before_camp(city, keep, scores, context, weights)
     if (chosen is None or chosen.winner is None) and _growth_before_garrison(city, context):

@@ -119,7 +119,7 @@ def test_a_camp_that_blocks_expansion_adds_the_unblocked_city():
 def test_the_settlers_value_carries_its_chance_of_arriving():
     safe = value_option(SETTLER, t6(settler_survival=1.0)).benefit
     hot = value_option(SETTLER, t6(settler_survival=0.5)).benefit
-    assert hot == pytest.approx(safe * 0.5)
+    assert hot < safe  # The exact split (citizen cost kept whole) is tested below.
 
 
 # ----- the production pick and the replaced gate -----
@@ -247,3 +247,30 @@ def test_the_camp_credit_goes_only_to_units_that_fill_the_missing_role():
     assert "camp" in military_terms(SLINGER, ranged_need, S, w)
     assert "camp" in military_terms(WARRIOR, t6(**PRESSED, camp_wants="any"), S, w)
     assert "camp" in military_terms(SLINGER, t6(**PRESSED), S, w)  # Unknown role: credited.
+
+
+def test_the_settlers_population_cost_does_not_shrink_with_a_risky_route():
+    safe = value_option(SETTLER, t6(settler_survival=1.0)).benefit
+    dead = value_option(SETTLER, t6(settler_survival=0.0)).benefit
+    half = value_option(SETTLER, t6(settler_survival=0.5)).benefit
+    assert dead < 0  # The citizen is lost whatever happens on the way.
+    gross = safe - dead  # The city's yields before the survival term.
+    assert half == pytest.approx(dead + gross * 0.5)
+
+
+def test_an_unavailable_builder_does_not_decide_the_opening():
+    ctx = pressed_ctx(sites_ok=True, builders=0, spare_jobs=3, army=1, num_cities=1)
+    options = menu() + [ProductionChoice("UNIT", "UNIT_BUILDER", 50, 7)]
+    c, w = capital(), ProductionWeights()
+    from civ6_ai.policies.production import apply_opening, opening_decision, score
+
+    scores = {id(o): score(o, c, ctx, w) for o in options}
+    gone = frozenset({"UNIT_BUILDER"})
+    chosen = opening_decision(c, options, scores, ctx, w, gone)
+    assert chosen is None or "builder" not in chosen.values
+    scores[id(options[-1])] = 99.0  # Even a builder scored high, once it cannot start.
+    chosen = opening_decision(c, options, scores, ctx, w, gone)
+    assert chosen is None or "builder" not in chosen.values
+    if chosen is not None and chosen.winner:
+        apply_opening(options, scores, chosen, gone)
+        assert scores[id(options[-1])] == 99.0

@@ -103,6 +103,17 @@ class ProductionWeights:
 
     food: float = 1.0
     production: float = 1.0
+    # Issue 453 (PR 452, STD_T1_03, T11: Constantinople pressed with 2 hostiles near, garrisoned,
+    # a site known, and a settler scored 0 so Warriors were built on T11, T15 and T22; the 2nd
+    # city came on T35 against T25 on main; the owner's game founded it on T21 while fighting).
+    # A pressed city defers its settler only when the role plan leaves it short. It is covered
+    # when a defender is assigned and the pressure one more defender would still relieve
+    # (`CityCover.residual`, on the allocator's hit-point-a-turn scale, where about 6 is one
+    # Warrior blow from each of two hostiles after the first defender halves it) is under this.
+    pressed_cover_residual: float = 8.0
+    # A covered city under threat still builds the settler at this share less, scaled by the
+    # residual over `pressed_cover_residual` (0 ignores the threat, 1 defers at the limit).
+    pressed_settler_discount: float = 0.4
     gold: float = 1.0
     science: float = 1.25  # Above 1: science compounds, and a science race is lost late.
     culture: float = 1.0
@@ -215,6 +226,11 @@ class ProductionContext:
     # id missing here has an unknown position and counts as near.
     threatened_at: Mapping[int, tuple[int, int]] = field(default_factory=dict, compare=False)
     short: frozenset[int] = frozenset()  # Of those, the ones with fewer than two defenders.
+    # Issue 453: the role plan's defence per city (`role_allocator.CityCover`) and the cities it
+    # covers (a defender assigned and the pressure left under `pressed_cover_residual`). Empty
+    # with no plan: a pressed city is read as before.
+    cover: Mapping[int, Any] = field(default_factory=dict, compare=False)
+    covered: frozenset[int] = frozenset()
     mapped: frozenset[int] = frozenset()  # Of those, the ones the threat map judged (issue 264).
     # Issue 388: the threat map's reading (a `CityReading`) of each mapped city, so Walls
     # follow the reach-aware net threat and the damage walls save, not a count of units nearby.
@@ -355,6 +371,7 @@ def build_context(
         threatened=defence.threatened_ids if defence is not None else frozenset(),
         threatened_at={c.city_id: (c.x, c.y) for c in cities},
         short=defence.short_ids if defence is not None else frozenset(),
+        cover=dict(getattr(defence, "cover", {}) or {}),
         mapped=defence.mapped_ids if defence is not None else frozenset(),
         readings=_map_readings(defence),
         near=defence.reach_counts if defence is not None else {},
@@ -638,6 +655,29 @@ def under_threat(city: City, ctx: ProductionContext) -> bool:
     return hostiles_near(city, ctx) > 0 or city.city_id in ctx.threatened
 
 
+def covered_cities(cover: Mapping[int, Any], w: "ProductionWeights") -> frozenset[int]:
+    """Cities whose defence the role plan covers (issue 453): a defender is assigned and the
+    threat pressure one more would relieve is under `pressed_cover_residual`. A city the plan
+    left without a defender (none available) is short, whatever its reading says."""
+    return frozenset(
+        cid for cid, c in cover.items() if c.assigned >= 1 and c.residual < w.pressed_cover_residual
+    )
+
+
+def pressed_settler_factor(city: City, ctx: ProductionContext, w: "ProductionWeights") -> float:
+    """Share of the settler's score a threatened city keeps (issue 453). 0 for a city that is
+    pressed (short by the plan, or with no plan to say); 1 for a calm one; between, a covered
+    city loses `pressed_settler_discount` of it in proportion to the threat still left over
+    one assigned defender, `residual` over `pressed_cover_residual`."""
+    if is_pressed(city, ctx):
+        return 0.0
+    cover = ctx.cover.get(city.city_id)
+    if cover is None or not under_threat(city, ctx):
+        return 1.0
+    share = min(1.0, max(0.0, cover.residual / max(w.pressed_cover_residual, 1e-9)))
+    return 1.0 - w.pressed_settler_discount * share
+
+
 def is_pressed(city: City, ctx: ProductionContext) -> bool:
     """Threatened and short of defenders, so defence outranks expansion.
 
@@ -647,6 +687,8 @@ def is_pressed(city: City, ctx: ProductionContext) -> bool:
     25) must not stop settlers and builders forever. Once there are enough defenders, the
     threat only keeps the usual military scoring.
     """
+    if city.city_id in ctx.covered:
+        return False  # Issue 453: the role plan gave the city its defender and the rest is small.
     if city.city_id in ctx.short:
         return True
     if city.city_id in ctx.mapped:
@@ -719,8 +761,9 @@ def _unit_score(
         )
         cap = settler_cap(ctx.turn, ctx.num_cities, ctx.sites_ok, w.target_cities)
         in_flight_cap = 2 if boosted and ctx.num_cities + 2 <= cap else 1
+        factor = pressed_settler_factor(city, ctx, w)
         if (
-            threatened
+            factor <= 0.0
             or is_starving(city)
             or city.pop < _SETTLER_MIN_POP
             or ctx.num_cities + ctx.settlers >= cap
@@ -732,7 +775,7 @@ def _unit_score(
             or not ctx.sites_ok
         ):
             return 0.0
-        return (_BEHIND_SETTLER_SCORE if boosted else 14.0) * w.expansion
+        return (_BEHIND_SETTLER_SCORE if boosted else 14.0) * w.expansion * factor
     if kind == "UNIT_BUILDER":
         wanted = max(1, ctx.num_cities) - ctx.builders
         if ctx.builders > 0:
@@ -1917,6 +1960,7 @@ class CityProductionPolicy:
             growth=growth,
         )
         context = camp_demand_gate(context, self.weights)
+        context = replace(context, covered=covered_cities(context.cover, self.weights))
         if self.weights.wonder_races:
             # Issue 328: the race inputs are read only when the setting is on. The difficulty
             # comes from the overview `build_empire` already holds. Rival progress per wonder is

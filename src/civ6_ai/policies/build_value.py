@@ -56,6 +56,7 @@ from civ6_ai.policies.production import (
     defence_strength,
     hostiles_near,
     is_pressed,
+    pressed_settler_factor,
     under_threat,
 )
 from civ6_ai.policies.valuation import _EXTRA_BUILDINGS, DISCOUNT, HORIZON_CAP
@@ -222,6 +223,11 @@ class DecisionInputs:
     hostiles_near: int = 0
     under_threat: bool = False
     pressed: bool = False
+    # Issue 453: the role plan's defence for the city: defenders assigned, the threat pressure one
+    # more would still relieve (the reachable threat net of them), and the settler's share kept.
+    assigned_defence: int | None = None
+    reachable_residual: float | None = None
+    settler_factor: float | None = None
     holy_site_adjacency: int = 0  # 0: not read, or none fits.
     camp_in_reach: bool = False  # A camp force is short and this city is in reach of the camp.
     growth: dict[str, Any] | None = None  # stance, housing_gap, food_gap, gap.
@@ -620,6 +626,7 @@ def decision_record(
     ]
     plan = ctx.growth.get(city.city_id)
     reading = ctx.readings.get(city.city_id)
+    cover = ctx.cover.get(city.city_id)
     turns_left = getattr(reading, "turns", None)
     inputs = DecisionInputs(
         turn=ctx.turn,
@@ -651,6 +658,9 @@ def decision_record(
         hostiles_near=hostiles_near(city, ctx),
         under_threat=under_threat(city, ctx),
         pressed=is_pressed(city, ctx),
+        assigned_defence=None if cover is None else cover.assigned,
+        reachable_residual=None if cover is None else cover.residual,
+        settler_factor=round(pressed_settler_factor(city, ctx, weights), 3),
         holy_site_adjacency=ctx.holy_site_adjacency,
         camp_in_reach=ctx.camp_units > 0
         and (

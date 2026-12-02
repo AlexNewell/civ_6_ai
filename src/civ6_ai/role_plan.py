@@ -35,6 +35,7 @@ from civ6_ai.role_allocator import (
     UnitIn,
     allocate,
     camp_key,
+    city_cover,
     city_key,
     recon_key,
     replan,
@@ -298,6 +299,14 @@ def _recon_needs(
     return out
 
 
+def _publish_cover(policy: Any, state: AllocState, plan: Plan) -> None:
+    """Hand production the plan's defence per city (issue 453). Production runs after the
+    military policy in the turn, so it reads this turn's plan from the shared threat state."""
+    defence = getattr(policy, "defence", None)
+    if defence is not None:
+        defence.cover = city_cover(state, plan, settings_for(policy))
+
+
 def start_plan(policy: Any, t: Any) -> None:
     """Plan the turn before any handler acts. Never raises; stores the plan on the policy."""
     try:
@@ -310,6 +319,7 @@ def start_plan(policy: Any, t: Any) -> None:
         _STATS.allocator_ms += plan.elapsed_ms
         policy._role_plan = plan
         policy._role_start = plan
+        _publish_cover(policy, state, plan)
     except Exception:
         policy._role_plan = None
         log.warning("role_plan failed", exc_info=True)
@@ -331,6 +341,7 @@ def replan_after_reread(policy: Any, t: Any, changed: str) -> None:
         _STATS.build_ms += built
         _STATS.allocator_ms += new.elapsed_ms - plan.elapsed_ms
         policy._role_plan = new
+        _publish_cover(policy, state, new)
         _emit(new, "replan", {})
     except Exception:
         log.warning("role_plan replan failed", exc_info=True)

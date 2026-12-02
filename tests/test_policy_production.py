@@ -1950,7 +1950,7 @@ def test_the_camp_unit_wins_in_a_threatened_city():
 
 
 def test_the_camp_unit_wins_when_the_settler_posture_is_off():
-    weights = ProductionWeights(settler_before_camp=False)
+    weights = ProductionWeights(settler_before_camp=False, opening_choice=False)  # 459 off.
     assert settler_vs_slinger(weights)[0] == "UNIT_SLINGER"
 
 
@@ -2150,8 +2150,9 @@ def test_issue_416_camp_demand_is_dropped_while_the_camp_does_not_block_expansio
     from civ6_ai.policies.production import ProductionContext, ProductionWeights, camp_demand_gate
 
     w = ProductionWeights()
+    # After the opening turns (issue 459 values the unit in them; see test_opening_choice.py).
     open_ctx = replace(
-        ProductionContext(turn=30, num_cities=2), camp_units=3, held_settlers=0, sites_ok=True
+        ProductionContext(turn=90, num_cities=2), camp_units=3, held_settlers=0, sites_ok=True
     )
     assert camp_demand_gate(open_ctx, w).camp_units == 0
     held = replace(open_ctx, held_settlers=1)

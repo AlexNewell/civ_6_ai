@@ -26,7 +26,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import Any, Protocol
 
 from civ6_ai.blockers import Blocker, BlockerGame, BlockerType
 from civ6_ai.state import Research, read_research
@@ -300,6 +300,14 @@ def log_boosts(research: Research) -> None:
     log.info("research_boosts %s", json.dumps(line, sort_keys=True))
 
 
+def archery_boost_open(research: Research) -> bool:
+    """Archery is not researched and its boost (a Slinger kill) is not earned (issue 459)."""
+    for tech in research.techs:
+        if tech.name == "Archery":
+            return not tech.boosted
+    return any(t.name == "Archery" and not t.boosted for t in research.locked_techs)
+
+
 class ResearchPolicy:
     """A turn handler that keeps a tech and a civic in progress and follows the best target."""
 
@@ -310,7 +318,10 @@ class ResearchPolicy:
         weights: ResearchWeights | None = None,
         boost_inputs: Callable[[], Awaitable[tuple[BoostState, PlanSignals]]] | None = None,
         nudge_board: NudgeBoard | None = None,
+        opening_signals: Any = None,
     ) -> None:
+        # Issue 459: where the Archery boost state goes for production's opening choice.
+        self.opening_signals = opening_signals
         self.weights = weights or ResearchWeights()
         # Reads the game counts and plan signals for the boost judgement. Without it, or with
         # `boost_judgement` off, the ranking is unchanged.
@@ -350,6 +361,8 @@ class ResearchPolicy:
 
     async def run(self, game: ResearchGame) -> None:
         research = await read_research_with_civic_progress(game)
+        if self.opening_signals is not None:
+            self.opening_signals.archery_open = archery_boost_open(research)
         log_boosts(research)
         adjustments = await self._boost_adjustments(research)
         ok_tech = await _start_best(

@@ -48,6 +48,7 @@ from civ6_ai.policies.production import (
     _EARLY_TURNS,
     _MAX_EARLY_SCOUTS,
     _SETTLER_MIN_POP,
+    COMBAT_UNITS,
     ProductionWeights,
     _base_district,
     _short,
@@ -135,6 +136,29 @@ class BuildValueSettings:
     # per point, on top of this share of the production table's rate for the district's building
     # slots and Great Person points (assumption: the table's figure mixes both and is not split).
     district_unlock_share: float = 0.5
+    # Issue 459, an early military unit (Slinger, Warrior, Archer) valued on the same scale. Each
+    # figure is an assumption unless a source is named, and the first to tune.
+    # Each unit beyond one a city already holds takes this share off the threat, boost and
+    # settler-relief terms (diminishing returns; the owner: a Slinger to pair with the Warrior, not
+    # a third and fourth).
+    unit_decay: float = 0.5
+    # Archery's boost (a Slinger kill) saves 40% of the tech (`boost_judgement`), about 20 of
+    # Archery's 50 science at standard speed, and the unit has this chance of the kill when a
+    # camp or a hostile is in reach (assumption).
+    boost_science: float = 20.0
+    boost_kill_chance: float = 0.5
+    # Era points a cleared camp earns (the role allocator's `moment_value`, a Historic Moment) and
+    # what one era point is worth in yield-turns (assumption: the dark/golden thresholds are about
+    # 12 points apart in the first era and a golden age is worth about 60 yield-turns).
+    camp_era_points: float = 2.5
+    era_point_value: float = 5.0
+    # Share of a settler's expected city a camp that blocks expansion unblocks (assumption).
+    camp_unblock_share: float = 0.5
+    # Chance the force finishes the camp, and turns after the build to walk and fight (the
+    # allocator's `camp_max_turns` 8 plus a walk; STD_T1_03 demonstration: Slinger T20, camp
+    # cleared T27).
+    camp_success: float = 0.7
+    camp_mission_turns: int = 9
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -161,6 +185,13 @@ ASSUMED_SETTINGS = (
     "housing_fill_turns",
     "scout_unblock_share",
     "district_unlock_share",
+    "unit_decay",
+    "boost_science",
+    "boost_kill_chance",
+    "era_point_value",
+    "camp_unblock_share",
+    "camp_success",
+    "camp_mission_turns",
 )
 
 
@@ -233,6 +264,14 @@ class DecisionInputs:
     route_heat: float | None = None
     holy_site_adjacency: int = 0  # 0: not read, or none fits.
     camp_in_reach: bool = False  # A camp force is short and this city is in reach of the camp.
+    # Issue 459: combat units the camp force still needs (0: met or no camp), whether the camp
+    # holds a settler back, whether Archery's boost is still open, and whether a hostile land
+    # unit is known near us (the threat map's or a camp's defender).
+    camp_wanted: int = 0
+    camp_blocks: bool = False
+    camp_wants: str = ""  # The role the force lacks: "melee", "ranged", "any" or "" (unknown).
+    archery_open: bool = False
+    hostile_seen: bool = False
     growth: dict[str, Any] | None = None  # stance, housing_gap, food_gap, gap.
     reading: dict[str, Any] | None = None  # Threat map: threat, fog, cover, damage, net, turns.
 
@@ -406,6 +445,10 @@ def _settler_value(
         base * (s.new_city_start_share + span * min(1.0, k / ramp)) * keep ** (start + k)
         for k in range(n)
     )
+    if inputs.settler_survival is not None:
+        # Issue 459 (PR 455's model): the city only exists if the settler reaches its site, so
+        # the survival share applies to the city's yields and not to the citizen the build costs.
+        benefit *= min(max(inputs.settler_survival, 0.0), 1.0)
     # The settler also takes a citizen, regrown over `settler_pop_regrow_turns`.
     per_citizen = city_yield(inputs, w) / max(inputs.pop, 1)
     benefit -= per_citizen * s.settler_pop_regrow_turns
@@ -475,33 +518,92 @@ def replace_sites(inputs: DecisionInputs) -> DecisionInputs:
     return DecisionInputs.from_dict(data)
 
 
+def _expected_city(option: OptionInput, inputs: DecisionInputs, s, w) -> float:
+    """Benefit of the settler's city before its chance of arriving (0 with no yields), for the
+    terms that depend on a settler getting out (a camp that blocks it, a safer route)."""
+    data = replace_sites(inputs).to_dict()
+    data.update(pressed=False, settler_survival=None, pop=max(inputs.pop, s.min_settler_pop))
+    data["settler_cap"] = max(data["settler_cap"], inputs.num_cities + 1)
+    settler = OptionInput("UNIT_SETTLER", "UNIT", option.cost, option.turns, None)
+    return _settler_value(settler, DecisionInputs.from_dict(data), s, w).benefit
+
+
+def military_terms(
+    option: OptionInput, inputs: DecisionInputs, s: BuildValueSettings, w: ProductionWeights
+) -> dict[str, float]:
+    """What an early military unit earns, term by term, in yield-turns (issue 459).
+
+    - threat: the share of the city's future yield a fall loses, by the threat map (production's
+      own walls reading), the unit's share of cover, as the old defender value.
+    - boost: Archery's boost when a ranged unit can get the kill (a camp or a hostile in reach).
+    - camp: the camp's era moment and the expansion it unblocks, this unit's share of the force
+      (1 / units still wanted), so a met need (`camp_wanted` 0) adds nothing.
+    - relief: the unit lowers a settler's loss chance (`escort_protection`) on a hot route.
+    Threat, boost and relief decay by `unit_decay` for each unit beyond one per city.
+    """
+    keep = 1.0 - s.discount
+    decay = s.unit_decay ** max(0, inputs.army - inputs.num_cities)
+    terms: dict[str, float] = {}
+    reading = inputs.reading
+    strength = defence_strength(option.item)
+    if reading is not None and strength > 0:
+        pressure = float(reading.get("net", 0.0)) + s.fog_weight * float(reading.get("fog", 0.0))
+        risk = min(1.0, pressure / s.full_pressure) if s.full_pressure > 0 else 1.0
+        cover = max(float(reading.get("cover", 0.0)), 0.0)
+        share = strength / (strength + cover)
+        city_value = city_yield(inputs, w) * discounted_turns(option.turns, _left(inputs), s)
+        turns = reading.get("turns")
+        # With walls `turns` is when the walls break, not when the city falls, so it is no deadline.
+        late = turns is not None and not inputs.has_walls and float(turns) < option.turns
+        terms["threat"] = 0.0 if late else risk * share * s.fall_loss_share * city_value * decay
+    # Archery's Eureka asks for a Slinger kill: an Archer's kill does not earn it.
+    slinger = canonical(option.item) == "UNIT_SLINGER"
+    in_reach = inputs.camp_in_reach and inputs.camp_wanted > 0
+    stats = COMBAT_UNITS.get(option.item)
+    ranged = stats is not None and stats[4] == "RANGED"
+    # Only a unit of the missing role fills the force: a melee unit takes the tile, a ranged one
+    # softens a strong defender (the allocator's need; production's `_camp_score` the same).
+    fills = not (
+        (inputs.camp_wants == "melee" and ranged) or (inputs.camp_wants == "ranged" and not ranged)
+    )
+    camp_open = in_reach and fills
+    if inputs.archery_open and slinger and (in_reach or inputs.hostile_seen):
+        terms["boost"] = (
+            s.boost_science * w.science * s.boost_kill_chance * keep**option.turns * decay
+        )
+    city = _expected_city(option, inputs, s, w)
+    if camp_open:
+        prize = s.camp_era_points * s.era_point_value
+        if inputs.camp_blocks:
+            prize += city * s.camp_unblock_share
+        delay = option.turns + s.camp_mission_turns
+        terms["camp"] = prize * s.camp_success * keep**delay / inputs.camp_wanted
+    if inputs.settler_survival is not None and (in_reach or inputs.hostile_seen):
+        terms["relief"] = city * w.escort_protection * (1.0 - inputs.settler_survival) * decay
+    return terms
+
+
 def _defender_value(
     option: OptionInput, inputs: DecisionInputs, s: BuildValueSettings, w: ProductionWeights
 ) -> BuildValue:
-    """Expected loss avoided: the share of the city's future yield at risk, from the threat map."""
-    if inputs.camp_in_reach:
-        return _unvalued("camp unit: a camp force is short in reach; the mission is not modelled")
-    reading = inputs.reading
-    if reading is None:
-        return _unvalued("military unit: no threat-map reading, so the risk is not measured")
-    strength = defence_strength(option.item)
-    if strength <= 0:
+    """An early military unit: the sum of `military_terms`, net of its production."""
+    if defence_strength(option.item) <= 0:
         return _unvalued("unit holds no city")
-    pressure = float(reading.get("net", 0.0)) + s.fog_weight * float(reading.get("fog", 0.0))
-    risk = min(1.0, pressure / s.full_pressure) if s.full_pressure > 0 else 1.0
-    cover = max(float(reading.get("cover", 0.0)), 0.0)
-    share = strength / (strength + cover)
-    city_value = city_yield(inputs, w) * discounted_turns(option.turns, _left(inputs), s)
-    turns = reading.get("turns")
-    # With walls `turns` is when the walls break, not when the city falls, so it is no deadline.
-    late = turns is not None and not inputs.has_walls and float(turns) < option.turns
-    benefit = 0.0 if late else risk * share * s.fall_loss_share * city_value
+    if inputs.reading is None and not (
+        inputs.camp_in_reach or inputs.archery_open or inputs.hostile_seen
+    ):
+        return _unvalued("military unit: no threat-map reading, so the risk is not measured")
+    terms = military_terms(option, inputs, s, w)
     reason = (
-        "arrives after the city falls"
-        if late
-        else f"risk {risk:.2f} x share {share:.2f} of the city's {city_value:.0f}"
+        ", ".join(
+            f"{k} {v:.0f}"
+            + (" (no risk, or arrives after the city falls)" if k == "threat" and v <= 0 else "")
+            for k, v in terms.items()
+        )
+        or "no term applies"
     )
-    return _result(benefit, option, reason, s, w)
+    # The policy's military weight scales what the unit earns (1.0 by default, 0 turns it off).
+    return _result(sum(terms.values()) * w.military, option, reason, s, w)
 
 
 def value_option(
@@ -541,6 +643,68 @@ def is_defence_option(option: OptionInput) -> bool:
     if option.category == "UNIT":
         return defence_strength(option.item) > 0
     return option.category == "BUILDING" and _short(option.item) in _DEFENSIVE_BUILDINGS
+
+
+@dataclass(frozen=True)
+class OpeningChoice:
+    """The opening's valued options (issue 459): value per candidate item and the winner's kind.
+
+    `winner` is "military", "builder", "settler" or None (no civilian option could be valued).
+    `values` holds the value of the best military unit and of the policy's civilian pick.
+    """
+
+    values: dict[str, float]
+    winner: str | None
+    military: str | None = None  # The best-valued military item, when one is a candidate.
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"winner": self.winner, "values": {k: round(v, 3) for k, v in self.values.items()}}
+
+
+def opening_choice(
+    options: Iterable[OptionInput],
+    inputs: DecisionInputs,
+    settings: BuildValueSettings | None = None,
+    weights: ProductionWeights | None = None,
+) -> OpeningChoice:
+    """Value an early military unit against the policy's own Builder or Settler pick (issue 459).
+
+    The civilian side is the option the policy ranks highest among Builders and Settlers (its own
+    gates decide which can be built: a held builder, no site and a pressed city score 0 and are
+    not candidates), valued on the same scale. The military side is the best-valued combat unit.
+    The unit wins when its value is higher; the model's own horizon values every build below its
+    cost early on (#400), so the sign is not a gate, the comparison is. With no valued civilian
+    option there is no decision (winner None) and the policy's order stands.
+    """
+    s = settings or BuildValueSettings()
+    w = weights or ProductionWeights()
+    military: tuple[float, str] | None = None
+    civil: tuple[float, float, str, str] | None = None  # score, value, kind, item
+    for o in options:
+        if o.category != "UNIT":
+            continue
+        kind = canonical(o.item)
+        if kind in ("UNIT_SETTLER", "UNIT_BUILDER"):
+            if o.score is None or o.score <= 0:
+                continue
+            v = value_option(o, inputs, s, w).value
+            if v is not None and (civil is None or (o.score, v) > civil[:2]):
+                civil = (o.score, v, "settler" if kind == "UNIT_SETTLER" else "builder", o.item)
+        elif defence_strength(o.item) > 0 and o.item in COMBAT_UNITS and w.military > 0:
+            v = value_option(o, inputs, s, w).value
+            if v is not None and (military is None or v > military[0]):
+                military = (v, o.item)
+    values: dict[str, float] = {}
+    if military is not None:
+        values["military"] = military[0]
+    if civil is not None:
+        values[civil[2]] = civil[1]
+    name = military[1] if military is not None else None
+    if civil is None:
+        return OpeningChoice(values, None, name)
+    if military is not None and military[0] > civil[1]:
+        return OpeningChoice(values, "military", name)
+    return OpeningChoice(values, civil[2], name)
 
 
 @dataclass(frozen=True)
@@ -608,6 +772,7 @@ def decision_record(
     weights: ProductionWeights,
     last_turn: int | None,
     defence_only: bool = False,
+    opening: OpeningChoice | None = None,
 ) -> dict[str, Any]:
     """Everything `rerank` needs for one decision, from what production already holds.
 
@@ -627,11 +792,30 @@ def decision_record(
         for o in offered
         if id(o) not in kept
     ]
+    inputs = decision_inputs(city, ctx, weights, last_turn)
+    record = {
+        "v": LOG_VERSION,
+        "turn": ctx.turn,
+        "city": city.name,
+        "city_id": city.city_id,
+        "defence_only": defence_only,
+        "inputs": inputs.to_dict(),
+        "options": rows,
+    }
+    if opening is not None:
+        record["opening"] = opening.to_dict()
+    return record
+
+
+def decision_inputs(
+    city: Any, ctx: Any, weights: ProductionWeights, last_turn: int | None
+) -> DecisionInputs:
+    """The `DecisionInputs` for one city's decision, from what production already holds."""
     plan = ctx.growth.get(city.city_id)
     reading = ctx.readings.get(city.city_id)
     cover = ctx.cover.get(city.city_id)
     turns_left = getattr(reading, "turns", None)
-    inputs = DecisionInputs(
+    return DecisionInputs(
         turn=ctx.turn,
         last_turn=last_turn,
         pop=city.pop,
@@ -672,6 +856,11 @@ def decision_record(
             ctx.camp_target is None
             or hex_distance(city.x, city.y, *ctx.camp_target) <= _CAMP_CITY_REACH
         ),
+        camp_wanted=ctx.camp_units,
+        camp_blocks=ctx.camp_blocks,
+        camp_wants=ctx.camp_wants,
+        archery_open=ctx.archery_open,
+        hostile_seen=ctx.hostile > 0 or ctx.hostile_ranged > 0,
         growth=None
         if plan is None
         else {
@@ -691,15 +880,6 @@ def decision_record(
             "turns": None if turns_left is None or math.isinf(turns_left) else round(turns_left, 1),
         },
     )
-    return {
-        "v": LOG_VERSION,
-        "turn": ctx.turn,
-        "city": city.name,
-        "city_id": city.city_id,
-        "defence_only": defence_only,
-        "inputs": inputs.to_dict(),
-        "options": rows,
-    }
 
 
 def log_line(record: dict[str, Any]) -> str:

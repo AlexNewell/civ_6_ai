@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Protocol
 
 from civ6_ai.call_timer import CallTimer
+from civ6_ai.refusals import RefusalWatch
 from civ6_ai.role_plan import take_stats
 from civ6_ai.screenshots import Screenshotter
 from civ6_ai.world_rankings import RankingsHolder
@@ -252,6 +253,7 @@ class Orchestrator:
         turn_log: TurnLog,
         defeat_check: DefeatCheck | None = None,
         call_timer: CallTimer | None = None,
+        refusals: RefusalWatch | None = None,
         screenshots: Screenshotter | None = None,
         rankings: RankingsHolder | None = None,
         core_turn: CoreTurn | None = None,
@@ -261,6 +263,7 @@ class Orchestrator:
         self._core_turn = core_turn
         self._rankings = rankings
         self._call_timer = call_timer
+        self._refusals = refusals
         # The newest turn a notification has shown the game reached, for a UI that reads stale.
         self._confirmed_turn = 0
         self._overview: object = None  # The newest overview `_read_turn` saw.
@@ -289,6 +292,8 @@ class Orchestrator:
         started = time.perf_counter()
         turn = max(await self._read_turn(), self._confirmed_turn)
         standing = read_standing(self._overview)
+        if self._refusals is not None:
+            self._refusals.begin_turn(turn)
         if self._cities is not None:
             self._cities.clear()
         seconds, errors = await self._run_handlers()

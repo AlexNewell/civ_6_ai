@@ -83,6 +83,7 @@ from civ6_ai.policies.secondary import SecondaryPolicy
 from civ6_ai.policies.settling import SettlingPolicy
 from civ6_ai.policies.trade_offers import TradeOfferPolicy
 from civ6_ai.policies.wars import WarPolicy
+from civ6_ai.refusals import RefusalWatch
 from civ6_ai.screenshots import Screenshotter
 from civ6_ai.state.reader import IncompleteRead, check_cities_complete
 from civ6_ai.strategy.apply import PolicyDocumentHandler
@@ -498,9 +499,11 @@ def build_orchestrator(
         *([EventFlush(event_log)] if event_log is not None else []),
     ]
     timer = CallTimer(game)  # Under SharedReads, so it times real calls and not remembered ones.
+    refusals = RefusalWatch(timer)  # Asks the game why when it refuses a unit action (#451).
+    military.refusals = refusals
     cities_seen = CitiesHolder()
     shared = ResolvingGame(
-        SharedReads(timer, cities_seen), resolver, defeat_check=partial(is_defeated, game)
+        SharedReads(refusals, cities_seen), resolver, defeat_check=partial(is_defeated, game)
     )
     shared_game.append(shared)
     return Orchestrator(
@@ -509,6 +512,7 @@ def build_orchestrator(
         turn_log,
         defeat_check=partial(is_defeated, game),
         call_timer=timer,
+        refusals=refusals,
         screenshots=screenshots,
         rankings=rankings,
         core_turn=partial(read_core_turn, game),

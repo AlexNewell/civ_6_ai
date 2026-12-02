@@ -12,9 +12,11 @@ from civ6_ai.refusals import read_refusals, summarise
 
 
 def bot_log_for(path: Path) -> Path:
-    if path.suffix == ".jsonl":
-        return path.with_name(f"{path.stem}_bot.log")
-    return path
+    """The bot log for a run given as its turn log, its name without a suffix, or the bot log."""
+    if path.name.endswith("_bot.log"):
+        return path
+    base = path.stem if path.suffix == ".jsonl" else path.name
+    return path.with_name(f"{base}_bot.log")
 
 
 def main(argv: list[str]) -> int:

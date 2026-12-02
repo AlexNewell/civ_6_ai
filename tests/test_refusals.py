@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 import asyncio
 import json
 import logging
@@ -187,7 +188,7 @@ def test_summary_by_reason_and_op():
     out = summarise(read_refusals(text))
     assert out["total"] == 4
     assert out["by_reason"]["A"] == 2
-    assert out["by_reason"]["(no reason)"] == 2
+    assert out["by_reason"]["other"] == 2
     assert out["by_op"]["move_unit"] == 3
     assert out["by_reason_op"]["A", "attack_unit"] == 1
     assert out["no_reason_or_context"] == 1
@@ -207,3 +208,63 @@ def test_military_offense_line_counts_the_turns_refusals():
     policy.refusals = watch
     assert policy._refusals_now(3) == 2
     assert policy._refusals_now(4) == 0
+
+
+def test_classify_from_result_text():
+    from civ6_ai.refusals import classify
+
+    assert (
+        classify("move_unit", "MOVING_TO 1,2|BLOCKED (water tile - needs Shipbuilding)")
+        == "water_or_embark"
+    )
+    assert classify("move_unit", "x|BLOCKED (impassable mountain)") == "mountain_or_impassable"
+    assert (
+        classify("fortify_unit", "Error: CANNOT_FORTIFY|Unit cannot fortify or sleep")
+        == "cannot_fortify"
+    )
+    assert classify("move_unit", "Error: NO_MOVES|Unit has no movement points") == "no_moves"
+    assert classify("move_unit", "BLOCKED (zone of control)") == "zone_of_control"
+    assert classify("attack_unit", "Combat Estimate (Melee): you deal 18") == "estimate_only_attack"
+    assert classify("attack_unit", "Combat Estimate\nError: NO_LOS|x") == "no_line_of_sight"
+    assert classify("move_unit", "Error: weird") == "other"
+
+
+def test_estimate_only_attack_is_flagged_with_moves_after(caplog):
+    game = Game(["Combat Estimate (Melee): you deal 18, take 30"])
+    watch = RefusalWatch(game)
+    with caplog.at_level(logging.INFO, logger="civ6_ai.refusals"):
+        run(watch.attack_unit(1, 2, 3))
+    row = json.loads(caplog.messages[-1].split(" ", 1)[1])
+    assert row["estimate_only"] is True
+    assert row["category"] == "estimate_only_attack"
+    assert row["moves_after"] == "0"
+    assert "result_fields" not in row or row["result_fields"]
+
+
+def test_empty_reasons_group_by_category_in_the_summary():
+    rows = [
+        {"turn": 1, "method": "move_unit", "reasons": [], "category": "water_or_embark"},
+        {
+            "turn": 1,
+            "method": "move_unit",
+            "reasons": [],
+            "result": "BLOCKED (impassable mountain)",
+        },
+    ]
+    out = summarise(rows)
+    assert out["by_reason"]["water_or_embark"] == 1
+    assert out["by_reason"]["mountain_or_impassable"] == 1
+
+
+def test_report_finds_the_bot_log_from_a_run_path(tmp_path, capsys):
+    import refusal_report
+
+    log = tmp_path / "STD_T1_03_20261202T062215Z_bot.log"
+    log.write_text(
+        'x action_refused {"turn": 3, "method": "move_unit", "reasons": [], "category": "water_or_embark"}\n',
+        encoding="utf-8",
+    )
+    for name in ("STD_T1_03_20261202T062215Z", "STD_T1_03_20261202T062215Z.jsonl", log.name):
+        assert refusal_report.bot_log_for(tmp_path / name) == log
+    assert refusal_report.main(["r", str(tmp_path / "STD_T1_03_20261202T062215Z")]) == 0
+    assert "water_or_embark" in capsys.readouterr().out

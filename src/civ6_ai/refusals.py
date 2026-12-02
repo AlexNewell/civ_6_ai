@@ -232,6 +232,9 @@ class Refusal:
     zoc: dict[str, str] = field(default_factory=dict)
     result: str = ""  # The action's own text, cut short.
     error: str = ""
+    category: str = ""  # The reason when the game gave none: read from the action's text.
+    estimate_only: bool = False  # An attack call that returned only a combat estimate.
+    moves_after: str = ""  # The unit's moves left when the game was asked.
 
     @property
     def reasons(self) -> list[str]:
@@ -242,6 +245,8 @@ class Refusal:
 
     def line(self) -> dict[str, Any]:
         row = asdict(self)
+        if not row["result_fields"]:
+            del row["result_fields"]  # Empty on every unit refusal seen live: keep lines short.
         row["reasons"] = self.reasons
         row["target"] = list(self.target) if self.target else None
         return row
@@ -277,6 +282,39 @@ def _attack_landed(result: str) -> bool:
     from civ6_ai.policies.military import attack_landed
 
     return attack_landed(result)
+
+
+_CATEGORIES = (
+    ("water_or_embark", ("water tile", "embark")),
+    ("mountain_or_impassable", ("mountain", "impassable")),
+    ("cannot_fortify", ("cannot fortify",)),
+    ("zone_of_control", ("zoc", "zone of control")),
+    ("no_moves", ("no_moves", "no movement", "no moves")),
+    ("no_enemy", ("no_enemy",)),
+    ("not_at_war", ("not_at_war",)),
+    ("no_line_of_sight", ("no_los", "line of sight")),
+    ("out_of_range", ("out_of_range",)),
+    ("stacking", ("stacking",)),
+    ("foreign_border", ("border",)),
+)
+
+
+def is_estimate_only(method: str, result: str) -> bool:
+    """An attack call whose text is only the combat estimate: no attack was ordered."""
+    if method != "attack_unit" or "Combat Estimate" not in result or _attack_landed(result):
+        return False
+    return not any(line.strip().startswith("Error") for line in result.splitlines())
+
+
+def classify(method: str, result: str) -> str:
+    """Name the refusal from the game's own text, for when the game gives no failure reason."""
+    if is_estimate_only(method, result):
+        return "estimate_only_attack"
+    low = result.lower()
+    for name, marks in _CATEGORIES:
+        if any(mark in low for mark in marks):
+            return name
+    return "other"
 
 
 def is_refused(method: str, result: Any) -> bool:
@@ -344,6 +382,8 @@ class RefusalWatch:
             method=method,
             operation="/".join(operations),
             target=target,
+            category=classify(method, result),
+            estimate_only=is_estimate_only(method, result),
             result=result.replace("\n", " ")[:MAX_TEXT],
         )
         read = self._read or getattr(getattr(self._game, "conn", None), "execute_write", None)
@@ -357,7 +397,8 @@ class RefusalWatch:
                 )
             except Exception as error:  # Logging only: a failed read must not change the play.
                 refusal.error = repr(error)[:MAX_TEXT]
-        for reason in refusal.reasons or [refusal.error or "no reason given"]:
+        refusal.moves_after = refusal.unit.get("GetMovesRemaining", "")
+        for reason in refusal.reasons or [refusal.category]:
             self.reasons[reason] += 1
         log.info("action_refused %s", json.dumps(refusal.line(), sort_keys=True))
         return refusal
@@ -387,7 +428,9 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
     empty = 0
     for row in rows:
         op = str(row.get("method") or row.get("operation") or "?")
-        reasons = [str(r) for r in row.get("reasons") or []] or ["(no reason)"]
+        reasons = [str(r) for r in row.get("reasons") or []] or [
+            str(row.get("category") or classify(str(row.get("method")), str(row.get("result"))))
+        ]
         by_op[op] += 1
         by_turn[int(row.get("turn") or 0)] += 1
         for reason in reasons:

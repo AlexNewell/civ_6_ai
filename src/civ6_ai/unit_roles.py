@@ -46,7 +46,8 @@ WHY_CHARS = 70  # The longest reason kept, so the line stays compact.
 _BY_ACTION = {
     "garrison": "garrison", "swap": "garrison", "cover": "cover", "heal": "heal_retreat",
     "retreat": "heal_retreat", "flee": "heal_retreat", "camp": "camp", "attack": "attack",
-    "city_strike": "attack", "hunt": "attack", "recapture": "recapture", "recon": "recon",
+    "city_strike": "attack", "escort": "escort", "hunt": "attack", "recapture": "recapture",
+    "recon": "recon",
     "explore": "recon", "probe": "recon", "stack": "stack",
 }  # fmt: skip
 
@@ -69,6 +70,15 @@ def rejected(reason: str) -> bool:
     return reason in REJECTED or reason.startswith("attack failed")
 
 
+def _held_role(reason: str) -> str | None:
+    """The role of a hold the plan's handlers logged: a defender or cover unit's fortify or skip."""
+    if reason.startswith(("assigned defender", "holds the city")):
+        return "garrison"
+    if reason.startswith("assigned cover"):
+        return "cover"
+    return None
+
+
 def _decision_role(action: str, reason: str) -> str | None:
     """The role an order or a reason names, or None when it names none (a promotion, an order
     that did not happen: the unit is then read by where it stands)."""
@@ -76,6 +86,9 @@ def _decision_role(action: str, reason: str) -> str | None:
         return None
     if action in _BY_ACTION:
         return _BY_ACTION[action]
+    held = _held_role(reason)
+    if held is not None:  # The plan's defend and cover jobs (issue 448 slice 2).
+        return held
     if action == "fortify":
         if reason == "city has hostile units near it":
             return "garrison"

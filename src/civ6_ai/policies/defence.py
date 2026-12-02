@@ -115,8 +115,18 @@ class DefenceState:
     # The strongest barbarian land unit near our cities this turn: (melee, ranged) strength, set
     # by the military policy. Production's army floor picks units by their match against it.
     hostile: tuple[float, float] = (0.0, 0.0)
+    # The diplomacy read the turn's assessment used, kept so a re-plan inside the turn can assess
+    # the cities again from fresh units and threats (`reassess`) without another read.
+    civs: tuple[Any, ...] = field(default=(), repr=False)
 
-    def reset(self, turn: int, cities: dict[int, CityThreat], wary: tuple[str, ...] = ()) -> None:
+    def reset(
+        self,
+        turn: int,
+        cities: dict[int, CityThreat],
+        wary: tuple[str, ...] = (),
+        civs: Iterable[Any] = (),
+    ) -> None:
+        self.civs = tuple(civs)
         self.turn = turn
         self.cities = cities
         self.notes = {}
@@ -194,6 +204,24 @@ class DefenceState:
                 continue
             updated = replace(found, hostile_units=left, hostile_tiles=alive, reasons=reasons)
             self.cities[city_id] = replace(updated, reading=self._read(updated))
+
+    def reassess(
+        self,
+        cities: Iterable[City],
+        units: Iterable[Unit],
+        threats: Iterable[Threat],
+        map_width: int | None = STANDARD_MAP_WIDTH,
+    ) -> None:
+        """Assess every city again from a fresh read taken inside the turn (a move revealed a
+        hostile beside a city that was calm). Notes made so far are kept; the camp plan and the
+        strongest hostile, set by the military policy, are not touched."""
+        fresh = assess(
+            list(cities), list(units), list(threats), list(self.civs), map_width=map_width,
+            threat_map=self.map, turn=self.turn,
+        )  # fmt: skip
+        # A city newly threatened, or still so, takes the fresh reading; one no longer in it keeps
+        # its entry (`forget_killed` drops the units we killed, and `refresh` reads it again).
+        self.cities = {**self.cities, **fresh}
 
     def refresh(self) -> None:
         """Read the map again for every city, after our units have moved (it holds cover)."""
@@ -324,7 +352,7 @@ class DefencePolicy:
         at_war = any(c.has_met and c.is_at_war for c in civs)
         wary = wary_of(civs)
         if not at_war and not threats:
-            self.state.reset(turn, {}, wary)
+            self.state.reset(turn, {}, wary, civs)
             return
         cities = await _read_cities(game, self._map_width)
         units = await _read_units(game, self._map_width)
@@ -340,6 +368,7 @@ class DefencePolicy:
                 turn=turn,
             ),
             wary,
+            civs,
         )
 
 

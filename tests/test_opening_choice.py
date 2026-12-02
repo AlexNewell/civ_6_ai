@@ -274,3 +274,16 @@ def test_an_unavailable_builder_does_not_decide_the_opening():
     if chosen is not None and chosen.winner:
         apply_opening(options, scores, chosen, gone)
         assert scores[id(options[-1])] == 99.0
+
+
+def test_the_military_weight_scales_the_unit_and_zero_turns_it_off():
+    opts = [SLINGER, SETTLER, HELD_BUILDER]
+    base = opening_choice(opts, t6(**PRESSED), weights=ProductionWeights())
+    assert base.winner == "military"  # The default weight 1.0 is unchanged.
+    off = opening_choice(opts, t6(**PRESSED), weights=ProductionWeights(military=0.0))
+    assert off.winner == "settler" and "military" not in off.values
+    low = opening_choice(opts, t6(**PRESSED), weights=ProductionWeights(military=0.1))
+    assert low.winner == "settler"
+    gain = value_option(SLINGER, t6(**PRESSED), weights=ProductionWeights(military=0.5)).benefit
+    full = value_option(SLINGER, t6(**PRESSED), weights=ProductionWeights()).benefit
+    assert gain == pytest.approx(full * 0.5)

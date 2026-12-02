@@ -602,7 +602,8 @@ def _defender_value(
         )
         or "no term applies"
     )
-    return _result(sum(terms.values()), option, reason, s, w)
+    # The policy's military weight scales what the unit earns (1.0 by default, 0 turns it off).
+    return _result(sum(terms.values()) * w.military, option, reason, s, w)
 
 
 def value_option(
@@ -689,7 +690,7 @@ def opening_choice(
             v = value_option(o, inputs, s, w).value
             if v is not None and (civil is None or (o.score, v) > civil[:2]):
                 civil = (o.score, v, "settler" if kind == "UNIT_SETTLER" else "builder", o.item)
-        elif defence_strength(o.item) > 0 and o.item in COMBAT_UNITS:
+        elif defence_strength(o.item) > 0 and o.item in COMBAT_UNITS and w.military > 0:
             v = value_option(o, inputs, s, w).value
             if v is not None and (military is None or v > military[0]):
                 military = (v, o.item)

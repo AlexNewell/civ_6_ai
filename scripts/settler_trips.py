@@ -701,6 +701,38 @@ def logged_score(trips: list[dict]) -> str | None:
     )
 
 
+LOSS_BUCKETS = ((0.0, 0.0), (0.001, 29.999), (30.0, 49.999), (50.0, 1e9))  # Route threat.
+
+
+def loss_rows(trips: list[dict]) -> list[tuple[str, bool, int, int]]:
+    """Per route-threat bucket and escort (on any decision of the trip): (bucket, escort, trips
+    that ended founded, lost or captured, losses). Censored and disbanded trips and trips with no
+    threat reading are left out (issue 453: production's settler survival)."""
+    out = []
+    for lo, hi in LOSS_BUCKETS:
+        for escort in (False, True):
+            grp = [
+                t
+                for t in trips
+                if t["route_threat"] is not None
+                and lo <= t["route_threat"] <= hi
+                and bool(t["escort_any"]) == escort
+                and t["outcome"] in ("founded", "lost", "captured")
+            ]
+            lost = sum(t["outcome"] != "founded" for t in grp)
+            label = "0" if hi == 0 else (f"{lo:g}+" if hi >= 1e9 else f"{lo:g}-{hi:.0f}")
+            out.append((label, escort, len(grp), lost))
+    return out
+
+
+def loss_table(trips: list[dict]) -> str:
+    lines = ["route threat | escort | trips | lost or captured | rate"]
+    for label, escort, n, lost in loss_rows(trips):
+        rate = "n/a" if n == 0 else f"{lost / n:.1%}"
+        lines.append(f"{label} | {'yes' if escort else 'no'} | {n} | {lost} | {rate}")
+    return "\n".join(lines)
+
+
 def fmt(v, spec=".1f") -> str:
     return "-" if v is None else format(v, spec)
 
@@ -836,11 +868,15 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("roots", nargs="*", type=Path, default=[Path("runs")])
     ap.add_argument("--fit", action="store_true", help="fit the trip model and score it held out")
+    ap.add_argument("--loss", action="store_true", help="per-trip loss rate by route threat")
     args = ap.parse_args(argv)
     trips, info = collect(args.roots)
     if not trips:
         print("no settle logs found", file=sys.stderr)
         return 1
+    if args.loss:
+        print(loss_table(trips))
+        return 0
     print(report(trips, info, args.fit))
     return 0
 

@@ -115,15 +115,23 @@ class ProductionWeights:
     # residual over `pressed_cover_residual` (0 ignores the threat, 1 defers at the limit).
     pressed_settler_discount: float = 0.4
     # Settler survival on a threatened city's trip (owner's review of PR 455: a city can be so
-    # pressed that the settler, even with one escort, will likely fall). Per turn of the expected
-    # trip a settler is lost with `settler_hazard` at `settler_heat_ref` of route threat (the
-    # trip fit's "hot" mark, `MovementSettings.trip_heat_at` = 30, ran 8 turns late), scaled up to
-    # `settler_heat_cap` times that. An escort within reach cuts it by `escort_protection`.
-    # Starting values, not fitted: a hot route (30) of 5 turns keeps 0.44 alone, 0.75 escorted.
-    settler_hazard: float = 0.15
-    settler_heat_ref: float = 30.0
-    settler_heat_cap: float = 3.0
-    escort_protection: float = 0.6
+    # pressed that the settler, even with one escort, will likely fall). Fitted per trip on the
+    # archived trips, `settler_trips.py --loss` (335 runs, 386 distinct walking trips, 263 founded,
+    # 21 lost, 17 captured, 83 censored and 2 disbanded left out), loss rate by route threat on
+    # the straight route, trips that founded, were lost or captured:
+    #   threat 0      n=46  loss 4/46 = 8.7%  (no escort 1/34, escort 3/12)
+    #   threat 1-29   n=103 loss 7/103 = 6.8% (no escort 0/24, escort 7/79)
+    #   threat 30-49  n=37  loss 5/37 = 13.5% (no escort 0/2, escort 5/35)
+    #   threat 50+    n=30  loss 10/30 = 33.3% (no escort 2/4, escort 8/26)
+    # Loss = base + hot * (threat / ref)^2: 5% at 0, 7% at 15, 16% at 40, 22% at 50, 30% at 60.
+    # An escort goes with a settler where the threat is, so the buckets cannot show what it saves
+    # (its loss rates are not lower); `escort_protection` is a prior, not a fit, and PR 442's
+    # escort checks stay as they are.
+    settler_loss_base: float = 0.05
+    settler_loss_hot: float = 0.25
+    settler_heat_ref: float = 60.0
+    settler_heat_cap: float = 1.5
+    escort_protection: float = 0.25
     settler_risk_weight: float = 1.0  # Share of the settler's score the loss chance takes.
     gold: float = 1.0
     science: float = 1.25  # Above 1: science compounds, and a science race is lost late.
@@ -681,18 +689,19 @@ def covered_cities(cover: Mapping[int, Any], w: "ProductionWeights") -> frozense
 
 
 def settler_survival(ctx: ProductionContext, w: "ProductionWeights") -> float:
-    """Chance a settler built now reaches the best safe site (issue 453): each turn of the
-    expected trip it survives with 1 minus a hazard that grows with the threat-map value on the
-    route (`settler_hazard` at `settler_heat_ref`, up to `settler_heat_cap` times that), cut by
-    `escort_protection` when the plan leaves a unit free to go with it. 1.0 with no reading."""
+    """Chance a settler built now reaches a site (issue 453), modelled per trip from the archived
+    trips (`settler_trips.py --loss`), not compounded per turn, which priced the T11 route of
+    STD_T1_03 at 0.14 when settlers on that save arrived. The loss chance is `settler_loss_base`
+    plus `settler_loss_hot` times (route threat over `settler_heat_ref`) squared, the share
+    capped at `settler_heat_cap`, and cut by `escort_protection` when the plan leaves a unit free
+    to go with it. 1.0 with no threat reading."""
     if ctx.route_heat is None or ctx.route_turns <= 0:
         return 1.0
-    hazard = w.settler_hazard * min(
-        max(ctx.route_heat, 0.0) / w.settler_heat_ref, w.settler_heat_cap
-    )
+    share = min(max(ctx.route_heat, 0.0) / w.settler_heat_ref, w.settler_heat_cap)
+    loss = w.settler_loss_base + w.settler_loss_hot * share * share
     if ctx.escorts > 0:
-        hazard *= 1.0 - w.escort_protection
-    return max(0.0, 1.0 - min(hazard, 1.0)) ** ctx.route_turns
+        loss *= 1.0 - w.escort_protection
+    return 1.0 - min(max(loss, 0.0), 1.0)
 
 
 def pressed_settler_factor(city: City, ctx: ProductionContext, w: "ProductionWeights") -> float:

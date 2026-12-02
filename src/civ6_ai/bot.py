@@ -410,6 +410,7 @@ def build_orchestrator(
     research_policy = research.ResearchPolicy(
         boost_inputs=BoostInputs(game=lambda: shared_game[0], builder=builder, military=military),
         nudge_board=nudge_board,
+        opening_signals=production.opening_signals,
     )
     gold = GoldPolicy(
         defence=defence,

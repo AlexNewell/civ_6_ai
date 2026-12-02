@@ -92,6 +92,14 @@ class ExpansionState:
     target_cities: int = TARGET_CITIES  # Set by production from its weights.
     # Why surveyed sites were refused, by reason, so a stall shows its cause in the log line.
     rejected: dict[str, int] = field(default_factory=dict)
+    # Issue 453: the best safe site and the trip to it from the settler (or the first city), for
+    # production's settler survival: the threat-map value on the route and the expected trip
+    # turns (`movement.expected_trip_turns`). None: no safe site, or no threat map to read.
+    best_site: tuple[int, int] | None = None
+    route_heat: float | None = None
+    route_turns: float = 0.0
+    # The same trip from each of our city tiles, so a city's settler reads its own route.
+    trips: dict[tuple[int, int], tuple[float | None, float]] = field(default_factory=dict)
 
     def sites_ok(self, turn: int) -> bool:
         """False only when a recent survey found no safe site. Unknown counts as ok."""

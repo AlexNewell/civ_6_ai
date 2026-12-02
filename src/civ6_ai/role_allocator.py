@@ -452,6 +452,44 @@ def defence_value(city: CityIn, given: int, s: AllocatorSettings) -> float:
     return (s.hold_floor if given == 0 else 0.0) + pressure
 
 
+@dataclass(frozen=True)
+class CityCover:
+    """What the plan gave one city, for production (issue 453): the defenders assigned to it
+    (defend and cover jobs), the threat pressure one more would still relieve after them
+    (`defence_value` without the hold floor), and the reading it came from."""
+
+    assigned: int
+    residual: float
+    net: float = 0.0
+    hostile_turns: float | None = None
+
+
+def city_cover(state: AllocState, plan: Plan, s: AllocatorSettings) -> dict[int, CityCover]:
+    """Per city id, the plan's defence for the city. Pure: reads the state and the plan only."""
+    arrive = {c.city_id: c.hostile_turns for c in state.cities}
+    by_key = {city_key(c): c.city_id for c in state.cities}
+    given: dict[str, int] = {}
+    for a in plan.assignments:
+        # A defender counts when it is there before the hostiles are (walk turns, from the
+        # movement service); one that cannot arrive in time covers nothing yet.
+        city_id = by_key.get(a.key)
+        walk = state.walk.get((a.unit_id, a.key), 0)
+        late = (
+            city_id is not None
+            and arrive[city_id] is not None
+            and (walk is None or walk > arrive[city_id])
+        )
+        if not late:
+            given[a.key] = given.get(a.key, 0) + 1
+    out = {}
+    for c in state.cities:
+        n = given.get(city_key(c), 0)
+        # The hold floor belongs to the first defender only; what is left is threat pressure.
+        residual = defence_value(c, max(n, 1), s)
+        out[c.city_id] = CityCover(n, round(residual, 3), round(c.net, 3), c.hostile_turns)
+    return out
+
+
 def escort_value(settler: SettlerIn, given: int, s: AllocatorSettings) -> float:
     if given:
         return 0.0

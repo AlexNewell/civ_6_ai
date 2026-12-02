@@ -62,7 +62,7 @@ from civ6_ai.state import read_cities as _read_cities
 from civ6_ai.state import read_empire as _read_empire
 from civ6_ai.state import read_production as _read_production
 from civ6_ai.state import read_units as _read_units
-from civ6_ai.state.reader import hex_distance
+from civ6_ai.state.reader import STANDARD_MAP_WIDTH, hex_distance
 from civ6_ai.strategy.wonders import estimate_race
 
 log = logging.getLogger(__name__)
@@ -103,6 +103,37 @@ class ProductionWeights:
 
     food: float = 1.0
     production: float = 1.0
+    # Issue 453 (PR 452, STD_T1_03, T11: Constantinople pressed with 2 hostiles near, garrisoned,
+    # a site known, and a settler scored 0 so Warriors were built on T11, T15 and T22; the 2nd
+    # city came on T35 against T25 on main; the owner's game founded it on T21 while fighting).
+    # A pressed city defers its settler only when the role plan leaves it short. It is covered
+    # when a defender is assigned and the pressure one more defender would still relieve
+    # (`CityCover.residual`, on the allocator's hit-point-a-turn scale, where about 6 is one
+    # Warrior blow from each of two hostiles after the first defender halves it) is under this.
+    pressed_cover_residual: float = 8.0
+    # A covered city under threat still builds the settler at this share less, scaled by the
+    # residual over `pressed_cover_residual` (0 ignores the threat, 1 defers at the limit).
+    pressed_settler_discount: float = 0.4
+    # Settler survival on a threatened city's trip (owner's review of PR 455: a city can be so
+    # pressed that the settler, even with one escort, will likely fall). Fitted per trip on the
+    # archived trips, `settler_trips.py --loss` (335 runs, 386 distinct walking trips, 263 founded,
+    # 21 lost, 17 captured, 83 censored and 2 disbanded left out), loss rate by route threat on
+    # the straight route, trips that founded, were lost or captured:
+    #   threat 0      n=46  loss 4/46 = 8.7%  (no escort 1/34, escort 3/12)
+    #   threat 1-29   n=103 loss 7/103 = 6.8% (no escort 0/24, escort 7/79)
+    #   threat 30-49  n=37  loss 5/37 = 13.5% (no escort 0/2, escort 5/35)
+    #   threat 50+    n=30  loss 10/30 = 33.3% (no escort 2/4, escort 8/26)
+    # Loss = base + hot * (threat / ref)^2: 5% at 0, 7% at 15, 16% at 40, 22% at 50, 30% at 60.
+    # An escort goes with a settler where the threat is, so the buckets cannot show what it saves
+    # (its loss rates are not lower); `escort_protection` is a prior, not a fit, and PR 442's
+    # escort checks stay as they are.
+    settler_loss_base: float = 0.05
+    settler_loss_hot: float = 0.25
+    settler_heat_ref: float = 60.0
+    settler_heat_cap: float = 1.5
+    escort_protection: float = 0.25
+    escort_reach: int = 5  # Tiles from the city: settling's `escort_search_radius`.
+    settler_risk_weight: float = 1.0  # Share of the settler's score the loss chance takes.
     gold: float = 1.0
     science: float = 1.25  # Above 1: science compounds, and a science race is lost late.
     culture: float = 1.0
@@ -215,6 +246,23 @@ class ProductionContext:
     # id missing here has an unknown position and counts as near.
     threatened_at: Mapping[int, tuple[int, int]] = field(default_factory=dict, compare=False)
     short: frozenset[int] = frozenset()  # Of those, the ones with fewer than two defenders.
+    # Issue 453: the role plan's defence per city (`role_allocator.CityCover`) and the cities it
+    # covers (a defender assigned and the pressure left under `pressed_cover_residual`). Empty
+    # with no plan: a pressed city is read as before.
+    cover: Mapping[int, Any] = field(default_factory=dict, compare=False)
+    covered: frozenset[int] = frozenset()
+    # Issue 453: the trip to the best safe site (threat-map value on the route, expected turns;
+    # heat None when unread) and the units the plan leaves free to escort a settler.
+    route_heat: float | None = None
+    route_turns: float = 0.0
+    # Per city tile, (route heat, expected trip turns) from that city to the best site; a city
+    # missing here uses the route above. Where the units the plan leaves free stand, so only an
+    # escort within `escort_reach` of the producing city protects (settling's own search radius).
+    trips: Mapping[tuple[int, int], tuple[float | None, float]] = field(
+        default_factory=dict, compare=False
+    )
+    escort_tiles: tuple[tuple[int, int], ...] = ()
+    map_width: int | None = STANDARD_MAP_WIDTH  # The game's, for escort reach across the seam.
     mapped: frozenset[int] = frozenset()  # Of those, the ones the threat map judged (issue 264).
     # Issue 388: the threat map's reading (a `CityReading`) of each mapped city, so Walls
     # follow the reach-aware net threat and the damage walls save, not a count of units nearby.
@@ -355,6 +403,7 @@ def build_context(
         threatened=defence.threatened_ids if defence is not None else frozenset(),
         threatened_at={c.city_id: (c.x, c.y) for c in cities},
         short=defence.short_ids if defence is not None else frozenset(),
+        cover=dict(getattr(defence, "cover", {}) or {}),
         mapped=defence.mapped_ids if defence is not None else frozenset(),
         readings=_map_readings(defence),
         near=defence.reach_counts if defence is not None else {},
@@ -638,6 +687,64 @@ def under_threat(city: City, ctx: ProductionContext) -> bool:
     return hostiles_near(city, ctx) > 0 or city.city_id in ctx.threatened
 
 
+def covered_cities(cover: Mapping[int, Any], w: "ProductionWeights") -> frozenset[int]:
+    """Cities whose defence the role plan covers (issue 453): a defender is assigned and the
+    threat pressure one more would relieve is under `pressed_cover_residual`. A city the plan
+    left without a defender (none available) is short, whatever its reading says."""
+    return frozenset(
+        cid for cid, c in cover.items() if c.assigned >= 1 and c.residual < w.pressed_cover_residual
+    )
+
+
+def effective_short(defence: Any, w: "ProductionWeights") -> frozenset[int] | None:
+    """The cities the threat state calls short, less those the role plan covers (issue 453), so
+    switching, repair and resuming read the same coverage as the scores. None with no state."""
+    if defence is None:
+        return None
+    return defence.short_ids - covered_cities(getattr(defence, "cover", {}) or {}, w)
+
+
+def settler_survival(
+    ctx: ProductionContext, w: "ProductionWeights", city: City | None = None
+) -> float:
+    """Chance a settler built now reaches a site (issue 453), modelled per trip from the archived
+    trips (`settler_trips.py --loss`), not compounded per turn, which priced the T11 route of
+    STD_T1_03 at 0.14 when settlers on that save arrived. The loss chance is `settler_loss_base`
+    plus `settler_loss_hot` times (route threat over `settler_heat_ref`) squared, the share
+    capped at `settler_heat_cap`, and cut by `escort_protection` when the plan leaves a unit free
+    to go with it. 1.0 with no threat reading."""
+    heat, turns = ctx.route_heat, ctx.route_turns
+    if city is not None and (city.x, city.y) in ctx.trips:
+        heat, turns = ctx.trips[city.x, city.y]  # The trip from this city, not the first one's.
+    if heat is None or turns <= 0:
+        return 1.0
+    share = min(max(heat, 0.0) / w.settler_heat_ref, w.settler_heat_cap)
+    loss = w.settler_loss_base + w.settler_loss_hot * share * share
+    if city is not None and any(
+        hex_distance(city.x, city.y, x, y, ctx.map_width) <= w.escort_reach
+        for x, y in ctx.escort_tiles
+    ):
+        loss *= 1.0 - w.escort_protection
+    return 1.0 - min(max(loss, 0.0), 1.0)
+
+
+def pressed_settler_factor(city: City, ctx: ProductionContext, w: "ProductionWeights") -> float:
+    """Share of the settler's score a threatened city keeps (issue 453). 0 for a city that is
+    pressed (short by the plan, or with no plan to say); 1 for a calm one; between, a covered
+    city loses `pressed_settler_discount` of it in proportion to the threat still left over
+    one assigned defender, `residual` over `pressed_cover_residual`."""
+    if is_pressed(city, ctx):
+        return 0.0
+    cover = ctx.cover.get(city.city_id)
+    if cover is None or not under_threat(city, ctx):
+        return 1.0
+    share = min(1.0, max(0.0, cover.residual / max(w.pressed_cover_residual, 1e-9)))
+    kept = 1.0 - w.pressed_settler_discount * share
+    # The settler's own survival on the way to a site: weighted, so a hot route the escort cannot
+    # cover leaves a score the defence and other builds beat, and a quiet one leaves it whole.
+    return kept * (1.0 - w.settler_risk_weight * (1.0 - settler_survival(ctx, w, city)))
+
+
 def is_pressed(city: City, ctx: ProductionContext) -> bool:
     """Threatened and short of defenders, so defence outranks expansion.
 
@@ -647,6 +754,8 @@ def is_pressed(city: City, ctx: ProductionContext) -> bool:
     25) must not stop settlers and builders forever. Once there are enough defenders, the
     threat only keeps the usual military scoring.
     """
+    if city.city_id in ctx.covered:
+        return False  # Issue 453: the role plan gave the city its defender and the rest is small.
     if city.city_id in ctx.short:
         return True
     if city.city_id in ctx.mapped:
@@ -719,8 +828,9 @@ def _unit_score(
         )
         cap = settler_cap(ctx.turn, ctx.num_cities, ctx.sites_ok, w.target_cities)
         in_flight_cap = 2 if boosted and ctx.num_cities + 2 <= cap else 1
+        factor = pressed_settler_factor(city, ctx, w)
         if (
-            threatened
+            factor <= 0.0
             or is_starving(city)
             or city.pop < _SETTLER_MIN_POP
             or ctx.num_cities + ctx.settlers >= cap
@@ -732,7 +842,7 @@ def _unit_score(
             or not ctx.sites_ok
         ):
             return 0.0
-        return (_BEHIND_SETTLER_SCORE if boosted else 14.0) * w.expansion
+        return (_BEHIND_SETTLER_SCORE if boosted else 14.0) * w.expansion * factor
     if kind == "UNIT_BUILDER":
         wanted = max(1, ctx.num_cities) - ctx.builders
         if ctx.builders > 0:
@@ -1913,10 +2023,16 @@ class CityProductionPolicy:
             context,
             sites_ok=self.expansion.sites_ok(empire.turn),
             held_settlers=self.expansion.held_settlers,
+            route_heat=self.expansion.route_heat,
+            route_turns=self.expansion.route_turns,
+            trips=dict(self.expansion.trips),
+            escort_tiles=tuple(getattr(self.defence, "escort_tiles", ()) or ()),
+            map_width=getattr(self.defence, "map_width", STANDARD_MAP_WIDTH),
             scouts_built=self.scouts_built,
             growth=growth,
         )
         context = camp_demand_gate(context, self.weights)
+        context = replace(context, covered=covered_cities(context.cover, self.weights))
         if self.weights.wonder_races:
             # Issue 328: the race inputs are read only when the setting is on. The difficulty
             # comes from the overview `build_empire` already holds. Rival progress per wonder is
@@ -1941,7 +2057,7 @@ class CityProductionPolicy:
         await self._feed_starving(game, cities)
         await self._focus_at_caps(game, cities)
         marked = self.defence.threatened_ids if self.defence is not None else frozenset()
-        short = self.defence.short_ids if self.defence is not None else None
+        short = effective_short(self.defence, self.weights)  # The plan's coverage counts (453).
         self._log_pillaged(cities)
         switching = [c for c in cities if _should_switch(c, marked, short)]
         repairing = [

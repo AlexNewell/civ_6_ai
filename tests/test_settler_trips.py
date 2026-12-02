@@ -14,6 +14,7 @@ from settler_trips import (
     hex_distance,
     hex_line,
     logged_score,
+    loss_rows,
     model_mae,
     pearson,
     route_threat,
@@ -430,3 +431,21 @@ def test_trip_carries_the_logged_expected_turns_and_heat():
     first["candidates"][0].update(expected_turns=7.0, route_heat=41.0)
     (t,) = build_trips([first, row(11, "move", (12, 10)), found(12, (12, 10))], run_end=90)
     assert (t["expected_logged"], t["heat_logged"]) == (7.0, 41.0)
+
+
+def test_loss_rows_count_losses_by_threat_bucket_and_escort():
+    def trip(threat, outcome, escort):
+        return {"route_threat": threat, "outcome": outcome, "escort_any": escort}
+
+    trips = [
+        trip(0.0, "founded", False),
+        trip(55.0, "lost", True),
+        trip(60.0, "founded", True),
+        trip(70.0, "captured", True),
+        trip(10.0, "censored", False),
+        trip(None, "lost", False),
+    ]
+    rows = {(b, e): (n, lost) for b, e, n, lost in loss_rows(trips)}
+    assert rows[("0", False)] == (1, 0)
+    assert rows[("50+", True)] == (3, 2)
+    assert rows[("0.001-30", False)] == (0, 0)  # Censored and unread trips are left out.

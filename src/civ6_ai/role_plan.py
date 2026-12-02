@@ -40,6 +40,8 @@ from civ6_ai.role_allocator import (
     recon_key,
     replan,
     settler_key,
+    unread_share,
+    unsurveyed_sites,
 )
 from civ6_ai.state.reader import hex_distance
 
@@ -257,7 +259,6 @@ def _recon_needs(
     w = s.map_width
     store = policy._store()
     radius = 6  # A few walk turns of a scout.
-    total = 3 * radius * (radius + 1) + 1  # Tiles within `radius` of a city.
     fog_of = getattr(policy, "settling_fog", None)
     fog = (fog_of() if callable(fog_of) else None) or {}
     suspect = None
@@ -267,16 +268,13 @@ def _recon_needs(
     rankings = getattr(policy, "rankings", None)
     current = rankings.current(t.turn) if rankings is not None else None
     unmet = int(current.unmet) if current is not None else 0
+    unsurveyed_ids = unsurveyed_sites(fog, cfg)
     hostile_by_city = {c.city_id: bool(c.hostiles) for c in cities}
     out = []
     for c in t.cities:
-        share = store.unknown_near(c.x, c.y, radius) / total if store is not None else 0.0
+        share = unread_share(store, c.x, c.y, radius)
         sites = sum(
-            1
-            for (x, y), f in fog.items()
-            if f.total > 0
-            and f.unrevealed / f.total >= cfg.unsurveyed_share
-            and hex_distance(x, y, c.x, c.y, w) <= cfg.survey_radius
+            1 for x, y in unsurveyed_ids if hex_distance(x, y, c.x, c.y, w) <= cfg.survey_radius
         )
         suspects = int(
             suspect is not None

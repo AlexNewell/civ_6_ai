@@ -35,6 +35,12 @@ from civ6_ai.movement import (
 )
 from civ6_ai.policies.expansion import ExpansionState
 from civ6_ai.policies.game_data import COMBAT_UNITS
+from civ6_ai.role_allocator import AllocatorSettings, unsurveyed_sites
+from civ6_ai.scout_targets import (
+    ScoutContext,
+    ScoutSettings,
+    rank_scout_targets,
+)
 from civ6_ai.state import (
     City,
     Exploration,
@@ -294,6 +300,13 @@ class SettlingSettings:
     rival_city_default_pop: int = 5  # A rival city seen but never with its population read.
     retry_turns: int = 10  # How long a site or frontier that could not be reached is set aside.
     scout_wait_turns: int = 2  # A scout waits this long for a hostile unit on its route, then goes.
+    # A frontier tile a scout cannot walk to (water, mountain, cut off) is replaced by the nearest
+    # reachable land tile within this many tiles of it (#457: 20 of 26 refusals were water).
+    scout_approach_radius: int = 3
+    # Scout target score (#457): weights in `ScoutSettings`; the unread, site and suspect weights
+    # are the role allocator's (`AllocatorSettings`), so both value a scout's trip alike.
+    scout: ScoutSettings = field(default_factory=ScoutSettings)
+    scout_inputs: AllocatorSettings = field(default_factory=AllocatorSettings)
     automate_retry_turns: int = 3  # Before an idle scout is handed to the game's explorer again.
     map_width: int | None = STANDARD_MAP_WIDTH
 
@@ -938,6 +951,46 @@ def frontier_points(
             if point not in points:
                 points.append(point)
     return points
+
+
+def walkable_explore_targets(
+    points: Iterable[tuple[int, int]],
+    turns: dict[tuple[int, int], int] | None,
+    terrain: TerrainStore | None,
+    approach_radius: int,
+    map_width: int | None = STANDARD_MAP_WIDTH,
+) -> list[tuple[int, int]]:
+    """Explore targets a walker can reach (issue 457). `turns` is the movement service's turn field
+    from the scout's tile (water and mountains are never in it). A frontier point in the field is
+    kept; one that is not (the revealed tile beside the fog is water, a mountain or cut off) is
+    replaced by the nearest land tile of the field within `approach_radius` of it, so a coastal
+    unexplored area is approached by land. Tiles whose ground was read come before tiles the store
+    has never read (a walker's guess). With no field the points are returned unchanged."""
+    points = list(points)
+    if turns is None:
+        return points
+
+    def known(p: tuple[int, int]) -> bool:
+        return terrain is None or terrain.get(*p) is not None
+
+    out: list[tuple[int, int]] = []
+    for point in points:
+        if point in turns:
+            target = point
+        else:
+            near = [
+                (hex_distance(*point, *tile, map_width), turns[tile], tile)
+                for tile in turns
+                if hex_distance(*point, *tile, map_width) <= approach_radius
+                and (terrain is None or terrain.get(*tile) is not None)
+            ]
+            if not near:
+                continue
+            target = min(near)[2]
+        if target not in out:
+            out.append(target)
+    out.sort(key=lambda p: not known(p))  # Stable: known ground first, order otherwise kept.
+    return out
 
 
 _RANGED_REACH = 2  # How far a ranged hostile strikes beyond where it stands.
@@ -2609,21 +2662,55 @@ class SettlingPolicy:
         frontier = [p for p in reachable if impatient or not danger.near(*p, s.scout_threat_radius)]
         if look is not None and look != here and self._bad_frontiers.get(look, -1) < turn:
             frontier.append(look)  # The fog a site's loyalty depends on, itself a target.
-        previous = self._scout_targets.get(scout.unit_id)
-
-        def toward(p: tuple[int, int]) -> int:
-            return hex_distance(*look, *p, s.map_width) if look is not None else 0
-
-        frontier.sort(
-            key=lambda p: (
-                # Keep a heading that is still on the edge of the fog, unless a look is wanted:
-                # that takes priority over persistence.
-                look is None and p != previous,
-                toward(p),
-                hex_distance(scout.x, scout.y, *p, s.map_width),
-                p,
+        movement = self._movement()
+        # Tiles of another player's border: a scout is refused there (live STD_T1_04: four
+        # `foreign_border` refusals), so they are neither targets nor part of the walk.
+        foreign = frozenset(
+            tile for tile, owner in self._border_memory.items() if owner != self._player_id
+        )
+        turns = None
+        if movement.terrain is not None:
+            turns = movement.turn_field(here, max(1.0, scout.max_moves), foreign)
+            if look is not None and look in frontier:
+                frontier.remove(look)
+            frontier = walkable_explore_targets(
+                frontier, turns, movement.terrain, s.scout_approach_radius, s.map_width
+            )
+            if look is not None and look != here and self._bad_frontiers.get(look, -1) < turn:
+                frontier.extend(
+                    walkable_explore_targets(
+                        [look], turns, movement.terrain, s.scout_approach_radius, s.map_width
+                    )
+                )
+        frontier = list(
+            dict.fromkeys(
+                p
+                for p in frontier
+                if p != here
+                and p not in taken
+                and p not in foreign
+                and self._bad_frontiers.get(p, -1) < turn
             )
         )
+        suspect = getattr(self.threat_map, "suspected_camp", lambda: None)()
+        context = ScoutContext(
+            cities=tuple((c[0], c[1]) for c in self._own_cities),
+            unsurveyed=tuple(unsurveyed_sites(self._fog, s.scout_inputs)),
+            suspect=(suspect.x, suspect.y) if suspect is not None else None,
+            sightings=self._recent_sightings(turn),
+            store=movement.terrain,
+            turns=turns,
+            scout=here,
+            moves=scout.max_moves,
+            map_width=s.map_width,
+            previous=self._scout_targets.get(scout.unit_id),
+            look=look,
+            turn=turn,
+            exposure=lambda tile: danger.count_near(*tile, s.scout_threat_radius),
+        )
+        ranked = rank_scout_targets(frontier, context, s.scout, s.scout_inputs)
+        scores = {sc.target: sc for sc in ranked}
+        frontier = [sc.target for sc in ranked]
         tried = 0
         blocked_by_threat = len(reachable) > len(frontier)
         # Live: barbarians camped beside the capital from turn 9, so every route out started
@@ -2635,11 +2722,28 @@ class SettlingPolicy:
             if tried == _MAX_SCOUT_TRIES:
                 break
             tried += 1
+            chosen = scores[target]
             if move_succeeded(await game.move_unit(scout.unit_index, *target)):
+                log.info(
+                    "scout_decision %s",
+                    json.dumps(
+                        {
+                            "scout": scout.unit_id,
+                            "from": list(here),
+                            "target": list(target),
+                            "tried": tried,
+                            "candidates": len(frontier),
+                            **chosen.breakdown(),
+                        },
+                        sort_keys=True,
+                    ),
+                )
                 self._scout_targets[scout.unit_id] = target
                 self._scout_waits.pop(scout.unit_id, None)
                 return
-            self._bad_frontiers[target] = turn + s.retry_turns
+            # A refusal rules the target out for the rest of this turn only; the next best is
+            # tried now (no timer). Next turn the choice is made again from what is known.
+            self._bad_frontiers[target] = turn
         self._scout_targets.pop(scout.unit_id, None)
         if blocked_by_threat and not tried:
             self._scout_waits[scout.unit_id] = self._scout_waits.get(scout.unit_id, 0) + 1

@@ -161,6 +161,18 @@ class ProductionWeights:
     # unit-turns fell by more than half. Costs: more units lost on STD_T1_04 and the T83 camp on
     # STD_T1_01. True restores demand whenever a camp force is short, as for a working camp mission.
     camp_demand_when_open: bool = False
+    # Issue 459: in the opening (`opening_turns`) a garrisoned city that is not under threat values
+    # an early military unit, a Builder and a Settler on one scale (`build_value.opening_choice`:
+    # threat removed, Archery's boost, the camp it makes possible, a safer settler, each decaying
+    # as the need is met) and the best-valued kind goes first. It replaces issue 416's on/off gate
+    # in those turns, so a short camp mission near our cities competes with the Builder's tiles and
+    # the Settler's city instead of being switched off. Evidence for a choice, not a rule: the
+    # owner's STD_T1_03 opening (Slinger T20, 2nd city T21, camp cleared T27) against main (camp
+    # T26 to T38) and PR 455 (settler T11, no camp force, camp T49), and 416's cost of demand always
+    # on (units idle, STD_T1_04 and STD_T1_01 scores lower at T90). False: the old gate (416) alone,
+    # for A/B; `camp_demand_when_open` still restores demand whenever a force is short.
+    opening_choice: bool = True
+    opening_turns: int = 50
     # Turns a one-city empire holds back builders to put the first settler first. 0 turns it off.
     builder_hold_turns: int = _FIRST_SETTLER_TURNS
     # Issue 299: score of a Monument in a city with no culture building and no threat, in place of
@@ -307,6 +319,7 @@ class ProductionContext:
     rivals: int = 0
     rival_progress: Mapping[str, tuple[float, ...]] = field(default_factory=dict, compare=False)
     wonder_alternative: float = 5.0
+    archery_open: bool = False  # Issue 459: the Archery boost (a Slinger kill) is not earned yet.
     # Where `rivals` came from, for the log: "rankings" (living majors but us, as last read) or
     # "default" (no rankings read yet). Not a decision input.
     rivals_source: str = field(default="", compare=False)
@@ -370,10 +383,19 @@ def _counted_as(item: str) -> tuple[str, ...]:
     return ()
 
 
-def camp_demand_gate(ctx: "ProductionContext", weights: "ProductionWeights") -> "ProductionContext":
+def camp_demand_gate(
+    ctx: "ProductionContext", weights: "ProductionWeights", valued: bool = True
+) -> "ProductionContext":
     """Issue 416: drop camp demand while the camp does not block expansion, unless the weights
-    keep it. Call after `sites_ok` and `held_settlers` are set: they decide the blocking."""
+    keep it. Call after `sites_ok` and `held_settlers` are set: they decide the blocking.
+
+    Issue 459: in the opening turns the demand stays (with `opening_choice`) because
+    `opening_choice` values the camp unit against the Builder and the Settler; the gate then
+    applies only after `opening_turns`. `valued=False` (gold buying a unit has no such choice)
+    keeps the gate as it was."""
     if weights.camp_demand_when_open or ctx.camp_units <= 0:
+        return ctx
+    if valued and weights.opening_choice and ctx.turn <= weights.opening_turns:
         return ctx
     if ctx.held_settlers > 0 or not ctx.sites_ok:
         return ctx
@@ -1388,6 +1410,74 @@ def _settler_before_camp(
             scores[id(o)] *= factor
 
 
+def opening_active(city: City, ctx: ProductionContext, w: ProductionWeights) -> bool:
+    """The opening is valued only in a garrisoned city with no threat on it (issue 459): a city
+    under threat or without a first defender keeps the defence rules."""
+    return (
+        w.opening_choice
+        and ctx.turn <= w.opening_turns
+        and city.garrison_unit is not None
+        and not under_threat(city, ctx)
+        and not is_pressed(city, ctx)
+    )
+
+
+def opening_decision(
+    city: City,
+    keep: list[ProductionChoice],
+    scores: dict[int, float],
+    ctx: ProductionContext,
+    w: ProductionWeights,
+    unavailable: frozenset[str] = frozenset(),
+) -> Any:
+    """Value the early military unit, Builder and Settler (`build_value.opening_choice`), or None
+    when the opening is not valued here. Uses the scores already computed as the civilian gates."""
+    if not opening_active(city, ctx, w):
+        return None
+    from civ6_ai.policies import build_value as bv  # Avoids a cycle.
+
+    try:
+        inputs = bv.decision_inputs(city, ctx, w, None)
+        rows = [
+            bv.OptionInput(o.item, o.category, o.cost, o.turns, scores[id(o)], o.is_repair)
+            for o in keep
+            if o.item not in unavailable  # A build that cannot start decides nothing.
+        ]
+        return bv.opening_choice(rows, inputs, weights=w)
+    except Exception:
+        log.debug("Could not value the opening for %s", city.name, exc_info=True)
+        return None
+
+
+def apply_opening(
+    keep: list[ProductionChoice],
+    scores: dict[int, float],
+    chosen: Any,
+    unavailable: frozenset[str] = frozenset(),
+) -> None:
+    """Put the winning kind first, in place in `scores`: the best military unit just above the
+    best Builder or Settler when military wins; every military unit just below it when not."""
+    keep = [o for o in keep if o.item not in unavailable]
+    civil = [
+        scores[id(o)]
+        for o in keep
+        if o.category == "UNIT" and canonical(o.item) in ("UNIT_SETTLER", "UNIT_BUILDER")
+    ]
+    top = max(civil, default=0.0)
+    military = [o for o in keep if o.category == "UNIT" and _is_floor_unit(o)]
+    if chosen.winner == "military":
+        others = max((scores[id(o)] for o in military if o.item != chosen.military), default=0.0)
+        for o in military:
+            if o.item == chosen.military:
+                scores[id(o)] = max(scores[id(o)], top + 0.01, others + 0.01)
+    elif military:
+        high = max(scores[id(o)] for o in military)
+        if high >= top > 0:
+            factor = (top - 0.01) / high
+            for o in military:
+                scores[id(o)] *= factor
+
+
 def rank_production(
     city: City,
     options: Iterable[ProductionChoice],
@@ -1413,8 +1503,12 @@ def rank_production(
             for o in keep:
                 if o.category == "DISTRICT" and scores[id(o)] >= top:
                     scores[id(o)] = top - 0.01
-    _settler_before_camp(city, keep, scores, context, weights)
-    if _growth_before_garrison(city, context):
+    chosen = opening_decision(city, keep, scores, context, weights, unavailable)
+    if chosen is not None and chosen.winner is not None:
+        apply_opening(keep, scores, chosen, unavailable)
+    else:
+        _settler_before_camp(city, keep, scores, context, weights)
+    if (chosen is None or chosen.winner is None) and _growth_before_garrison(city, context):
         # Issue 301: a garrisoned, quiet city early on put the army floor (8 + up to 4 + the
         # matchup) over a Campus or a Builder, and the bot reached turn 60 with one district to
         # the human's five. The floor unit now waits for a district or Builder that scores.
@@ -1470,6 +1564,18 @@ def _early_monument_note(
     if not any(o.item == "BUILDING_MONUMENT" for o in ranked):
         return ""
     return f"; early Monument (no culture building, no threat) {w.early_monument:.1f}"
+
+
+def _opening_note(
+    city: City, ranked: list[ProductionChoice], ctx: ProductionContext, w: ProductionWeights
+) -> str:
+    """For the options line (issue 459): each opening option's value and the winner."""
+    scores = {id(o): score(o, city, ctx, w) for o in ranked}
+    chosen = opening_decision(city, ranked, scores, ctx, w)
+    if chosen is None:
+        return ""
+    shown = ", ".join(f"{k} {v:.1f}" for k, v in chosen.values.items())
+    return f" | opening values: {shown}; winner {chosen.winner or 'none (policy order)'}"
 
 
 def _camp_demand_note(
@@ -1736,8 +1842,9 @@ def _log_options(
     try:
         scores = {id(o): score(o, city, context, weights) for o in ranked}
         last_turn = getattr(planner, "last_turn", None)
+        chosen = opening_decision(city, ranked, scores, context, weights)
         record = decision_record(
-            city, options, ranked, scores, context, weights, last_turn, only_defence
+            city, options, ranked, scores, context, weights, last_turn, only_defence, chosen
         )
         log.info("%s %s", LOG_TAG, log_line(record))
     except Exception:
@@ -1779,11 +1886,12 @@ async def choose_for_city(
     ranked = rank_production(city, options, context, weights)
     if ranked:
         log.info(
-            "%s options%s: %s%s%s",
+            "%s options%s: %s%s%s%s",
             city.name,
             " (defence only)" if only_defence else "",
             ", ".join(f"{o.item} {score(o, city, context, weights):.1f}" for o in ranked[:3]),
             _early_monument_note(city, ranked, context, weights),
+            _opening_note(city, ranked, context, weights),
             _camp_demand_note(city, ranked, context, weights),
         )
         _log_options(city, options, ranked, context, weights, planner, only_defence)
@@ -1949,6 +2057,14 @@ def is_repair_build(city: City) -> bool:
     return any(item.endswith(" " + current) for item in _pillaged_items(city))
 
 
+@dataclass
+class OpeningSignals:
+    """Facts other handlers read that the opening choice values (issue 459), shared by reference.
+    The research policy sets `archery_open`; an absent signal leaves it False, the old order."""
+
+    archery_open: bool = False
+
+
 class CityProductionPolicy:
     """A turn handler that gives every idle city something to build."""
 
@@ -1964,6 +2080,7 @@ class CityProductionPolicy:
         trade_blocked: Any = None,
         rankings: Any = None,
     ) -> None:
+        self.opening_signals = OpeningSignals()
         self.rankings = rankings  # A `RankingsHolder`, or None: the rivals count for wonder races.
         self.trade_blocked = (
             trade_blocked  # `SecondaryPolicy.trade_blocked` (turn -> bool), or None.
@@ -2030,6 +2147,7 @@ class CityProductionPolicy:
             map_width=getattr(self.defence, "map_width", STANDARD_MAP_WIDTH),
             scouts_built=self.scouts_built,
             growth=growth,
+            archery_open=self.opening_signals.archery_open,
         )
         context = camp_demand_gate(context, self.weights)
         context = replace(context, covered=covered_cities(context.cover, self.weights))

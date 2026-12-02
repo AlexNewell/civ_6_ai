@@ -395,12 +395,14 @@ def test_walls_make_the_map_turns_a_wall_breach_not_a_fall_deadline():
     assert value_option(sword, inputs(reading=reading, has_walls=True), S).benefit > 0
 
 
-def test_a_camp_unit_is_not_valued_as_a_defender():
+def test_a_camp_unit_is_valued_by_the_camp_it_makes_possible():
+    # Issue 459: the camp mission is modelled (era moment, unblocked expansion, the force's share).
     sword = opt("UNIT_SWORDSMAN", "UNIT", 80, 5)
-    v = value_option(sword, inputs(reading={**READING, "net": 0.0}, camp_in_reach=True), S)
-    assert v.value is None and "camp" in v.reason
-    r = rerank([sword, opt("BUILDING_MONUMENT", cost=30)], inputs(camp_in_reach=True), S)
-    assert not r.changed
+    quiet = {**READING, "net": 0.0}
+    v = value_option(sword, inputs(reading=quiet, camp_in_reach=True, camp_wanted=2), S)
+    assert v.value is not None and "camp" in v.reason and v.benefit > 0
+    met = value_option(sword, inputs(reading=quiet, camp_in_reach=True, camp_wanted=0), S)
+    assert met.benefit == 0
 
 
 def test_a_defence_only_decision_follows_the_live_guard():

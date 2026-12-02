@@ -520,7 +520,7 @@ class GoldPolicy:
                     sites_ok=self.expansion.sites_ok(empire.turn),
                     held_settlers=self.expansion.held_settlers,
                 )
-                context = camp_demand_gate(context, self.weights)  # Issue 416, as production.
+                context = camp_demand_gate(context, self.weights, valued=False)  # 416.
             ranked = rank_production(city, options, context, self.weights)
             if context.camp_units > 0:
                 if city in threatened:

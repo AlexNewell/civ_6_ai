@@ -1,10 +1,12 @@
 import asyncio
 import json
 import logging
+from dataclasses import replace
 
 import pytest
 from civ_mcp import lua as lq
 
+from civ6_ai.frontier import FrontierSettings
 from civ6_ai.orchestrator import Handler
 from civ6_ai.policies.expansion import ExpansionState
 from civ6_ai.policies.settling import (
@@ -2858,13 +2860,15 @@ WATER = {"terrain": "TERRAIN_COAST"}
 MOUNTAIN = {"terrain": "TERRAIN_GRASS_MOUNTAIN"}
 
 
-def _explore_game(overrides, move=None):
+def _explore_game(overrides, move=None, model=False):
     fog = lq.StrategicMapData([lq.FogBoundary("Alpha", 10, 10, [-1, 5, -1, 4, -1, -1])], [])
     scout = unit_info(unit_id=3, unit_index=3, x=10, y=12, **SCOUT)
     game = make_game([scout], cities=[alpha()], strategic=fog)
     if move is not None:
         game.move_unit = move
     policy = SettlingPolicy()
+    if not model:  # These tests cover the fog-ray candidates (the setting kept for A/B).
+        policy.settings = replace(policy.settings, frontier=FrontierSettings(enabled=False))
     policy.terrain = _scout_world(overrides)
     return policy, game
 
@@ -2876,6 +2880,20 @@ def test_a_scout_is_never_sent_onto_water():
     assert targets
     for x, y in targets:
         assert not policy.terrain.get(x, y).water
+
+
+def test_the_frontier_model_sends_a_scout_to_land_on_the_edge_of_the_read_map(caplog):
+    # Issue 462: the candidates are revealed land beside unread tiles, grouped and valued, and each
+    # choice is logged with the top regions.
+    policy, game = _explore_game({(10, 13): WATER, (14, 6): WATER}, model=True)
+    with caplog.at_level("INFO"):
+        run(policy, game)
+    moves = [a[2:] for a in game.actions if a[0] == "move"]
+    assert moves and all(not policy.terrain.get(*m).water for m in moves)
+    assert any(t[0] in (4, 16) or t[1] in (4, 16) for t in moves)  # The 13 x 13 block's edge.
+    line = next(r.message for r in caplog.records if "frontier_decision" in r.message)
+    decision = json.loads(line.split(" ", 1)[1])
+    assert decision["top"] and decision["target"] == list(moves[0]) and "area" in decision["top"][0]
 
 
 def test_a_scout_is_never_sent_onto_a_mountain():

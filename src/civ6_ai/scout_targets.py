@@ -74,6 +74,7 @@ class ScoutContext:
     scout: Tile = (0, 0)
     moves: float = 2.0
     map_width: int | None = None
+    map_height: int | None = 46  # Rows past it are off the map (the standard map's height).
     previous: Tile | None = None
     look: Tile | None = None
     turn: int = 0
@@ -121,6 +122,42 @@ def _beyond(city: Tile, seen: Tile, lead: int) -> Tile:
     return round(seen[0] + dx / length * lead), round(seen[1] + dy / length * lead)
 
 
+def camp_bonus(target: Tile, ctx: ScoutContext, s: ScoutSettings, a: AllocatorSettings) -> float:
+    """A suspected camp near one of our cities pulls with `camp_weight`, fading with distance."""
+    w = ctx.map_width
+    if ctx.suspect is not None and any(
+        hex_distance(*ctx.suspect, *c, w) <= a.survey_radius for c in ctx.cities
+    ):
+        return s.camp_weight * _decay(hex_distance(*target, *ctx.suspect, w), s.camp_reach)
+    return 0.0
+
+
+def sighting_bonus(
+    target: Tile, ctx: ScoutContext, s: ScoutSettings, a: AllocatorSettings
+) -> float:
+    """Recently seen hostile units near our cities pull toward where they stand and beyond."""
+    w = ctx.map_width
+    sighting = 0.0
+    for p in ctx.sightings:
+        city = min(ctx.cities, key=lambda c: hex_distance(*p, *c, w), default=None)
+        if city is None or hex_distance(*p, *city, w) > a.survey_radius:
+            continue
+        origin = _beyond(city, p, s.sighting_lead)
+        reach = max(
+            _decay(hex_distance(*target, *p, w), s.camp_reach),
+            _decay(hex_distance(*target, *origin, w), s.camp_reach),
+        )
+        sighting = max(sighting, s.sighting_weight * reach)
+    return sighting
+
+
+def walk_turns_to(target: Tile, ctx: ScoutContext) -> int:
+    """Turns for the scout to reach `target`: the movement service's field, else hex distance."""
+    if ctx.turns is not None and target in ctx.turns:
+        return ctx.turns[target]
+    return -(-hex_distance(*ctx.scout, *target, ctx.map_width) // max(1, int(ctx.moves)))
+
+
 def score_scout_target(
     target: Tile, ctx: ScoutContext, s: ScoutSettings, a: AllocatorSettings
 ) -> ScoutScore:
@@ -137,26 +174,9 @@ def score_scout_target(
         if any(hex_distance(*target, *p, w) <= s.reveal_radius + 1 for p in ctx.unsurveyed)
         else 0.0
     )
-    camp = 0.0
-    if ctx.suspect is not None and any(
-        hex_distance(*ctx.suspect, *c, w) <= a.survey_radius for c in ctx.cities
-    ):
-        camp = s.camp_weight * _decay(hex_distance(*target, *ctx.suspect, w), s.camp_reach)
-    sighting = 0.0
-    for p in ctx.sightings:
-        city = min(ctx.cities, key=lambda c: hex_distance(*p, *c, w), default=None)
-        if city is None or hex_distance(*p, *city, w) > a.survey_radius:
-            continue
-        origin = _beyond(city, p, s.sighting_lead)
-        reach = max(
-            _decay(hex_distance(*target, *p, w), s.camp_reach),
-            _decay(hex_distance(*target, *origin, w), s.camp_reach),
-        )
-        sighting = max(sighting, s.sighting_weight * reach)
-    if ctx.turns is not None and target in ctx.turns:
-        walk_turns = ctx.turns[target]
-    else:
-        walk_turns = -(-hex_distance(*ctx.scout, *target, w) // max(1, int(ctx.moves)))
+    camp = camp_bonus(target, ctx, s, a)
+    sighting = sighting_bonus(target, ctx, s, a)
+    walk_turns = walk_turns_to(target, ctx)
     return ScoutScore(
         target,
         reveal,

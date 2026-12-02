@@ -2256,7 +2256,8 @@ def test_city_cover_counts_assigned_defenders_and_the_pressure_left():
 
 
 def trip(ctx, heat, turns, escorts):
-    return replace(ctx, route_heat=heat, route_turns=turns, escorts=escorts)
+    tiles = ((11, 10),) if escorts else ()  # Beside the fixture city at 10,10.
+    return replace(ctx, route_heat=heat, route_turns=turns, escort_tiles=tiles)
 
 
 def test_covered_city_with_a_quiet_route_builds_the_settler():
@@ -2283,9 +2284,10 @@ def test_an_escort_and_a_cooler_route_raise_the_survival_between_the_two():
 
     w = ProductionWeights()
     base = with_cover(T11, 1, 2.5)
-    alone = settler_survival(trip(base, 30.0, 5.0, 0), w)
-    escorted = settler_survival(trip(base, 30.0, 5.0, 1), w)
-    cool = settler_survival(trip(base, 10.0, 5.0, 0), w)
+    c = city(x=10, y=10)
+    alone = settler_survival(trip(base, 30.0, 5.0, 0), w, c)
+    escorted = settler_survival(trip(base, 30.0, 5.0, 1), w, c)
+    cool = settler_survival(trip(base, 10.0, 5.0, 0), w, c)
     assert 0.6 < alone < escorted < 1.0 and alone < cool < 1.0
     assert settler_survival(base, w) == 1.0  # No reading: unchanged.
 
@@ -2320,3 +2322,43 @@ def test_the_t11_route_keeps_most_of_the_settler():
 
     ctx = trip(with_cover(T11, 1, 2.5), heat=50.6, turns=8.0, escorts=0)
     assert 0.7 < settler_survival(ctx, ProductionWeights()) < 0.85
+
+
+# ----- Codex findings on PR 455 (09ba2ee) -----
+
+
+def test_survival_reads_the_route_from_the_producing_city():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    base = replace(with_cover(T11, 1, 2.5), route_heat=0.0, route_turns=5.0)
+    # City 10,10 has a hot route; the global (first city's) route is quiet.
+    ctx = replace(base, trips={(10, 10): (60.0, 5.0)})
+    here = city(x=10, y=10)
+    elsewhere = city(x=30, y=20)
+    assert settler_survival(ctx, w, here) < 0.8
+    assert settler_survival(ctx, w, elsewhere) == pytest.approx(0.95)  # The quiet base loss.
+
+
+def test_an_escort_far_from_the_city_gives_no_protection():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    base = replace(with_cover(T11, 1, 2.5), route_heat=60.0, route_turns=5.0)
+    here = city(x=10, y=10)
+    far = replace(base, escort_tiles=((40, 10),))
+    near = replace(base, escort_tiles=((12, 10),))
+    alone = settler_survival(base, w, here)
+    assert settler_survival(far, w, here) == alone
+    assert settler_survival(near, w, here) > alone
+
+
+def test_a_covered_city_is_not_switched_off_its_settler_by_the_short_list():
+    from civ6_ai.policies.production import effective_short
+
+    w = ProductionWeights()
+    defence = SimpleNamespace(short_ids=frozenset({CID}), cover=with_cover(T11, 1, 2.5).cover)
+    assert effective_short(defence, w) == frozenset()
+    uncovered = SimpleNamespace(short_ids=frozenset({CID}), cover=with_cover(T11, 0, 9.0).cover)
+    assert effective_short(uncovered, w) == frozenset({CID})
+    assert effective_short(None, w) is None

@@ -132,6 +132,7 @@ class ProductionWeights:
     settler_heat_ref: float = 60.0
     settler_heat_cap: float = 1.5
     escort_protection: float = 0.25
+    escort_reach: int = 5  # Tiles from the city: settling's `escort_search_radius`.
     settler_risk_weight: float = 1.0  # Share of the settler's score the loss chance takes.
     gold: float = 1.0
     science: float = 1.25  # Above 1: science compounds, and a science race is lost late.
@@ -254,7 +255,13 @@ class ProductionContext:
     # heat None when unread) and the units the plan leaves free to escort a settler.
     route_heat: float | None = None
     route_turns: float = 0.0
-    escorts: int = 0
+    # Per city tile, (route heat, expected trip turns) from that city to the best site; a city
+    # missing here uses the route above. Where the units the plan leaves free stand, so only an
+    # escort within `escort_reach` of the producing city protects (settling's own search radius).
+    trips: Mapping[tuple[int, int], tuple[float | None, float]] = field(
+        default_factory=dict, compare=False
+    )
+    escort_tiles: tuple[tuple[int, int], ...] = ()
     mapped: frozenset[int] = frozenset()  # Of those, the ones the threat map judged (issue 264).
     # Issue 388: the threat map's reading (a `CityReading`) of each mapped city, so Walls
     # follow the reach-aware net threat and the damage walls save, not a count of units nearby.
@@ -688,18 +695,33 @@ def covered_cities(cover: Mapping[int, Any], w: "ProductionWeights") -> frozense
     )
 
 
-def settler_survival(ctx: ProductionContext, w: "ProductionWeights") -> float:
+def effective_short(defence: Any, w: "ProductionWeights") -> frozenset[int] | None:
+    """The cities the threat state calls short, less those the role plan covers (issue 453), so
+    switching, repair and resuming read the same coverage as the scores. None with no state."""
+    if defence is None:
+        return None
+    return defence.short_ids - covered_cities(getattr(defence, "cover", {}) or {}, w)
+
+
+def settler_survival(
+    ctx: ProductionContext, w: "ProductionWeights", city: City | None = None
+) -> float:
     """Chance a settler built now reaches a site (issue 453), modelled per trip from the archived
     trips (`settler_trips.py --loss`), not compounded per turn, which priced the T11 route of
     STD_T1_03 at 0.14 when settlers on that save arrived. The loss chance is `settler_loss_base`
     plus `settler_loss_hot` times (route threat over `settler_heat_ref`) squared, the share
     capped at `settler_heat_cap`, and cut by `escort_protection` when the plan leaves a unit free
     to go with it. 1.0 with no threat reading."""
-    if ctx.route_heat is None or ctx.route_turns <= 0:
+    heat, turns = ctx.route_heat, ctx.route_turns
+    if city is not None and (city.x, city.y) in ctx.trips:
+        heat, turns = ctx.trips[city.x, city.y]  # The trip from this city, not the first one's.
+    if heat is None or turns <= 0:
         return 1.0
-    share = min(max(ctx.route_heat, 0.0) / w.settler_heat_ref, w.settler_heat_cap)
+    share = min(max(heat, 0.0) / w.settler_heat_ref, w.settler_heat_cap)
     loss = w.settler_loss_base + w.settler_loss_hot * share * share
-    if ctx.escorts > 0:
+    if city is not None and any(
+        hex_distance(city.x, city.y, x, y) <= w.escort_reach for x, y in ctx.escort_tiles
+    ):
         loss *= 1.0 - w.escort_protection
     return 1.0 - min(max(loss, 0.0), 1.0)
 
@@ -718,7 +740,7 @@ def pressed_settler_factor(city: City, ctx: ProductionContext, w: "ProductionWei
     kept = 1.0 - w.pressed_settler_discount * share
     # The settler's own survival on the way to a site: weighted, so a hot route the escort cannot
     # cover leaves a score the defence and other builds beat, and a quiet one leaves it whole.
-    return kept * (1.0 - w.settler_risk_weight * (1.0 - settler_survival(ctx, w)))
+    return kept * (1.0 - w.settler_risk_weight * (1.0 - settler_survival(ctx, w, city)))
 
 
 def is_pressed(city: City, ctx: ProductionContext) -> bool:
@@ -2001,7 +2023,8 @@ class CityProductionPolicy:
             held_settlers=self.expansion.held_settlers,
             route_heat=self.expansion.route_heat,
             route_turns=self.expansion.route_turns,
-            escorts=int(getattr(self.defence, "escorts", 0) or 0),
+            trips=dict(self.expansion.trips),
+            escort_tiles=tuple(getattr(self.defence, "escort_tiles", ()) or ()),
             scouts_built=self.scouts_built,
             growth=growth,
         )
@@ -2031,7 +2054,7 @@ class CityProductionPolicy:
         await self._feed_starving(game, cities)
         await self._focus_at_caps(game, cities)
         marked = self.defence.threatened_ids if self.defence is not None else frozenset()
-        short = self.defence.short_ids if self.defence is not None else None
+        short = effective_short(self.defence, self.weights)  # The plan's coverage counts (453).
         self._log_pillaged(cities)
         switching = [c for c in cities if _should_switch(c, marked, short)]
         repairing = [

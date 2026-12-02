@@ -98,6 +98,8 @@ class ExpansionState:
     best_site: tuple[int, int] | None = None
     route_heat: float | None = None
     route_turns: float = 0.0
+    # The same trip from each of our city tiles, so a city's settler reads its own route.
+    trips: dict[tuple[int, int], tuple[float | None, float]] = field(default_factory=dict)
 
     def sites_ok(self, turn: int) -> bool:
         """False only when a recent survey found no safe site. Unknown counts as ok."""

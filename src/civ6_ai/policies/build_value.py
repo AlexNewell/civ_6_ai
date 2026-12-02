@@ -664,7 +664,7 @@ def decision_record(
         assigned_defence=None if cover is None else cover.assigned,
         reachable_residual=None if cover is None else cover.residual,
         settler_factor=round(pressed_settler_factor(city, ctx, weights), 3),
-        settler_survival=round(settler_survival(ctx, weights), 3),
+        settler_survival=round(settler_survival(ctx, weights, city), 3),
         route_heat=ctx.route_heat,
         holy_site_adjacency=ctx.holy_site_adjacency,
         camp_in_reach=ctx.camp_units > 0

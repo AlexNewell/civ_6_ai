@@ -294,6 +294,9 @@ class SettlingSettings:
     rival_city_default_pop: int = 5  # A rival city seen but never with its population read.
     retry_turns: int = 10  # How long a site or frontier that could not be reached is set aside.
     scout_wait_turns: int = 2  # A scout waits this long for a hostile unit on its route, then goes.
+    # A frontier tile a scout cannot walk to (water, mountain, cut off) is replaced by the nearest
+    # reachable land tile within this many tiles of it (#457: 20 of 26 refusals were water).
+    scout_approach_radius: int = 3
     automate_retry_turns: int = 3  # Before an idle scout is handed to the game's explorer again.
     map_width: int | None = STANDARD_MAP_WIDTH
 
@@ -938,6 +941,46 @@ def frontier_points(
             if point not in points:
                 points.append(point)
     return points
+
+
+def walkable_explore_targets(
+    points: Iterable[tuple[int, int]],
+    turns: dict[tuple[int, int], int] | None,
+    terrain: TerrainStore | None,
+    approach_radius: int,
+    map_width: int | None = STANDARD_MAP_WIDTH,
+) -> list[tuple[int, int]]:
+    """Explore targets a walker can reach (issue 457). `turns` is the movement service's turn field
+    from the scout's tile (water and mountains are never in it). A frontier point in the field is
+    kept; one that is not (the revealed tile beside the fog is water, a mountain or cut off) is
+    replaced by the nearest land tile of the field within `approach_radius` of it, so a coastal
+    unexplored area is approached by land. Tiles whose ground was read come before tiles the store
+    has never read (a walker's guess). With no field the points are returned unchanged."""
+    points = list(points)
+    if turns is None:
+        return points
+
+    def known(p: tuple[int, int]) -> bool:
+        return terrain is None or terrain.get(*p) is not None
+
+    out: list[tuple[int, int]] = []
+    for point in points:
+        if point in turns:
+            target = point
+        else:
+            near = [
+                (hex_distance(*point, *tile, map_width), turns[tile], tile)
+                for tile in turns
+                if hex_distance(*point, *tile, map_width) <= approach_radius
+                and (terrain is None or terrain.get(*tile) is not None)
+            ]
+            if not near:
+                continue
+            target = min(near)[2]
+        if target not in out:
+            out.append(target)
+    out.sort(key=lambda p: not known(p))  # Stable: known ground first, order otherwise kept.
+    return out
 
 
 _RANGED_REACH = 2  # How far a ranged hostile strikes beyond where it stands.
@@ -2574,6 +2617,27 @@ class SettlingPolicy:
         frontier = [p for p in reachable if impatient or not danger.near(*p, s.scout_threat_radius)]
         if look is not None and look != here and self._bad_frontiers.get(look, -1) < turn:
             frontier.append(look)  # The fog a site's loyalty depends on, itself a target.
+        movement = self._movement()
+        if movement.terrain is not None:
+            turns = movement.turn_field(here, max(1.0, scout.max_moves))
+            if look is not None and look in frontier:
+                frontier.remove(look)
+            frontier = walkable_explore_targets(
+                frontier, turns, movement.terrain, s.scout_approach_radius, s.map_width
+            )
+            if look is not None and look != here and self._bad_frontiers.get(look, -1) < turn:
+                frontier.extend(
+                    walkable_explore_targets(
+                        [look], turns, movement.terrain, s.scout_approach_radius, s.map_width
+                    )
+                )
+            frontier = list(
+                dict.fromkeys(
+                    p
+                    for p in frontier
+                    if p != here and p not in taken and self._bad_frontiers.get(p, -1) < turn
+                )
+            )
         previous = self._scout_targets.get(scout.unit_id)
 
         def toward(p: tuple[int, int]) -> int:
@@ -2604,7 +2668,9 @@ class SettlingPolicy:
                 self._scout_targets[scout.unit_id] = target
                 self._scout_waits.pop(scout.unit_id, None)
                 return
-            self._bad_frontiers[target] = turn + s.retry_turns
+            # A refusal rules the target out for the rest of this turn only; the next best is
+            # tried now (no timer). Next turn the choice is made again from what is known.
+            self._bad_frontiers[target] = turn
         self._scout_targets.pop(scout.unit_id, None)
         if blocked_by_threat and not tried:
             self._scout_waits[scout.unit_id] = self._scout_waits.get(scout.unit_id, 0) + 1

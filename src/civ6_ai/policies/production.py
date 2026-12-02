@@ -1458,9 +1458,10 @@ def apply_opening(keep: list[ProductionChoice], scores: dict[int, float], chosen
     top = max(civil, default=0.0)
     military = [o for o in keep if o.category == "UNIT" and _is_floor_unit(o)]
     if chosen.winner == "military":
+        others = max((scores[id(o)] for o in military if o.item != chosen.military), default=0.0)
         for o in military:
             if o.item == chosen.military:
-                scores[id(o)] = max(scores[id(o)], top + 0.01)
+                scores[id(o)] = max(scores[id(o)], top + 0.01, others + 0.01)
     elif military:
         high = max(scores[id(o)] for o in military)
         if high >= top > 0:

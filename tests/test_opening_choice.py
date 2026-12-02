@@ -215,3 +215,23 @@ def test_the_options_line_and_record_carry_each_value_and_the_winner():
     assert record["opening"]["winner"] == "military"
     assert set(record["opening"]["values"]) == {"military", "settler"}
     assert record["inputs"]["camp_wanted"] == 2 and record["inputs"]["archery_open"] is True
+
+
+def test_only_a_slinger_earns_the_archery_boost():
+    archer = OptionInput("UNIT_ARCHER", "UNIT", 60, 8, 10.0)
+    assert "boost" not in military_terms(archer, t6(**PRESSED), S, ProductionWeights())
+    assert "boost" in military_terms(SLINGER, t6(**PRESSED), S, ProductionWeights())
+
+
+def test_the_valued_military_winner_is_ranked_above_other_military_options():
+    from civ6_ai.policies.build_value import OpeningChoice
+    from civ6_ai.policies.production import apply_opening
+
+    keep = [
+        ProductionChoice("UNIT", "UNIT_SETTLER", 80, 11),
+        ProductionChoice("UNIT", "UNIT_SLINGER", 35, 5),
+        ProductionChoice("UNIT", "UNIT_WARRIOR", 40, 6),
+    ]
+    scores = {id(keep[0]): 9.0, id(keep[1]): 10.0, id(keep[2]): 15.0}
+    apply_opening(keep, scores, OpeningChoice({}, "military", "UNIT_SLINGER"))
+    assert scores[id(keep[1])] > scores[id(keep[2])] > scores[id(keep[0])]

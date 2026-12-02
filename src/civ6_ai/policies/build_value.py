@@ -554,10 +554,10 @@ def military_terms(
         # With walls `turns` is when the walls break, not when the city falls, so it is no deadline.
         late = turns is not None and not inputs.has_walls and float(turns) < option.turns
         terms["threat"] = 0.0 if late else risk * share * s.fall_loss_share * city_value * decay
-    stats = COMBAT_UNITS.get(option.item)
-    ranged = stats is not None and stats[4] == "RANGED"
+    # Archery's Eureka asks for a Slinger kill: an Archer's kill does not earn it.
+    slinger = canonical(option.item) == "UNIT_SLINGER"
     in_reach = inputs.camp_in_reach and inputs.camp_wanted > 0
-    if inputs.archery_open and ranged and (in_reach or inputs.hostile_seen):
+    if inputs.archery_open and slinger and (in_reach or inputs.hostile_seen):
         terms["boost"] = (
             s.boost_science * w.science * s.boost_kill_chance * keep**option.turns * decay
         )

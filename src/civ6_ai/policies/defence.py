@@ -121,6 +121,7 @@ class DefenceState:
     cover: dict[int, Any] = field(default_factory=dict)
     # Units the plan leaves free (spare, or a second defender at a city) to escort a settler.
     escort_tiles: tuple[tuple[int, int], ...] = ()
+    map_width: int | None = 74  # The military policy's configured width, set with the plan.
     # The diplomacy read the turn's assessment used, kept so a re-plan inside the turn can assess
     # the cities again from fresh units and threats (`reassess`) without another read.
     civs: tuple[Any, ...] = field(default=(), repr=False)

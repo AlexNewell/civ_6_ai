@@ -2362,3 +2362,15 @@ def test_a_covered_city_is_not_switched_off_its_settler_by_the_short_list():
     uncovered = SimpleNamespace(short_ids=frozenset({CID}), cover=with_cover(T11, 0, 9.0).cover)
     assert effective_short(uncovered, w) == frozenset({CID})
     assert effective_short(None, w) is None
+
+
+def test_escort_reach_uses_the_configured_map_width():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    base = replace(with_cover(T11, 1, 2.5), route_heat=60.0, route_turns=5.0)
+    c = city(x=0, y=10)
+    unit = ((73, 10),)
+    narrow = replace(base, escort_tiles=unit, map_width=74)  # Wraps: one tile away.
+    wide = replace(base, escort_tiles=unit, map_width=84)  # Eleven tiles away.
+    assert settler_survival(narrow, w, c) > settler_survival(wide, w, c)

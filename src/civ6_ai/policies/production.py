@@ -62,7 +62,7 @@ from civ6_ai.state import read_cities as _read_cities
 from civ6_ai.state import read_empire as _read_empire
 from civ6_ai.state import read_production as _read_production
 from civ6_ai.state import read_units as _read_units
-from civ6_ai.state.reader import hex_distance
+from civ6_ai.state.reader import STANDARD_MAP_WIDTH, hex_distance
 from civ6_ai.strategy.wonders import estimate_race
 
 log = logging.getLogger(__name__)
@@ -262,6 +262,7 @@ class ProductionContext:
         default_factory=dict, compare=False
     )
     escort_tiles: tuple[tuple[int, int], ...] = ()
+    map_width: int | None = STANDARD_MAP_WIDTH  # The game's, for escort reach across the seam.
     mapped: frozenset[int] = frozenset()  # Of those, the ones the threat map judged (issue 264).
     # Issue 388: the threat map's reading (a `CityReading`) of each mapped city, so Walls
     # follow the reach-aware net threat and the damage walls save, not a count of units nearby.
@@ -720,7 +721,8 @@ def settler_survival(
     share = min(max(heat, 0.0) / w.settler_heat_ref, w.settler_heat_cap)
     loss = w.settler_loss_base + w.settler_loss_hot * share * share
     if city is not None and any(
-        hex_distance(city.x, city.y, x, y) <= w.escort_reach for x, y in ctx.escort_tiles
+        hex_distance(city.x, city.y, x, y, ctx.map_width) <= w.escort_reach
+        for x, y in ctx.escort_tiles
     ):
         loss *= 1.0 - w.escort_protection
     return 1.0 - min(max(loss, 0.0), 1.0)
@@ -2025,6 +2027,7 @@ class CityProductionPolicy:
             route_turns=self.expansion.route_turns,
             trips=dict(self.expansion.trips),
             escort_tiles=tuple(getattr(self.defence, "escort_tiles", ()) or ()),
+            map_width=getattr(self.defence, "map_width", STANDARD_MAP_WIDTH),
             scouts_built=self.scouts_built,
             growth=growth,
         )

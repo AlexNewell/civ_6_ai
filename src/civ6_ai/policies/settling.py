@@ -1523,9 +1523,44 @@ class SettlingPolicy:
         state.safe_sites = len(sites)
         state.rejected = rejected
         state.best_site_score = max((c.site_score for c in sites), default=None)
+        state.best_site, state.route_heat, state.route_turns = self._best_trip(origin, sites, turn)
+        state.trips = self._city_trips(city_tiles, state.best_site, sites, turn)
         state.settlers_on_map = sum(
             1 for u in units if u.unit_type == SETTLER and u.unit_id not in self._founded
         )
+
+    def _best_trip(
+        self, origin: Unit, sites: list[CandidateLog], turn: int
+    ) -> tuple[tuple[int, int] | None, float | None, float]:
+        """The best site, the threat-map value on the route to it and the expected trip turns,
+        for production (issue 453). Heat is None with no threat map."""
+        if not sites:
+            return None, None, 0.0
+        best = max(sites, key=lambda c: (c.site_score, -c.x, -c.y))
+        if getattr(self.threat_map, "threat_at", None) is None:
+            return (best.x, best.y), None, float(best.turns)
+        heat, expected = self._expected_trip(origin, best, best.turns, 0, best.path_threat, turn)
+        return (best.x, best.y), heat, expected
+
+    def _city_trips(
+        self,
+        city_tiles: list[tuple[int, int]],
+        site: tuple[int, int] | None,
+        sites: list[CandidateLog],
+        turn: int,
+    ) -> dict[tuple[int, int], tuple[float | None, float]]:
+        """Heat and expected turns of the trip from each city to the best site (issue 453)."""
+        best = next((c for c in sites if (c.x, c.y) == site), None)
+        if best is None or getattr(self.threat_map, "threat_at", None) is None:
+            return {}
+        width = self.settings.map_width
+        out: dict[tuple[int, int], tuple[float | None, float]] = {}
+        for cx, cy in city_tiles:
+            stub = unit_at(cx, cy)
+            walk = self._site_turns(stub, best, hex_distance(cx, cy, best.x, best.y, width), ())
+            heat, expected = self._expected_trip(stub, best, walk, 0, best.path_threat, turn)
+            out[cx, cy] = (heat, expected)
+        return out
 
     def _choose_fog_sites(
         self, exploration: Exploration, city_tiles, settler_tiles: Iterable = ()

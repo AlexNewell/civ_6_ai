@@ -115,6 +115,13 @@ class DefenceState:
     # The strongest barbarian land unit near our cities this turn: (melee, ranged) strength, set
     # by the military policy. Production's army floor picks units by their match against it.
     hostile: tuple[float, float] = (0.0, 0.0)
+    # Issue 453: the role plan's defence per city id (`role_allocator.CityCover`), set by the
+    # military policy, which runs before production. Empty with no plan: production then reads a
+    # pressed city as before.
+    cover: dict[int, Any] = field(default_factory=dict)
+    # Units the plan leaves free (spare, or a second defender at a city) to escort a settler.
+    escort_tiles: tuple[tuple[int, int], ...] = ()
+    map_width: int | None = 74  # The military policy's configured width, set with the plan.
     # The diplomacy read the turn's assessment used, kept so a re-plan inside the turn can assess
     # the cities again from fresh units and threats (`reassess`) without another read.
     civs: tuple[Any, ...] = field(default=(), repr=False)
@@ -132,6 +139,8 @@ class DefenceState:
         self.notes = {}
         self.wary = wary
         self.hostile = (0.0, 0.0)
+        self.escort_tiles = ()
+        self.cover = {}  # Set again by the military policy's plan.
         self.camp_plan = None  # Made again by the military policy, which runs after this.
 
     @property

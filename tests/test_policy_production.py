@@ -2162,3 +2162,215 @@ def test_issue_416_camp_demand_is_dropped_while_the_camp_does_not_block_expansio
     kept = ProductionWeights(camp_demand_when_open=True)
     assert camp_demand_gate(open_ctx, kept).camp_units == 3
     assert camp_demand_gate(replace(open_ctx, camp_units=0), w).camp_units == 0
+
+
+# ----- issue 453: a pressed city builds its settler when the role plan covers its defence -----
+
+# STD_T1_03, T11 (PR 452): the capital pressed with two hostiles near, garrisoned, a site known.
+CID = 65536
+T11 = ProductionContext(
+    turn=11,
+    num_cities=1,
+    recon=1,
+    army=2,
+    sites_ok=True,
+    threatened=frozenset({CID}),
+    short=frozenset({CID}),
+    mapped=frozenset({CID}),
+    near={CID: 2},
+    reach_aware=True,
+)
+
+
+def with_cover(ctx, assigned, residual):
+    from civ6_ai.policies.production import covered_cities
+    from civ6_ai.role_allocator import CityCover
+
+    c = replace(ctx, cover={CID: CityCover(assigned, residual, 10.0, 2.0)})
+    return replace(c, covered=covered_cities(c.cover, ProductionWeights()))
+
+
+def t11_city():
+    return city(threats=[threat(), threat(x=13)], population=3, buildings=["PALACE"])
+
+
+def test_a_pressed_city_with_an_assigned_defender_and_modest_threat_builds_the_settler():
+    ctx = with_cover(T11, assigned=1, residual=2.5)
+    c = t11_city()
+    menu = [o for o in MENU if o.item != "BUILDING_WALLS"]  # Not offered this early.
+    assert best(c, menu, ctx) == "UNIT_SETTLER"
+    # Discounted a little by the threat left over, not zeroed.
+    full = score(
+        MENU[1],
+        c,
+        replace(ctx, cover={}, covered=frozenset(), short=frozenset()),
+        ProductionWeights(),
+    )
+    got = score(MENU[1], c, ctx, ProductionWeights())
+    assert 0 < got < full
+
+
+def test_a_short_city_defers_the_settler():
+    # No defender available: the plan left the city without one.
+    none = with_cover(T11, assigned=0, residual=9.0)
+    assert score(MENU[1], t11_city(), none, ProductionWeights()) == 0.0
+    # A defender assigned but a large threat left over: still short.
+    big = with_cover(T11, assigned=1, residual=20.0)
+    assert score(MENU[1], t11_city(), big, ProductionWeights()) == 0.0
+
+
+def test_without_a_plan_a_pressed_city_defers_the_settler_as_before():
+    assert score(MENU[1], t11_city(), T11, ProductionWeights()) == 0.0
+
+
+def test_a_covered_city_is_not_pressed_so_the_defender_demand_does_not_double_count():
+    from civ6_ai.policies.production import is_pressed
+
+    c = t11_city()
+    assert is_pressed(c, T11)
+    assert not is_pressed(c, with_cover(T11, 1, 2.5))
+    assert is_pressed(c, with_cover(T11, 0, 9.0))
+
+
+def test_city_cover_counts_assigned_defenders_and_the_pressure_left():
+    from civ6_ai.role_allocator import (
+        AllocatorSettings,
+        AllocState,
+        Assignment,
+        CityIn,
+        Plan,
+        city_cover,
+    )
+
+    city_in = CityIn(CID, 10, 10, net=10.0, hostile_turns=2.0)
+    state = AllocState(11, (), (city_in,))
+    key = f"city:{CID}"
+    plan = Plan(11, (Assignment(7, "defend", key, 1.0, "", 0.0, False),))
+    got = city_cover(state, plan, AllocatorSettings())[CID]
+    empty = city_cover(state, Plan(11, ()), AllocatorSettings())[CID]
+    assert got.assigned == 1 and empty.assigned == 0
+    assert got.residual == empty.residual > 0  # Pressure after the first defender, no floor.
+
+
+# ----- issue 453: the settler's own survival on the way to a site -----
+
+
+def trip(ctx, heat, turns, escorts):
+    tiles = ((11, 10),) if escorts else ()  # Beside the fixture city at 10,10.
+    return replace(ctx, route_heat=heat, route_turns=turns, escort_tiles=tiles)
+
+
+def test_covered_city_with_a_quiet_route_builds_the_settler():
+    ctx = trip(with_cover(T11, 1, 2.5), heat=0.0, turns=5.0, escorts=0)
+    menu = [o for o in MENU if o.item != "BUILDING_WALLS"]
+    assert best(t11_city(), menu, ctx) == "UNIT_SETTLER"
+
+
+def test_covered_city_with_a_route_the_escort_cannot_protect_defers_the_settler():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    hot = trip(with_cover(T11, 1, 2.5), heat=90.0, turns=8.0, escorts=1)
+    assert settler_survival(hot, w) < 0.6
+    # Raise the risk weight: the fitted loss rate alone leaves a hot route a defer only when the
+    # city's other builds are worth more; the weight is the owner's lever.
+    heavy = replace(w, settler_risk_weight=3.0)
+    menu = [o for o in MENU if o.item != "BUILDING_WALLS"]
+    assert best(t11_city(), menu, hot, heavy) != "UNIT_SETTLER"
+
+
+def test_an_escort_and_a_cooler_route_raise_the_survival_between_the_two():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    base = with_cover(T11, 1, 2.5)
+    c = city(x=10, y=10)
+    alone = settler_survival(trip(base, 30.0, 5.0, 0), w, c)
+    escorted = settler_survival(trip(base, 30.0, 5.0, 1), w, c)
+    cool = settler_survival(trip(base, 10.0, 5.0, 0), w, c)
+    assert 0.6 < alone < escorted < 1.0 and alone < cool < 1.0
+    assert settler_survival(base, w) == 1.0  # No reading: unchanged.
+
+
+def test_an_uncovered_city_still_defers_with_a_quiet_route():
+    ctx = trip(with_cover(T11, 0, 9.0), heat=0.0, turns=5.0, escorts=3)
+    assert score(MENU[1], t11_city(), ctx, ProductionWeights()) == 0.0
+
+
+def test_a_defender_that_cannot_arrive_before_the_hostiles_covers_nothing_yet():
+    from civ6_ai.role_allocator import (
+        AllocatorSettings,
+        AllocState,
+        Assignment,
+        CityIn,
+        Plan,
+        city_cover,
+    )
+
+    key = f"city:{CID}"
+    city_in = CityIn(CID, 10, 10, net=10.0, hostile_turns=1.0)
+    plan = Plan(11, (Assignment(7, "defend", key, 1.0, "", 0.0, False),))
+    far = AllocState(11, (), (city_in,), walk={(7, key): 5.0})
+    near = AllocState(11, (), (city_in,), walk={(7, key): 1.0})
+    assert city_cover(far, plan, AllocatorSettings())[CID].assigned == 0
+    assert city_cover(near, plan, AllocatorSettings())[CID].assigned == 1
+
+
+def test_the_t11_route_keeps_most_of_the_settler():
+    # STD_T1_03 T11: route threat 50.6, trip about 8 turns. Archived trips lost 33% at 50+.
+    from civ6_ai.policies.production import settler_survival
+
+    ctx = trip(with_cover(T11, 1, 2.5), heat=50.6, turns=8.0, escorts=0)
+    assert 0.7 < settler_survival(ctx, ProductionWeights()) < 0.85
+
+
+# ----- Codex findings on PR 455 (09ba2ee) -----
+
+
+def test_survival_reads_the_route_from_the_producing_city():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    base = replace(with_cover(T11, 1, 2.5), route_heat=0.0, route_turns=5.0)
+    # City 10,10 has a hot route; the global (first city's) route is quiet.
+    ctx = replace(base, trips={(10, 10): (60.0, 5.0)})
+    here = city(x=10, y=10)
+    elsewhere = city(x=30, y=20)
+    assert settler_survival(ctx, w, here) < 0.8
+    assert settler_survival(ctx, w, elsewhere) == pytest.approx(0.95)  # The quiet base loss.
+
+
+def test_an_escort_far_from_the_city_gives_no_protection():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    base = replace(with_cover(T11, 1, 2.5), route_heat=60.0, route_turns=5.0)
+    here = city(x=10, y=10)
+    far = replace(base, escort_tiles=((40, 10),))
+    near = replace(base, escort_tiles=((12, 10),))
+    alone = settler_survival(base, w, here)
+    assert settler_survival(far, w, here) == alone
+    assert settler_survival(near, w, here) > alone
+
+
+def test_a_covered_city_is_not_switched_off_its_settler_by_the_short_list():
+    from civ6_ai.policies.production import effective_short
+
+    w = ProductionWeights()
+    defence = SimpleNamespace(short_ids=frozenset({CID}), cover=with_cover(T11, 1, 2.5).cover)
+    assert effective_short(defence, w) == frozenset()
+    uncovered = SimpleNamespace(short_ids=frozenset({CID}), cover=with_cover(T11, 0, 9.0).cover)
+    assert effective_short(uncovered, w) == frozenset({CID})
+    assert effective_short(None, w) is None
+
+
+def test_escort_reach_uses_the_configured_map_width():
+    from civ6_ai.policies.production import settler_survival
+
+    w = ProductionWeights()
+    base = replace(with_cover(T11, 1, 2.5), route_heat=60.0, route_turns=5.0)
+    c = city(x=0, y=10)
+    unit = ((73, 10),)
+    narrow = replace(base, escort_tiles=unit, map_width=74)  # Wraps: one tile away.
+    wide = replace(base, escort_tiles=unit, map_width=84)  # Eleven tiles away.
+    assert settler_survival(narrow, w, c) > settler_survival(wide, w, c)

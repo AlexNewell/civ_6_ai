@@ -173,6 +173,16 @@ class ProductionWeights:
     # for A/B; `camp_demand_when_open` still restores demand whenever a force is short.
     opening_choice: bool = True
     opening_turns: int = 50
+    # Issue 461: the same valued choice in a city under threat. Live (PR 463, STD_T1_03, T8-T32)
+    # more exploring met more barbarians (36 to 53 unit-turns near our cities), the capital read
+    # as threatened for about 20 turns, and the hand-set military scores (Warrior and Slinger 12
+    # to 23, Spearman 17.6) won every turn over a settler worth about 6: no settler by T40, against
+    # T26 on main. Here a defender is valued by the threat it meets, net of the defence the role
+    # plan assigned (`build_value.threat_term`), so it competes with the settler and the Builder;
+    # a city the plan leaves short still gets a large defender value. False restores the hand-set
+    # scores in a threatened city (the opening is then valued only where nothing threatens), for
+    # A/B.
+    threat_choice: bool = True
     # Turns a one-city empire holds back builders to put the first settler first. 0 turns it off.
     builder_hold_turns: int = _FIRST_SETTLER_TURNS
     # Issue 299: score of a Monument in a city with no culture building and no threat, in place of
@@ -1411,15 +1421,14 @@ def _settler_before_camp(
 
 
 def opening_active(city: City, ctx: ProductionContext, w: ProductionWeights) -> bool:
-    """The opening is valued only in a garrisoned city with no threat on it (issue 459): a city
-    under threat or without a first defender keeps the defence rules."""
-    return (
-        w.opening_choice
-        and ctx.turn <= w.opening_turns
-        and city.garrison_unit is not None
-        and not under_threat(city, ctx)
-        and not is_pressed(city, ctx)
-    )
+    """The opening is valued in a garrisoned city with no threat on it (issue 459), and, with
+    `threat_choice` (issue 461), in a city under threat too, whose defender is valued by the
+    threat it meets. A quiet city without a first defender keeps the defence rules."""
+    if not (w.opening_choice and ctx.turn <= w.opening_turns):
+        return False
+    if under_threat(city, ctx) or is_pressed(city, ctx):
+        return w.threat_choice
+    return city.garrison_unit is not None
 
 
 def opening_decision(
@@ -1575,7 +1584,12 @@ def _opening_note(
     if chosen is None:
         return ""
     shown = ", ".join(f"{k} {v:.1f}" for k, v in chosen.values.items())
-    return f" | opening values: {shown}; winner {chosen.winner or 'none (policy order)'}"
+    each = ", ".join(f"{k[5:].lower()} {v:.1f}" for k, v in chosen.options.items())
+    where = "threatened city" if chosen.threatened else "opening"
+    return (
+        f" | {where} values: {shown} (each: {each}); "
+        f"winner {chosen.winner or 'none (policy order)'}"
+    )
 
 
 def _camp_demand_note(
@@ -1912,8 +1926,14 @@ async def choose_for_city(
         races = (
             weights.wonder_races and option.category == "BUILDING" and option.item not in WONDERS
         )
+        # Issue 461 (PR 460's review): a refused combat unit may have been the opening's winner, so
+        # the rest are valued again and must beat the civilian on their own.
+        valued_unit = weights.opening_choice and _is_floor_unit(option)
         if option.is_repair or not (
-            option.category == "DISTRICT" or canonical(option.item) == "UNIT_BUILDER" or races
+            option.category == "DISTRICT"
+            or canonical(option.item) == "UNIT_BUILDER"
+            or races
+            or valued_unit
         ):
             return rest
         nonlocal context
@@ -2001,7 +2021,12 @@ async def choose_for_city(
             return option
         log.info("%s can't build %s: %s", city.name, option.item, result[:120])
         refusal = is_refusal(result)
-        if weights.wonder_races:  # Off: a refusal leaves the ranking as it was (issue 328).
+        # Off: a refusal leaves the ranking as it was (issue 328), except for an opening
+        # candidate (issue 461): the next best must beat the civilian on its own value.
+        opening_candidate = weights.opening_choice and (
+            _is_floor_unit(option) or canonical(option.item) == "UNIT_BUILDER"
+        )
+        if weights.wonder_races or opening_candidate:
             ranked = skip(option, ranked)  # A refused alternative must not veto a wonder.
         wait, reason = 0, ""
         if refusal:

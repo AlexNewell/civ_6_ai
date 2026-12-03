@@ -1,0 +1,980 @@
+[
+ {
+  "v": 1,
+  "turn": 11,
+  "city": "Constantinople",
+  "city_id": 65536,
+  "defence_only": false,
+  "inputs": {
+   "turn": 11,
+   "last_turn": 330,
+   "pop": 2,
+   "housing": 6.0,
+   "food_surplus": 3.0,
+   "yields": [
+    7.0,
+    5.0,
+    5.0,
+    3.0,
+    1.6,
+    0.0
+   ],
+   "has_walls": false,
+   "garrisoned": false,
+   "unimproved": 0,
+   "num_cities": 1,
+   "builders": 0,
+   "settlers": 0,
+   "recon": 1,
+   "scouts_built": 1,
+   "army": 2,
+   "traders": 0,
+   "trade_capacity": 0,
+   "trade_safe": true,
+   "sites_ok": true,
+   "held_settlers": 0,
+   "idle_builders": 0,
+   "spare_jobs": null,
+   "settler_cap": 2,
+   "hostiles_near": 2,
+   "under_threat": true,
+   "pressed": false,
+   "assigned_defence": 2,
+   "reachable_residual": 4.63,
+   "settler_factor": 0.637,
+   "settler_survival": 0.829,
+   "route_heat": 50.6,
+   "holy_site_adjacency": 0,
+   "camp_in_reach": true,
+   "camp_wanted": 3,
+   "camp_blocks": false,
+   "camp_wants": "melee",
+   "archery_open": true,
+   "hostile_seen": true,
+   "growth": {
+    "stance": "grow",
+    "housing_gap": 0,
+    "food_gap": 0,
+    "gap": 4
+   },
+   "reading": {
+    "threat": 43.75,
+    "fog": 0.0,
+    "cover": 45.73,
+    "damage": 100.34,
+    "net": 80.34,
+    "turns": 2.5
+   }
+  },
+  "options": [
+   [
+    "UNIT_WARRIOR",
+    "UNIT",
+    40,
+    5,
+    12.0,
+    0
+   ],
+   [
+    "UNIT_SLINGER",
+    "UNIT",
+    35,
+    5,
+    11.567,
+    0
+   ],
+   [
+    "UNIT_SETTLER",
+    "UNIT",
+    80,
+    11,
+    5.755,
+    0
+   ],
+   [
+    "BUILDING_MONUMENT",
+    "BUILDING",
+    60,
+    8,
+    1.429,
+    0
+   ],
+   [
+    "UNIT_BUILDER",
+    "UNIT",
+    50,
+    7,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SCOUT",
+    "UNIT",
+    30,
+    4,
+    0.0,
+    0
+   ]
+  ]
+ },
+ {
+  "v": 1,
+  "turn": 16,
+  "city": "Constantinople",
+  "city_id": 65536,
+  "defence_only": false,
+  "inputs": {
+   "turn": 16,
+   "last_turn": 330,
+   "pop": 3,
+   "housing": 6.0,
+   "food_surplus": 3.0,
+   "yields": [
+    9.0,
+    6.0,
+    5.0,
+    3.5,
+    1.9,
+    0.0
+   ],
+   "has_walls": false,
+   "garrisoned": false,
+   "unimproved": 0,
+   "num_cities": 1,
+   "builders": 0,
+   "settlers": 0,
+   "recon": 1,
+   "scouts_built": 1,
+   "army": 3,
+   "traders": 0,
+   "trade_capacity": 0,
+   "trade_safe": true,
+   "sites_ok": true,
+   "held_settlers": 0,
+   "idle_builders": 0,
+   "spare_jobs": null,
+   "settler_cap": 2,
+   "hostiles_near": 1,
+   "under_threat": true,
+   "pressed": false,
+   "assigned_defence": 3,
+   "reachable_residual": 2.679,
+   "settler_factor": 0.681,
+   "settler_survival": 0.787,
+   "route_heat": 58.1,
+   "holy_site_adjacency": 0,
+   "camp_in_reach": true,
+   "camp_wanted": 3,
+   "camp_blocks": false,
+   "camp_wants": "melee",
+   "archery_open": false,
+   "hostile_seen": true,
+   "growth": {
+    "stance": "grow",
+    "housing_gap": 0,
+    "food_gap": 0,
+    "gap": 3
+   },
+   "reading": {
+    "threat": 38.12,
+    "fog": 0.0,
+    "cover": 72.24,
+    "damage": 86.97,
+    "net": 66.97,
+    "turns": 3.0
+   }
+  },
+  "options": [
+   [
+    "UNIT_WARRIOR",
+    "UNIT",
+    40,
+    4,
+    12.857,
+    0
+   ],
+   [
+    "UNIT_SLINGER",
+    "UNIT",
+    35,
+    4,
+    12.393,
+    0
+   ],
+   [
+    "UNIT_SETTLER",
+    "UNIT",
+    80,
+    9,
+    6.578,
+    0
+   ],
+   [
+    "BUILDING_MONUMENT",
+    "BUILDING",
+    60,
+    7,
+    1.481,
+    0
+   ],
+   [
+    "BUILDING_GRANARY",
+    "BUILDING",
+    65,
+    7,
+    1.185,
+    0
+   ],
+   [
+    "BUILDING_GREAT_BATH",
+    "BUILDING",
+    180,
+    20,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_BUILDER",
+    "UNIT",
+    50,
+    5,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SCOUT",
+    "UNIT",
+    30,
+    3,
+    0.0,
+    0
+   ]
+  ]
+ },
+ {
+  "v": 1,
+  "turn": 20,
+  "city": "Constantinople",
+  "city_id": 65536,
+  "defence_only": false,
+  "inputs": {
+   "turn": 20,
+   "last_turn": 330,
+   "pop": 4,
+   "housing": 6.0,
+   "food_surplus": 4.0,
+   "yields": [
+    12.0,
+    7.0,
+    5.0,
+    4.0,
+    2.2,
+    0.0
+   ],
+   "has_walls": false,
+   "garrisoned": false,
+   "unimproved": 0,
+   "num_cities": 1,
+   "builders": 0,
+   "settlers": 0,
+   "recon": 1,
+   "scouts_built": 1,
+   "army": 3,
+   "traders": 0,
+   "trade_capacity": 0,
+   "trade_safe": true,
+   "sites_ok": true,
+   "held_settlers": 0,
+   "idle_builders": 0,
+   "spare_jobs": null,
+   "settler_cap": 2,
+   "hostiles_near": 2,
+   "under_threat": true,
+   "pressed": false,
+   "assigned_defence": 3,
+   "reachable_residual": 3.75,
+   "settler_factor": 0.597,
+   "settler_survival": 0.734,
+   "route_heat": 66.2,
+   "holy_site_adjacency": 0,
+   "camp_in_reach": true,
+   "camp_wanted": 2,
+   "camp_blocks": false,
+   "camp_wants": "melee",
+   "archery_open": false,
+   "hostile_seen": true,
+   "growth": {
+    "stance": "grow",
+    "housing_gap": 4,
+    "food_gap": 0,
+    "gap": 2
+   },
+   "reading": {
+    "threat": 51.25,
+    "fog": 0.0,
+    "cover": 62.53,
+    "damage": 55.25,
+    "net": 35.25,
+    "turns": 5.7
+   }
+  },
+  "options": [
+   [
+    "UNIT_WARRIOR",
+    "UNIT",
+    40,
+    4,
+    12.857,
+    0
+   ],
+   [
+    "UNIT_SLINGER",
+    "UNIT",
+    35,
+    4,
+    12.393,
+    0
+   ],
+   [
+    "UNIT_SETTLER",
+    "UNIT",
+    80,
+    8,
+    5.966,
+    0
+   ],
+   [
+    "BUILDING_MONUMENT",
+    "BUILDING",
+    60,
+    6,
+    1.538,
+    0
+   ],
+   [
+    "BUILDING_GRANARY",
+    "BUILDING",
+    65,
+    6,
+    1.231,
+    0
+   ],
+   [
+    "BUILDING_GREAT_BATH",
+    "BUILDING",
+    180,
+    17,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_BUILDER",
+    "UNIT",
+    50,
+    5,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SCOUT",
+    "UNIT",
+    30,
+    3,
+    0.0,
+    0
+   ]
+  ]
+ },
+ {
+  "v": 1,
+  "turn": 24,
+  "city": "Constantinople",
+  "city_id": 65536,
+  "defence_only": false,
+  "inputs": {
+   "turn": 24,
+   "last_turn": 330,
+   "pop": 4,
+   "housing": 6.0,
+   "food_surplus": 4.0,
+   "yields": [
+    12.0,
+    7.0,
+    5.0,
+    4.0,
+    2.2,
+    0.0
+   ],
+   "has_walls": false,
+   "garrisoned": true,
+   "unimproved": 0,
+   "num_cities": 1,
+   "builders": 0,
+   "settlers": 0,
+   "recon": 1,
+   "scouts_built": 1,
+   "army": 4,
+   "traders": 0,
+   "trade_capacity": 0,
+   "trade_safe": true,
+   "sites_ok": true,
+   "held_settlers": 0,
+   "idle_builders": 0,
+   "spare_jobs": null,
+   "settler_cap": 2,
+   "hostiles_near": 3,
+   "under_threat": true,
+   "pressed": false,
+   "assigned_defence": 2,
+   "reachable_residual": 4.339,
+   "settler_factor": 0.542,
+   "settler_survival": 0.692,
+   "route_heat": 72.1,
+   "holy_site_adjacency": 0,
+   "camp_in_reach": true,
+   "camp_wanted": 2,
+   "camp_blocks": false,
+   "camp_wants": "ranged",
+   "archery_open": false,
+   "hostile_seen": true,
+   "growth": {
+    "stance": "grow",
+    "housing_gap": 4,
+    "food_gap": 0,
+    "gap": 2
+   },
+   "reading": {
+    "threat": 62.71,
+    "fog": 0.0,
+    "cover": 84.28,
+    "damage": 82.33,
+    "net": 62.33,
+    "turns": 3.2
+   }
+  },
+  "options": [
+   [
+    "UNIT_SLINGER",
+    "UNIT",
+    35,
+    3,
+    23.846,
+    0
+   ],
+   [
+    "UNIT_SETTLER",
+    "UNIT",
+    80,
+    8,
+    5.417,
+    0
+   ],
+   [
+    "BUILDING_MONUMENT",
+    "BUILDING",
+    60,
+    6,
+    1.538,
+    0
+   ],
+   [
+    "BUILDING_GRANARY",
+    "BUILDING",
+    65,
+    6,
+    1.231,
+    0
+   ],
+   [
+    "BUILDING_GREAT_BATH",
+    "BUILDING",
+    180,
+    17,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_BUILDER",
+    "UNIT",
+    50,
+    5,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SCOUT",
+    "UNIT",
+    30,
+    3,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_WARRIOR",
+    "UNIT",
+    40,
+    4,
+    0.0,
+    0
+   ]
+  ]
+ },
+ {
+  "v": 1,
+  "turn": 27,
+  "city": "Constantinople",
+  "city_id": 65536,
+  "defence_only": false,
+  "inputs": {
+   "turn": 27,
+   "last_turn": 330,
+   "pop": 5,
+   "housing": 6.0,
+   "food_surplus": 4.0,
+   "yields": [
+    14.0,
+    7.2,
+    4.5,
+    4.1,
+    2.3,
+    0.0
+   ],
+   "has_walls": false,
+   "garrisoned": false,
+   "unimproved": 0,
+   "num_cities": 1,
+   "builders": 0,
+   "settlers": 0,
+   "recon": 1,
+   "scouts_built": 1,
+   "army": 5,
+   "traders": 0,
+   "trade_capacity": 0,
+   "trade_safe": true,
+   "sites_ok": true,
+   "held_settlers": 0,
+   "idle_builders": 0,
+   "spare_jobs": null,
+   "settler_cap": 3,
+   "hostiles_near": 1,
+   "under_threat": true,
+   "pressed": false,
+   "assigned_defence": 3,
+   "reachable_residual": 2.679,
+   "settler_factor": 0.668,
+   "settler_survival": 0.772,
+   "route_heat": 60.5,
+   "holy_site_adjacency": 0,
+   "camp_in_reach": true,
+   "camp_wanted": 2,
+   "camp_blocks": false,
+   "camp_wants": "any",
+   "archery_open": false,
+   "hostile_seen": true,
+   "growth": {
+    "stance": "grow",
+    "housing_gap": 5,
+    "food_gap": 0,
+    "gap": 1
+   },
+   "reading": {
+    "threat": 42.83,
+    "fog": 0.0,
+    "cover": 103.93,
+    "damage": 54.87,
+    "net": 34.87,
+    "turns": 5.7
+   }
+  },
+  "options": [
+   [
+    "UNIT_SLINGER",
+    "UNIT",
+    35,
+    4,
+    12.393,
+    0
+   ],
+   [
+    "UNIT_SPEARMAN",
+    "UNIT",
+    65,
+    6,
+    11.562,
+    0
+   ],
+   [
+    "UNIT_SETTLER",
+    "UNIT",
+    80,
+    8,
+    6.685,
+    0
+   ],
+   [
+    "BUILDING_MONUMENT",
+    "BUILDING",
+    60,
+    6,
+    1.538,
+    0
+   ],
+   [
+    "BUILDING_GRANARY",
+    "BUILDING",
+    65,
+    6,
+    1.231,
+    0
+   ],
+   [
+    "BUILDING_GREAT_BATH",
+    "BUILDING",
+    180,
+    17,
+    0.0,
+    0
+   ],
+   [
+    "DISTRICT_ENCAMPMENT",
+    "DISTRICT",
+    54,
+    8,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_BUILDER",
+    "UNIT",
+    50,
+    5,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SCOUT",
+    "UNIT",
+    30,
+    3,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_WARRIOR",
+    "UNIT",
+    40,
+    4,
+    null,
+    0
+   ]
+  ]
+ },
+ {
+  "v": 1,
+  "turn": 31,
+  "city": "Constantinople",
+  "city_id": 65536,
+  "defence_only": false,
+  "inputs": {
+   "turn": 31,
+   "last_turn": 330,
+   "pop": 5,
+   "housing": 6.0,
+   "food_surplus": 4.0,
+   "yields": [
+    14.0,
+    8.1,
+    4.5,
+    4.1,
+    2.3,
+    0.0
+   ],
+   "has_walls": false,
+   "garrisoned": true,
+   "unimproved": 0,
+   "num_cities": 1,
+   "builders": 1,
+   "settlers": 0,
+   "recon": 1,
+   "scouts_built": 1,
+   "army": 6,
+   "traders": 0,
+   "trade_capacity": 0,
+   "trade_safe": true,
+   "sites_ok": true,
+   "held_settlers": 0,
+   "idle_builders": 0,
+   "spare_jobs": 4,
+   "settler_cap": 3,
+   "hostiles_near": 3,
+   "under_threat": true,
+   "pressed": false,
+   "assigned_defence": 3,
+   "reachable_residual": 2.679,
+   "settler_factor": 0.468,
+   "settler_survival": 0.541,
+   "route_heat": 97.5,
+   "holy_site_adjacency": 0,
+   "camp_in_reach": true,
+   "camp_wanted": 3,
+   "camp_blocks": false,
+   "camp_wants": "melee",
+   "archery_open": false,
+   "hostile_seen": true,
+   "growth": {
+    "stance": "grow",
+    "housing_gap": 5,
+    "food_gap": 0,
+    "gap": 1
+   },
+   "reading": {
+    "threat": 65.62,
+    "fog": 0.0,
+    "cover": 78.6,
+    "damage": 100.97,
+    "net": 80.97,
+    "turns": 2.5
+   }
+  },
+  "options": [
+   [
+    "UNIT_SPEARMAN",
+    "UNIT",
+    65,
+    5,
+    17.59,
+    0
+   ],
+   [
+    "UNIT_SETTLER",
+    "UNIT",
+    80,
+    6,
+    6.843,
+    0
+   ],
+   [
+    "BUILDING_MONUMENT",
+    "BUILDING",
+    60,
+    4,
+    1.667,
+    0
+   ],
+   [
+    "BUILDING_GRANARY",
+    "BUILDING",
+    65,
+    5,
+    1.28,
+    0
+   ],
+   [
+    "BUILDING_GREAT_BATH",
+    "BUILDING",
+    180,
+    14,
+    0.0,
+    0
+   ],
+   [
+    "DISTRICT_ENCAMPMENT",
+    "DISTRICT",
+    54,
+    6,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_BUILDER",
+    "UNIT",
+    50,
+    4,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SCOUT",
+    "UNIT",
+    30,
+    2,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SLINGER",
+    "UNIT",
+    35,
+    2,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_WARRIOR",
+    "UNIT",
+    40,
+    3,
+    null,
+    0
+   ]
+  ]
+ },
+ {
+  "v": 1,
+  "turn": 36,
+  "city": "Constantinople",
+  "city_id": 65536,
+  "defence_only": false,
+  "inputs": {
+   "turn": 36,
+   "last_turn": 330,
+   "pop": 5,
+   "housing": 6.0,
+   "food_surplus": 4.0,
+   "yields": [
+    14.0,
+    8.1,
+    4.5,
+    4.1,
+    2.3,
+    0.0
+   ],
+   "has_walls": false,
+   "garrisoned": true,
+   "unimproved": 0,
+   "num_cities": 1,
+   "builders": 1,
+   "settlers": 0,
+   "recon": 1,
+   "scouts_built": 1,
+   "army": 6,
+   "traders": 0,
+   "trade_capacity": 1,
+   "trade_safe": true,
+   "sites_ok": true,
+   "held_settlers": 0,
+   "idle_builders": 0,
+   "spare_jobs": 4,
+   "settler_cap": 3,
+   "hostiles_near": 2,
+   "under_threat": true,
+   "pressed": false,
+   "assigned_defence": 3,
+   "reachable_residual": 1.74,
+   "settler_factor": 0.771,
+   "settler_survival": 0.845,
+   "route_heat": 47.5,
+   "holy_site_adjacency": 0,
+   "camp_in_reach": true,
+   "camp_wanted": 3,
+   "camp_blocks": false,
+   "camp_wants": "any",
+   "archery_open": false,
+   "hostile_seen": true,
+   "growth": {
+    "stance": "grow",
+    "housing_gap": 5,
+    "food_gap": 0,
+    "gap": 1
+   },
+   "reading": {
+    "threat": 47.5,
+    "fog": 0.0,
+    "cover": 100.15,
+    "damage": 43.55,
+    "net": 23.55,
+    "turns": 8.5
+   }
+  },
+  "options": [
+   [
+    "UNIT_ARCHER",
+    "UNIT",
+    60,
+    5,
+    13.041,
+    0
+   ],
+   [
+    "UNIT_SETTLER",
+    "UNIT",
+    80,
+    6,
+    11.275,
+    0
+   ],
+   [
+    "UNIT_TRADER",
+    "UNIT",
+    40,
+    4,
+    6.667,
+    0
+   ],
+   [
+    "BUILDING_MONUMENT",
+    "BUILDING",
+    60,
+    5,
+    1.6,
+    0
+   ],
+   [
+    "BUILDING_GRANARY",
+    "BUILDING",
+    65,
+    5,
+    1.28,
+    0
+   ],
+   [
+    "BUILDING_GREAT_BATH",
+    "BUILDING",
+    180,
+    15,
+    0.0,
+    0
+   ],
+   [
+    "DISTRICT_ENCAMPMENT",
+    "DISTRICT",
+    54,
+    7,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_BUILDER",
+    "UNIT",
+    50,
+    4,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SCOUT",
+    "UNIT",
+    30,
+    2,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_SPEARMAN",
+    "UNIT",
+    65,
+    5,
+    0.0,
+    0
+   ],
+   [
+    "UNIT_WARRIOR",
+    "UNIT",
+    40,
+    3,
+    null,
+    0
+   ]
+  ]
+ }
+]

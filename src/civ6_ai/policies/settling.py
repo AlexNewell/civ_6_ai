@@ -210,6 +210,10 @@ class SettlingSettings:
     # a hurt Warrior 4 tiles off was named while the real escort was 3 away). Weighted, not a
     # filter: with nothing reachable the nearest is still taken.
     escort_unreachable_cost: float = 4.0
+    # The escort a trip already has is preferred over a nearer unit by this many tiles of
+    # distance (issue 469): v1 reserved it outright, which kept an escort that could no longer
+    # help (STD_T1_04). A cost, so a unit much nearer and able to reach the settler still wins.
+    escort_kept_bonus: float = 3.0
     escort_search_radius: int = 5
     scout_threat_radius: int = 2
     # Issue 288: a hostile unit seen near a site and now out of sight has not gone, it is in the
@@ -847,6 +851,8 @@ def find_escort(
     lone_ok: Collection[tuple[int, int]] = (),
     reach: Callable[[Unit], bool] | None = None,
     unreachable_cost: float = 0.0,
+    preferred: int | None = None,
+    preferred_bonus: float = 0.0,
 ) -> Unit | None:
     """The nearest combat unit that can leave to escort `settler`, or None.
 
@@ -856,7 +862,13 @@ def find_escort(
     `unreachable_cost` tiles further away (issue 469), so a nearer unit that can reach wins.
     """
     city_tiles = set(city_tiles)
-    combat = [u for u in units if _land_military(u) and u.can_move and u.unit_id not in claimed]
+    combat = [
+        u
+        for u in units
+        if _land_military(u)
+        and (u.can_move or u.unit_id == preferred)  # The kept escort may have moved already.
+        and u.unit_id not in claimed
+    ]
     garrisons: dict[tuple[int, int], int] = {}
     for u in combat:
         garrisons[u.x, u.y] = garrisons.get((u.x, u.y), 0) + 1
@@ -876,7 +888,8 @@ def find_escort(
 
     def cost(u: Unit) -> float:
         far = float(hex_distance(u.x, u.y, settler.x, settler.y, map_width))
-        return far + (unreachable_cost if reach is not None and not reach(u) else 0.0)
+        far += unreachable_cost if reach is not None and not reach(u) else 0.0
+        return far - (preferred_bonus if u.unit_id == preferred else 0.0)
 
     usable.sort(key=lambda u: (strips(u), cost(u), u.unit_id))
     return usable[0] if usable else None
@@ -891,14 +904,15 @@ def units_reserved_for_settling(
     pairs: Mapping[int, int] | None = None,
     reach: Callable[[Unit, Unit], bool] | None = None,
     unreachable_cost: float = 0.0,
+    kept_bonus: float = 0.0,
 ) -> frozenset[int]:
     """Ids of the units settling may use: scouts, and the escort each settler would take.
 
     Issue 469: `pairs` maps a settler to the escort of its trip. Settling has often moved the
     settler (a flee) before this is asked, and the nearest unit to where it now stands is not
-    always its escort: the escort stays reserved while the settler is outside a city and the
-    escort is within `radius`. `reach(unit, settler)` and `unreachable_cost` are as in
-    `find_escort`, for a settler with no escort yet.
+    always its escort: that escort is preferred by `kept_bonus` tiles of distance while the
+    settler is outside a city (a cost: a much nearer unit that can reach still wins).
+    `reach(unit, settler)` and `unreachable_cost` are as in `find_escort`.
 
     Other policies must leave these alone. A settler counts whether or not it has moves left,
     because settling may already have moved it and its escort this turn. Every combat unit that
@@ -914,21 +928,8 @@ def units_reserved_for_settling(
     escorts = [u for u in units if u.is_combat and (u.x, u.y) in settler_tiles]
     reserved |= {u.unit_id for u in escorts}
     on_road = {(u.x, u.y) for u in escorts if u.unit_type != SCOUT}
-    by_id = {u.unit_id: u for u in units}
-    paired = set()
     for settler in settlers:
-        mate = by_id.get((pairs or {}).get(settler.unit_id, -1))
-        if (
-            mate is not None
-            and (settler.x, settler.y) not in city_tiles
-            and mate.is_combat
-            and mate.unit_id not in reserved
-            and hex_distance(mate.x, mate.y, settler.x, settler.y, map_width) <= radius
-        ):
-            reserved.add(mate.unit_id)  # Still its escort, though the settler has moved on.
-            paired.add(settler.unit_id)
-    for settler in settlers:
-        if (settler.x, settler.y) in on_road or settler.unit_id in paired:
+        if (settler.x, settler.y) in on_road:
             continue  # Already travelling with an escort, as `_settle` also reads it.
         escort = find_escort(
             settler,
@@ -940,6 +941,8 @@ def units_reserved_for_settling(
             lone_ok,
             (lambda u, settler=settler: reach(u, settler)) if reach is not None else None,
             unreachable_cost,
+            None if (settler.x, settler.y) in city_tiles else (pairs or {}).get(settler.unit_id),
+            kept_bonus,
         )
         if escort is not None:
             reserved.add(escort.unit_id)
@@ -2228,6 +2231,25 @@ class SettlingPolicy:
             step = self._next_step(settler, goal, units=units, escort=escort)
             claimed.add(escort.unit_id)
             if step is None:
+                guard = self._guarded_step(settler, goal, units, escort)
+                if guard is not None:
+                    # Issue 469 (STD_T1_01 T32-39): a friendly soldier stands on the step, so it
+                    # already guards that tile and the escort cannot stack there. The settler steps
+                    # on alone, the soldier is its escort now, and the old one stays adjacent.
+                    tile, holder = guard
+                    result = await game.move_unit(settler.unit_index, *tile)
+                    if move_succeeded(result):
+                        self._movement().escorts[settler.unit_id] = holder.unit_id
+                        self._note_arrival(settler, goal, result)
+                        record(
+                            "escort_move",
+                            f"a friendly {holder.unit_type} holds {tile}, so it guards the "
+                            "settler there",
+                            goal,
+                            result,
+                        )
+                        return True
+                    self._refuse(settler, tile, result)
                 record("hold", "every step towards the site was refused", goal)
                 return False
             # Issue 291: the escort must be able to hold the tile the pair ends this turn on.
@@ -2477,6 +2499,27 @@ class SettlingPolicy:
         else:
             step = line[min(moves, len(line)) - 1] if line else None
         return None if step in avoid or step in occupied else step
+
+    def _guarded_step(self, settler, goal, units, escort):
+        """The step the route takes when our own soldiers are not counted as in the way, and the
+        soldier (not the escort) standing on it; None if no such step or no such soldier."""
+        others = [u for u in units if not _land_military(u)]
+        tile = self._next_step(settler, goal, units=others, escort=escort)
+        if tile is None:
+            return None
+        holder = next(
+            (
+                u
+                for u in sorted(units, key=lambda u: u.unit_id)
+                if _land_military(u)
+                and u.unit_type != SCOUT
+                and u.is_combat
+                and u.unit_id != escort.unit_id
+                and (u.x, u.y) == tuple(tile)
+            ),
+            None,
+        )
+        return (tuple(tile), holder) if holder is not None else None
 
     def _order_key(self, escort, dest, units) -> tuple:
         crowd = sum(1 for u in units if _holds_tile(u) and (u.x, u.y) == tuple(dest))

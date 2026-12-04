@@ -3067,3 +3067,93 @@ def test_the_settler_escort_distance_is_logged_each_trip_turn(caplog):
         if r.message.startswith("settler_escort_gap")
     ]
     assert rows and rows[0]["gap"] == 2 and rows[0]["escort"] == 9 and rows[0]["turn"] == 30
+
+
+def _t32_game(holder_at=(63, 24)):
+    """STD_T1_01 T32 (PR 470 v1): the settler and its escort (id 9) stacked on (64,24), one step
+    from the site (63,24), where another of our soldiers (id 4, on a camp errand) stands; a
+    spearman and a scout near make the route threatened."""
+    units = [
+        settler(x=64, y=24, moves_remaining=2.0),
+        unit_info(unit_id=9, unit_index=9, x=64, y=24),
+        unit_info(unit_id=4, unit_index=4, x=holder_at[0], y=holder_at[1]),
+    ]
+    game = make_game(
+        units,
+        cities=[city_info(x=66, y=25, buildings=[])],
+        threats=[
+            threat_info(unit_type="UNIT_SPEARMAN", x=66, y=23, owner_id=BARBARIANS),
+            threat_info(unit_type="UNIT_SCOUT", x=63, y=22, owner_id=BARBARIANS, combat_strength=3),
+        ],
+        sites=[site(63, 24, food=40)],
+        turn=32,
+    )
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    policy.terrain = _open_store(55, 74, 15, 32)
+    return game, policy
+
+
+def test_a_friendly_soldier_on_the_step_guards_it_and_the_settler_steps_on():
+    game, policy = _t32_game()
+    run(policy, game)
+    decision = policy.decisions[-1]
+    assert decision.action != "hold", decision.reason  # v1 held 7 turns: "every step refused"
+    moved = [a for a in game.actions if a[0] == "move" and a[1] == 7]
+    assert moved and moved[0][2:] == (63, 24)
+    assert policy._movement().escorts[7] == 4  # The soldier standing there is its escort now.
+
+
+def test_the_escort_still_leads_when_nobody_holds_the_step():
+    game, policy = _t32_game(holder_at=(60, 20))
+    run(policy, game)
+    assert policy.decisions[-1].action == "escort_move"
+    assert {a[1] for a in game.actions if a[0] == "move"} == {7, 9}
+
+
+def test_a_kept_escort_is_a_cost_not_a_lock():
+    # STD_T1_04 T53-56: the old escort stood 5 tiles off and could not reach the settler; a unit
+    # 1 tile away that can reach it takes the job. The escort of a trip 2 tiles off is kept.
+    from civ6_ai.policies.settling import units_reserved_for_settling
+
+    units = [
+        build_unit(u)
+        for u in (
+            settler(x=67, y=13),
+            unit_info(unit_id=9, unit_index=9, x=69, y=16),
+            unit_info(unit_id=5, unit_index=5, x=67, y=14),
+        )
+    ]
+    reach = lambda u, st: u.unit_id == 5  # noqa: E731
+    far = units_reserved_for_settling(
+        units, [(62, 15)], map_width=74, pairs={7: 9}, reach=reach, unreachable_cost=4.0,
+        kept_bonus=3.0,
+    )  # fmt: skip
+    assert far == {5}
+    near = units_reserved_for_settling(
+        units, [(62, 15)], map_width=74, pairs={7: 9}, reach=lambda u, st: True,
+        unreachable_cost=4.0, kept_bonus=1.0,
+    )  # fmt: skip
+    assert near == {5}  # Distance 1 against 4 less the bonus 1: still the nearer.
+    kept = units_reserved_for_settling(
+        units, [(62, 15)], map_width=74, pairs={7: 9}, reach=lambda u, st: True,
+        unreachable_cost=4.0, kept_bonus=5.0,
+    )  # fmt: skip
+    assert kept == {9}  # A larger kept bonus is the tunable that keeps the old escort.
+
+
+def test_two_units_near_the_settler_only_the_one_on_its_tile_is_reserved_by_the_pair():
+    # STD_T1_04 T47-48: the old escort stood beside the settler, a new one on its tile.
+    from civ6_ai.policies.settling import units_reserved_for_settling
+
+    units = [
+        build_unit(u)
+        for u in (
+            settler(x=68, y=17),
+            unit_info(unit_id=262146, unit_index=2, x=67, y=17),
+            unit_info(unit_id=524292, unit_index=4, x=68, y=17),
+        )
+    ]
+    got = units_reserved_for_settling(
+        units, [(62, 15)], map_width=74, pairs={7: 262146}, kept_bonus=3.0
+    )
+    assert got == {524292}

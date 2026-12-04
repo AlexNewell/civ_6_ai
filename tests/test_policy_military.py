@@ -3487,7 +3487,7 @@ def test_without_the_pairing_the_nearest_unit_to_the_moved_settler_is_named():
 
 def test_the_escort_of_a_fled_settler_stays_reserved_though_another_unit_is_nearer():
     reserved = units_reserved_for_settling(
-        _t30_units(), [(59, 10)], map_width=74, lone_ok={(59, 10)}, pairs={8: 3}
+        _t30_units(), [(59, 10)], map_width=74, lone_ok={(59, 10)}, pairs={8: 3}, kept_bonus=3.0
     )
     assert 3 in reserved and 1 not in reserved  # The hurt Warrior is free for its own job.
 

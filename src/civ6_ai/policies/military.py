@@ -1145,6 +1145,7 @@ class MilitaryPolicy:
                 else None
             ),
             unreachable_cost=SettlingSettings.escort_unreachable_cost,
+            kept_bonus=SettlingSettings.escort_kept_bonus,
         )
         mine = [u for u in mine if u.unit_id not in reserved]
         t = _Turn(turn, tuple(units), cities, threats, mine, reserved)

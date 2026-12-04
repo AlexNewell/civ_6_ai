@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
+from typing import Any
 
 from civ6_ai.role_allocator import AllocatorSettings, scout_fade, unread_share
 from civ6_ai.state.reader import hex_distance
@@ -70,6 +71,7 @@ class ScoutContext:
     suspect: Tile | None = None  # The threat map's suspected camp.
     sightings: tuple[Tile, ...] = ()  # Where hostile land units were last seen.
     store: object | None = None  # The terrain store (`unknown_near`).
+    revealed: Any = None  # The game's revealed map (issue 466), or None: the cache is used.
     turns: Mapping[Tile, int] | None = None  # Walk turns by tile from the scout.
     scout: Tile = (0, 0)
     moves: float = 2.0

@@ -394,6 +394,9 @@ class Movement:
     threat_map: Any = field(default=None, repr=False)
     settings: MovementSettings = field(default_factory=MovementSettings)
     trips: TripLog = field(init=False)
+    # Issue 469: settler id -> the id of the escort on its trip, written by settling and read by
+    # the military allocator, so a settler that fled keeps its escort reserved.
+    escorts: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _cache: dict = field(default_factory=dict, init=False, repr=False)
     _cache_revision: int = field(default=-1, init=False, repr=False)
 

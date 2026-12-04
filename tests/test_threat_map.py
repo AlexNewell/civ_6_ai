@@ -367,3 +367,29 @@ def test_the_suspected_area_is_read_before_it_is_cleared_so_a_far_camp_registers
     assert handler.map.suspected_camp() is not None
     asyncio.run(handler.run(game))
     assert [(c.x, c.y) for c in handler.map.camps()] == [(65, 10)]
+
+
+def test_ground_around_a_scout_is_read_so_the_store_follows_it_beyond_the_city_scan():
+    game = FakeGame(
+        units=[unit_info(unit_id=5, unit_index=5, unit_type="UNIT_SCOUT", x=40, y=30)],
+        threats=[],
+        cities=[city_info(x=10, y=10)],
+        overview=overview(turn=30, num_cities=1),
+        civs=[],
+    )
+    reads = []
+
+    async def area(cx, cy, radius=2):
+        reads.append((cx, cy, radius))
+        return [tile(x=cx, y=cy, visibility="visible", units=[])]
+
+    game.get_map_area = area
+    handler = ThreatMapHandler(ThreatMapSettings(scan_turns=3))
+    handler.map._last_scan = 30  # Not due: no city scan this turn.
+    handler.map._baselined = True
+    asyncio.run(handler.run(game))
+    assert (40, 30, 3) in reads
+    assert handler.terrain.get(40, 30) is not None
+    n = len(reads)
+    asyncio.run(handler.run(game))  # Same spot, retried only after read_retry_turns.
+    assert (40, 30, 3) not in reads[n:]

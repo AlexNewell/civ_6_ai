@@ -104,6 +104,10 @@ class TerrainStore:
     def get(self, x: int, y: int) -> Ground | None:
         return self._ground.get((x, y))
 
+    def known_tiles(self) -> Iterable[tuple[int, int]]:
+        """Every tile whose ground has been read (revealed), in no particular order."""
+        return self._ground.keys()
+
     def __len__(self) -> int:
         return len(self._ground)
 

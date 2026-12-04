@@ -1,10 +1,12 @@
 import asyncio
 import json
 import logging
+from dataclasses import replace
 
 import pytest
 from civ_mcp import lua as lq
 
+from civ6_ai.frontier import FrontierSettings
 from civ6_ai.orchestrator import Handler
 from civ6_ai.policies.expansion import ExpansionState
 from civ6_ai.policies.settling import (
@@ -19,6 +21,7 @@ from civ6_ai.policies.settling import (
     neighbours,
     safe_loyalty_rate,
     score_site,
+    walkable_explore_targets,
 )
 from civ6_ai.state.models import Exploration, SettleSite
 from civ6_ai.state.reader import FogCount, build_exploration, build_unit, hex_distance
@@ -500,23 +503,17 @@ def test_a_scout_blocked_by_a_threat_goes_anyway_after_waiting():
     assert game.actions == [("move", 3, 10, 13)]  # Stuck in the city for ever otherwise.
 
 
-def test_refused_scout_moves_set_a_frontier_aside_only_for_a_while():
+def test_refused_scout_moves_set_a_frontier_aside_for_the_turn_only():
     scout = unit_info(unit_id=3, unit_index=3, x=10, y=12, **SCOUT)
     only = lq.StrategicMapData([lq.FogBoundary("Alpha", 10, 10, [-1, -1, -1, 4, -1, -1])], [])
-    policy = SettlingPolicy(SettlingSettings(retry_turns=5, automate_retry_turns=3))
+    policy = SettlingPolicy(SettlingSettings(automate_retry_turns=3))
     refused = make_game([scout], cities=[alpha()], strategic=only, turn=1)
     refused.failing = {"move"}
     run(policy, refused)
     assert refused.actions == [("move", 3, 10, 13), ("explore", 3)]
-    later = make_game([scout], cities=[alpha()], strategic=only, turn=3)
+    later = make_game([scout], cities=[alpha()], strategic=only, turn=2)
     run(policy, later)
-    assert later.actions == []  # Set aside, and automation was only just tried.
-    again = make_game([scout], cities=[alpha()], strategic=only, turn=4)
-    run(policy, again)
-    assert again.actions == [("explore", 3)]  # An idle scout is handed over again.
-    open_again = make_game([scout], cities=[alpha()], strategic=only, turn=7)
-    run(policy, open_again)
-    assert open_again.actions == [("move", 3, 10, 13)]
+    assert later.actions == [("move", 3, 10, 13)]  # Chosen again: no timer, no backoff.
 
 
 def test_refused_moves_set_a_site_aside_for_a_while_not_for_good():
@@ -1734,6 +1731,9 @@ class _NoDanger:
     def recent_near(self, *a):
         return False
 
+    def count_near(self, *a):
+        return 0.0
+
 
 def test_a_fogged_rival_side_is_marked_down_not_refused(real_safe_rate):
     # Run 14: refusing these while a scout lived stalled expansion; the scout was on automatic
@@ -2834,3 +2834,121 @@ def test_ranking_uses_the_walk_while_the_flag_is_off_and_expected_turns_when_on(
         assert c.net_score == pytest.approx(c.site_score - travel * c.expected_turns)
     assert (off_order[0].x, off_order[0].y) == (14, 10)  # the better, nearer site wins on turns
     assert (on_order[0].x, on_order[0].y) == (10, 16)  # the hot route costs it the lead
+
+
+# ----- issue 457: scouts walk to reachable land, never onto water or mountains -----
+
+
+def _scout_world(overrides, width=74):
+    """A 13 x 13 block of flat land around (10,10); `overrides` maps (x, y) to tile changes."""
+    from civ6_ai.state.reader import build_tile
+    from civ6_ai.terrain import TerrainStore
+    from fixtures.civ_state import tile
+
+    store = TerrainStore(map_width=width)
+    tiles = []
+    for x in range(4, 17):
+        for y in range(4, 17):
+            kw = dict(improvement=None, units=[], is_river=False, is_hills=False)
+            kw.update(overrides.get((x, y), {}))
+            tiles.append(build_tile(tile(x=x, y=y, **kw)))
+    store.learn(tiles)
+    return store
+
+
+WATER = {"terrain": "TERRAIN_COAST"}
+MOUNTAIN = {"terrain": "TERRAIN_GRASS_MOUNTAIN"}
+
+
+def _explore_game(overrides, move=None, model=False):
+    fog = lq.StrategicMapData([lq.FogBoundary("Alpha", 10, 10, [-1, 5, -1, 4, -1, -1])], [])
+    scout = unit_info(unit_id=3, unit_index=3, x=10, y=12, **SCOUT)
+    game = make_game([scout], cities=[alpha()], strategic=fog)
+    if move is not None:
+        game.move_unit = move
+    policy = SettlingPolicy()
+    if not model:  # These tests cover the fog-ray candidates (the setting kept for A/B).
+        policy.settings = replace(policy.settings, frontier=FrontierSettings(enabled=False))
+    policy.terrain = _scout_world(overrides)
+    return policy, game
+
+
+def test_a_scout_is_never_sent_onto_water():
+    policy, game = _explore_game({(10, 13): WATER, (14, 6): WATER})
+    run(policy, game)
+    targets = [a[2:] for a in game.actions if a[0] == "move"]
+    assert targets
+    for x, y in targets:
+        assert not policy.terrain.get(x, y).water
+
+
+def test_the_frontier_model_sends_a_scout_to_land_on_the_edge_of_the_read_map(caplog):
+    # Issue 462: the candidates are revealed land beside unread tiles, grouped and valued, and each
+    # choice is logged with the top regions.
+    policy, game = _explore_game({(10, 13): WATER, (14, 6): WATER}, model=True)
+    with caplog.at_level("INFO"):
+        run(policy, game)
+    moves = [a[2:] for a in game.actions if a[0] == "move"]
+    assert moves and all(not policy.terrain.get(*m).water for m in moves)
+    assert any(t[0] in (4, 16) or t[1] in (4, 16) for t in moves)  # The 13 x 13 block's edge.
+    line = next(r.message for r in caplog.records if "frontier_decision" in r.message)
+    decision = json.loads(line.split(" ", 1)[1])
+    assert decision["top"] and decision["target"] == list(moves[0]) and "area" in decision["top"][0]
+
+
+def test_a_scout_is_never_sent_onto_a_mountain():
+    policy, game = _explore_game({(10, 13): MOUNTAIN, (14, 6): MOUNTAIN})
+    run(policy, game)
+    for a in game.actions:
+        if a[0] == "move":
+            assert not policy.terrain.get(a[2], a[3]).mountain
+
+
+def test_a_coastal_frontier_is_approached_by_the_land_beside_it():
+    policy, game = _explore_game({(10, 13): WATER, (14, 6): WATER})
+    run(policy, game)
+    moves = [a[2:] for a in game.actions if a[0] == "move"]
+    assert moves and all(policy.terrain.get(*m) and not policy.terrain.get(*m).water for m in moves)
+    assert any(abs(x - 10) + abs(y - 13) <= 4 or abs(x - 14) + abs(y - 6) <= 4 for x, y in moves)
+
+
+def test_an_unreachable_frontier_with_no_land_near_is_not_a_target():
+    # A frontier tile far out in the sea with no walkable land within the approach radius.
+    store = _scout_world({})
+    far = [(20, 20), (21, 20)]
+    got = walkable_explore_targets(far, {(10, 12): 0, (10, 13): 1}, store, 3, 74)
+    assert got == []
+
+
+def test_walkable_targets_prefer_ground_that_was_read():
+    store = _scout_world({})
+    turns = {(10, 12): 0, (5, 5): 1, (30, 30): 1}  # (30,30) was never read.
+    got = walkable_explore_targets([(30, 30), (5, 5)], turns, store, 3, 74)
+    assert got == [(5, 5), (30, 30)]
+
+
+def test_no_field_leaves_the_targets_unchanged():
+    assert walkable_explore_targets([(1, 2)], None, None, 3, 74) == [(1, 2)]
+
+
+def test_a_refused_target_is_dropped_for_the_turn_and_the_next_is_tried():
+    async def refuse_first(unit_index, x, y):
+        game.actions.append(("move", unit_index, x, y))
+        if len([a for a in game.actions if a[0] == "move"]) == 1:
+            return "MOVING_TO|BLOCKED (water tile - land units need Shipbuilding tech to embark)"
+        return f"MOVING_TO|{x},{y}"
+
+    policy, game = _explore_game({}, move=refuse_first)
+    run(policy, game)
+    moves = [a[2:] for a in game.actions if a[0] == "move"]
+    assert len(moves) == 2 and moves[0] != moves[1]
+    assert policy._bad_frontiers[moves[0]] == 1  # Set aside for this turn only.
+    game.actions.clear()
+    again = make_game(
+        [unit_info(unit_id=3, unit_index=3, x=10, y=12, **SCOUT)],
+        cities=[alpha()],
+        strategic=FOG,
+        turn=2,
+    )
+    run(policy, again)
+    assert any(a[0] == "move" for a in again.actions)

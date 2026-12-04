@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from civ6_ai.revealed_map import RevealedMap
 from civ6_ai.role_allocator import AllocatorSettings
 from civ6_ai.scout_targets import (
     ScoutContext,
@@ -48,6 +49,10 @@ class FrontierSettings:
     by T24, v3 went west to (63,16) and never did)."""
 
     enabled: bool = True  # False: the old fog-ray candidates (`frontier_points`), for A/B.
+    # Issue 466: unknown and frontier tiles from the game's revealed map (one Lua call a turn).
+    # False, or a failed read, keeps the terrain-cache counts of issue 462 (the cache is written
+    # only around cities, sources and scouts, so unread was not unrevealed).
+    use_revealed_map: bool = True
     region_radius: int = 4  # Frontier tiles within this of a region's first tile join it.
     approach_radius: int = 3  # A water edge is approached by land within this many tiles.
     # Unexplored area behind a region: unread tiles within `area_radius` of up to `area_anchors`
@@ -80,7 +85,8 @@ class FrontierSettings:
 class Region:
     tiles: tuple[Tile, ...]
     centre: Tile
-    unknown: int = 0  # Unread tiles behind the region.
+    unknown: int = 0  # Unrevealed land behind the region (unread tiles without a revealed map).
+    cache_unknown: int = 0  # The terrain cache's unread count, for the log (issue 466).
     land_share: float = 0.0
     area: float = 0.0
     site: float = 0.0
@@ -107,6 +113,7 @@ class Region:
         }  # fmt: skip
         d.update(total=round(self.total, 2), centre=list(self.centre), tiles=len(self.tiles))
         d["unknown"] = self.unknown
+        d["cache_unknown"] = self.cache_unknown
         return d
 
 
@@ -118,6 +125,28 @@ def _window(x: int, y: int, radius: int, w: int | None, h: int | None) -> Iterab
                 yield (tx % w if w else tx), ty
 
 
+def _revealed_frontier(
+    revealed: RevealedMap, turns: dict[Tile, int], w: int | None, h: int | None, radius: int
+) -> set[Tile]:
+    """Frontier from the game's revealed map (issue 466): a tile the scout can walk to that touches
+    unrevealed land. Unrevealed land with no walkable neighbour (beyond a mountain or a coast) that
+    borders a revealed tile pulls the nearest walkable tile within `radius` in as well."""
+    walk = {
+        t for t in turns if t in revealed.revealed_land
+    }  # The field also guesses at unread tiles.
+    found = {t for t in walk if revealed.touches_unrevealed_land(*t)}
+    for u in revealed.unrevealed_land:
+        ns = [n for n in neighbours(*u, w) if h is None or n[1] < h]
+        if any(n in walk for n in ns) or not any(revealed.revealed(*n) for n in ns):
+            continue
+        near = [
+            (hex_distance(*u, *n, w), turns[n], n) for n in _window(*u, radius, w, h) if n in walk
+        ]
+        if near:
+            found.add(min(near)[2])
+    return found
+
+
 def frontier_tiles(
     store,
     turns: dict[Tile, int],
@@ -125,6 +154,7 @@ def frontier_tiles(
     h: int | None,
     approach_radius: int,
     visited: Iterable[Tile] = (),
+    revealed: RevealedMap | None = None,
 ) -> list[Tile]:
     """Revealed, walkable, reachable land next to a tile never read, in a fixed order. `turns` is
     the movement service's field from the scout (water, mountains and refused tiles are absent).
@@ -134,6 +164,8 @@ def frontier_tiles(
     def unread_neighbour(t: Tile) -> bool:
         return any(store.get(*n) is None for n in neighbours(*t, w) if h is None or n[1] < h)
 
+    if revealed is not None:
+        return sorted(_revealed_frontier(revealed, turns, w, h, approach_radius) - set(visited))
     found: set[Tile] = {t for t in turns if store.get(*t) is not None and unread_neighbour(t)}
     for t in store.known_tiles():
         if t in turns or not unread_neighbour(t):
@@ -167,13 +199,29 @@ def cluster(tiles: Iterable[Tile], radius: int, w: int | None) -> list[list[Tile
 
 
 def unexplored_behind(
-    store, anchors: list[Tile], origin: Tile, radius: int, w: int | None, h: int | None
+    store,
+    anchors: list[Tile],
+    origin: Tile,
+    radius: int,
+    w: int | None,
+    h: int | None,
+    revealed: RevealedMap | None = None,
 ) -> tuple[int, float]:
     """(unread tiles behind the anchors, land share of the read tiles around them). An unread tile
     is behind when it is nearer an anchor than the origin (our nearest city). The land share is
-    0.5 when nothing around is read."""
+    0.5 when nothing around is read. With the game's revealed map (issue 466) the count is of
+    unrevealed LAND tiles behind the anchors and the share is 1 (it is land already)."""
+    if revealed is not None:
+        behind: set[Tile] = set()
+        for a in anchors:
+            behind.update(
+                t
+                for t in revealed.unrevealed_land_near(*a, radius)
+                if hex_distance(*t, *a, w) < hex_distance(*t, *origin, w)
+            )
+        return len(behind), 1.0
     seen: set[Tile] = set()  # Read tiles counted; an unread tile is counted once in `behind`.
-    behind: set[Tile] = set()
+    behind = set()
     unknown = known = land = 0
     for a in anchors:
         for t in _window(*a, radius, w, h):
@@ -214,9 +262,15 @@ def rank_regions(
         centre = min(group, key=lambda t: ((t[0] - mx) ** 2 + (t[1] - my) ** 2, t))
         region = Region(tuple(group), centre)
         origin = min(ctx.cities or (ctx.scout,), key=lambda c: (hex_distance(*centre, *c, w), c))
+        anchors = _sample(group, f.area_anchors)
         if ctx.store is not None:
+            region.cache_unknown, region.land_share = unexplored_behind(
+                ctx.store, anchors, origin, f.area_radius, w, h
+            )
+            region.unknown = region.cache_unknown
+        if ctx.revealed is not None:
             region.unknown, region.land_share = unexplored_behind(
-                ctx.store, _sample(group, f.area_anchors), origin, f.area_radius, w, h
+                ctx.store, anchors, origin, f.area_radius, w, h, ctx.revealed
             )
         share = max(f.land_floor, region.land_share)
         region.area = f.area_weight * region.unknown * share / 100.0

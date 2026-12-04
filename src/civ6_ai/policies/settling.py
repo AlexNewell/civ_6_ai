@@ -36,6 +36,7 @@ from civ6_ai.movement import (
 )
 from civ6_ai.policies.expansion import ExpansionState
 from civ6_ai.policies.game_data import COMBAT_UNITS
+from civ6_ai.revealed_map import RevealedMap, read_revealed_map
 from civ6_ai.role_allocator import AllocatorSettings, unsurveyed_sites
 from civ6_ai.scout_targets import (
     ScoutContext,
@@ -1137,6 +1138,9 @@ class SettlingPolicy:
     _fled: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
     _stripped: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _automated: dict[int, int] = field(default_factory=dict, init=False, repr=False)
+    _revealed_map: tuple[int, RevealedMap | None] | None = field(
+        default=None, init=False, repr=False
+    )  # (turn, the game's revealed map or None when its read failed), one call a turn.
     _scout_visited: set[tuple[int, int]] = field(default_factory=set, init=False, repr=False)
     _scout_targets: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
     _scout_waits: dict[int, int] = field(default_factory=dict, init=False, repr=False)
@@ -2643,6 +2647,31 @@ class SettlingPolicy:
 
     # ----- scouts -----
 
+    async def _revealed(self, game: SettlingGame, turn: int) -> RevealedMap | None:
+        """The game's revealed map for this turn (issue 466): one Lua call, shared by every scout.
+        Fails closed: with no Lua, or on any error, it is None and the caller keeps the terrain
+        cache behaviour. A failed read is not retried the same turn."""
+        if self._revealed_map is not None and self._revealed_map[0] == turn:
+            return self._revealed_map[1]
+        revealed = None
+        if self.settings.frontier.use_revealed_map and getattr(game, "execute_lua", None):
+            try:
+                revealed, seconds = await read_revealed_map(game)
+                land, unrevealed = revealed.counts()
+                log.info(
+                    "revealed_map turn=%d seconds=%.3f revealed_land=%d unrevealed_land=%d",
+                    turn,
+                    seconds,
+                    land,
+                    unrevealed,
+                )
+            except ConnectionError:
+                raise
+            except Exception as err:
+                log.warning("Revealed-map read failed, using the terrain cache: %s", err)
+        self._revealed_map = (turn, revealed)
+        return revealed
+
     async def _explore(
         self,
         game: SettlingGame,
@@ -2669,6 +2698,7 @@ class SettlingPolicy:
             turns = movement.turn_field(here, max(1.0, scout.max_moves), foreign)
         use_model = s.frontier.enabled and turns is not None
         self._scout_visited.add(here)
+        revealed = await self._revealed(game, turn) if use_model else None
         if use_model:
             # Issue 462: every reachable land tile on the edge of the unread map, from the
             # terrain store; regions are valued below.
@@ -2681,6 +2711,7 @@ class SettlingPolicy:
                     movement.terrain.map_height,
                     s.frontier.approach_radius,
                     self._scout_visited,
+                    revealed,
                 )
                 if self._bad_frontiers.get(p, -1) < turn and p not in taken and p != here
             ]
@@ -2724,6 +2755,7 @@ class SettlingPolicy:
             suspect=(suspect.x, suspect.y) if suspect is not None else None,
             sightings=self._recent_sightings(turn),
             store=movement.terrain,
+            revealed=revealed,
             turns=turns,
             scout=here,
             moves=scout.max_moves,

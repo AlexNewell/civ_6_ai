@@ -936,3 +936,28 @@ Baselines: `runs/archive/pr427`, the same play as main. Runs from each PR are in
 **PR 438 (#433), merged: district potential logged at weight 0.** STD_T1_04, 30 turns: identical to main, with decision time 7.73 → 7.83 s a turn. (65,18) scores 9 against 14 for (68,11). Features that block a district are a conservative constant until they're read from GameInfo.
 
 **PR 435 (#432), draft.** See loop 11. Filed #437 (a site's loyalty support for the next sites).
+
+## Loop 14: threatened-city choice and the exploration frontier (PRs 465 and 463, 2026-12-04)
+
+60 turns on STD_T1_03, STD_T1_04 and STD_T1_01 against main 9adf63c.
+
+| T60 score (cities) | main | PR 465 | PR 463 | 465 + 463 v1 | v2 | **v3, merged** |
+|---|---|---|---|---|---|---|
+| STD_T1_03 | 55 (2) | 55 (2) | 43 (1) | 66 (3) | 53 (2), 1 capture | **67 (3)** |
+| STD_T1_04 | 108 (3) | 108 (3) | 122 (4) | 122 (4) | 122 (3) | **105 (3)** |
+| STD_T1_01 | 106 (4) | 94 (3) | 113 (3) | 121 (3) | 102 (4) | **102 (4)** |
+| Mean change | | −3.8% | −0.8% | +16% | +1.6% | **+5.1%** |
+
+v3 explored land at T30/T40 against main: STD_T1_03 77/79 vs 63/73, STD_T1_04 138/160 vs 147/151, STD_T1_01 158/162 vs 131/154. The STD_T1_03 camp fell on T29 (main T26). No captures, and no city drops.
+
+- **PR 465 alone** (valued defender vs settler vs builder in a threatened city) plays main's game on STD_T1_03 and STD_T1_04: it fires, and it picks main's choice.
+  - On STD_T1_01 it chose the settler on T25 (−5.0 against military −9.4). That pushed the T29 Observatory back, and the score fell 11%.
+  - The opening choice can't see the district it displaces (#400).
+- **PR 463 alone** on STD_T1_03: the deeper scouting keeps the capital threatened, the hand-set scores pick military every turn, and there is still no second city at T60. PR 465 fixes exactly this, so the two were merged as a pair, and main b5fe99f is byte-identical to v3.
+- **v2** (Codex: read around scouts; count each unread tile once) lowered exploration on STD_T1_04: 120 at T30.
+  - The scout flipped between (68,23) and (68,24) for 15 turns.
+  - Their unread neighbours were behind mountains or out at sea, which no land move reveals.
+  - **v3** drops tiles the scout has stood on.
+- **Open (#466):** "unknown" means unread in the bot's terrain cache, not unrevealed in the game. On STD_T1_04 the scout spends T5-15 beside the capital and T16-49 circling the north. Next: read the game's revealed map (one Lua loop, as the overview's explored-land count already does).
+
+Runs are in `runs/archive/main-9adf63c`, `pr465`, `pr463-60`, `combo-465-463`, `combo-v2` and `combo-v3`.

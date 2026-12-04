@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 import pytest
 
 from civ6_ai.frontier import FrontierSettings, frontier_tiles, rank_regions, unexplored_behind
 from civ6_ai.movement import turn_field
-from civ6_ai.revealed_map import RevealedMap, parse_revealed_map, read_revealed_map
+from civ6_ai.revealed_map import (
+    REVEALED_MAP_LUA,
+    RevealedMap,
+    parse_revealed_map,
+    read_revealed_map,
+)
 from civ6_ai.role_allocator import AllocatorSettings
 from civ6_ai.scout_targets import ScoutSettings
 from test_frontier import ctx, rect, world
@@ -24,17 +30,31 @@ def reply(rows: dict[int, str], width=W, height=H, done=True) -> str:
     return "\n".join(lines + (["RMDONE"] if done else []))
 
 
-def revealed_map(revealed_land=(), unrevealed_land=(), revealed_water=()) -> RevealedMap:
-    return RevealedMap(W, H, set(revealed_land), set(revealed_water), set(unrevealed_land))
+def revealed_map(revealed_land=(), unrevealed=(), revealed_water=()) -> RevealedMap:
+    return RevealedMap(W, H, set(revealed_land), set(revealed_water), set(unrevealed))
 
 
-def test_parse_reads_run_lengths_of_four_classes():
-    rm = parse_revealed_map(reply({12: "3U5R2V64."}))
-    assert rm.unrevealed_land == {(0, 12), (1, 12), (2, 12)}
-    assert rm.revealed_land == {(x, 12) for x in range(3, 8)}
-    assert rm.revealed_water == {(8, 12), (9, 12)}
-    assert rm.revealed(5, 12) and rm.revealed(9, 12) and not rm.revealed(1, 12)
-    assert rm.counts() == (5, 3)
+def test_parse_reads_run_lengths_of_three_classes():
+    rm = parse_revealed_map(reply({12: "5R2V67."}))
+    assert rm.revealed_land == {(x, 12) for x in range(5)}
+    assert rm.revealed_water == {(5, 12), (6, 12)}
+    assert (7, 12) in rm.unrevealed and (73, 12) in rm.unrevealed and len(rm.unrevealed) > 67
+    assert rm.revealed(4, 12) and rm.revealed(6, 12) and not rm.revealed(7, 12)
+
+
+def test_fog_of_war_the_lua_never_reads_terrain_of_an_unrevealed_plot():
+    # Terrain is asked only inside the IsRevealed branch, and the parser has no class that tells
+    # unrevealed land from unrevealed water.
+    lua = REVEALED_MAP_LUA
+    assert lua.count("IsRevealed") == 1
+    branch = lua[lua.index("IsRevealed") :]
+    before = lua[: lua.index("IsRevealed")]
+    for call in ("IsWater", "IsMountain", "GetTerrainType", "GetPlot", "GetFeatureType"):
+        assert call not in before
+    # The only terrain call after the test sits in the revealed branch, before the `end`.
+    revealed_branch = branch[: branch.index("end")]
+    assert revealed_branch.count("IsWater") == 1 and branch.count("IsWater") == 1
+    assert set(re.findall(r'"([A-Z.])"', lua)) == {"R", "V", "."}
 
 
 def test_a_partial_or_malformed_read_is_refused():
@@ -43,7 +63,7 @@ def test_a_partial_or_malformed_read_is_refused():
     with pytest.raises(ValueError):
         parse_revealed_map(reply({3: "10R"}))  # A row of the wrong width.
     with pytest.raises(ValueError):
-        parse_revealed_map("RMSIZE|74|46\nRMDONE")  # No rows.
+        parse_revealed_map("RMSIZE|74|46" + chr(10) + "RMDONE")  # No rows.
 
 
 def test_read_returns_the_map_and_its_time():
@@ -56,62 +76,65 @@ def test_read_returns_the_map_and_its_time():
     assert len(rm.revealed_land) == 74 and seconds >= 0
 
 
-def test_unrevealed_land_near_counts_land_only_inside_the_radius():
-    rm = revealed_map(unrevealed_land={(10, 10), (11, 10), (30, 30)})
-    assert rm.unrevealed_land_near(10, 10, 2) == [(10, 10), (11, 10)]
-    assert rm.unrevealed_land_near(73, 10, 3) == []
-    assert revealed_map(unrevealed_land={(0, 10)}).unrevealed_land_near(73, 10, 2) == [(0, 10)]
+def test_unrevealed_near_stays_inside_the_radius_and_wraps_the_seam():
+    rm = revealed_map(unrevealed={(10, 10), (11, 10), (30, 30)})
+    assert rm.unrevealed_near(10, 10, 2) == [(10, 10), (11, 10)]
+    assert rm.unrevealed_near(73, 10, 3) == []
+    assert revealed_map(unrevealed={(0, 10)}).unrevealed_near(73, 10, 2) == [(0, 10)]
 
 
-def test_open_ocean_is_not_a_frontier_and_unrevealed_land_is():
-    # Land x 4-9 read and revealed; a coast beyond it. The cache sees unread tiles all round the
-    # block; the game says only the north edge touches unrevealed land.
+def test_a_fully_revealed_island_has_no_frontier_where_the_cache_sees_one():
     land = rect(4, 9, 4, 12)
     store = world(land)
-    rm = revealed_map(land, unrevealed_land=rect(4, 9, 3, 3))
     turns = turn_field(store, (6, 8), 2.0)
-    cache = frontier_tiles(store, turns, W, H, F.approach_radius)
-    game = frontier_tiles(store, turns, W, H, F.approach_radius, revealed=rm)
-    assert set(game) < set(cache)
-    assert game and all(t[1] == 4 for t in game)
-
-
-def test_unrevealed_land_behind_a_mountain_pulls_the_nearest_walkable_tile():
-    land = rect(4, 9, 4, 12)
-    store = world(land - {(8, 8)})  # (8,8) is a mountain-like gap: not in the walker's field.
-    rm = revealed_map(land, unrevealed_land={(8, 8)} | rect(8, 9, 3, 3))
-    turns = turn_field(store, (6, 8), 2.0)
-    # (8,8) is unrevealed in this fixture, with walkable revealed neighbours: a direct frontier.
-    tiles = frontier_tiles(store, turns, W, H, F.approach_radius, revealed=rm)
-    assert any(abs(t[0] - 8) <= 1 and abs(t[1] - 8) <= 1 for t in tiles)
-
-
-def test_a_scout_does_not_chase_unread_ocean_the_cache_counts():
-    land = rect(4, 9, 4, 12)
-    store = world(land)
-    rm = revealed_map(land)  # Everything on the island is revealed; the rest is water.
-    turns = turn_field(store, (6, 8), 2.0)
+    rm = revealed_map(land, revealed_water=rect(0, 14, 0, 16) - land)
     assert frontier_tiles(store, turns, W, H, F.approach_radius, revealed=rm) == []
     assert frontier_tiles(store, turns, W, H, F.approach_radius) != []
 
 
-def test_unknown_behind_counts_unrevealed_land_and_the_cache_count_is_kept_for_the_log():
+def test_frontier_is_walkable_revealed_land_touching_an_unrevealed_plot():
+    land = rect(4, 9, 4, 12)
+    store = world(land)
+    rm = revealed_map(land, unrevealed=rect(4, 9, 3, 3))
+    turns = turn_field(store, (6, 8), 2.0)
+    game = frontier_tiles(store, turns, W, H, F.approach_radius, revealed=rm)
+    assert game and all(t[1] == 4 for t in game)
+
+
+def test_an_unrevealed_plot_beside_water_pulls_the_nearest_walkable_tile():
+    land = rect(4, 9, 4, 12)
+    water = rect(10, 11, 4, 12)
+    store = world(land, water)
+    rm = revealed_map(land, unrevealed=rect(12, 12, 4, 12), revealed_water=water)
+    turns = turn_field(store, (6, 8), 2.0)
+    tiles = frontier_tiles(store, turns, W, H, F.approach_radius, revealed=rm)
+    assert tiles and all(t[0] == 9 for t in tiles)  # Land beside the coast, not the water.
+
+
+def test_unknown_counts_unrevealed_plots_and_open_ocean_lowers_the_land_share():
     land = rect(4, 20, 4, 20)
     store = world(land)
-    pocket = rect(30, 33, 10, 13)  # 16 unrevealed land tiles, far from the origin.
-    rm = revealed_map(land, unrevealed_land=pocket)
+    pocket = rect(30, 33, 10, 13)  # 16 unrevealed plots, far from the origin.
     anchors = [(28, 11)]
+    sea = rect(24, 29, 6, 16)  # Revealed water round the anchor.
+    rm = revealed_map(land, unrevealed=pocket, revealed_water=sea)
     unknown, share = unexplored_behind(store, anchors, (5, 5), 10, W, H, rm)
-    assert unknown == len(pocket) and share == 1.0
-    cache, _ = unexplored_behind(store, anchors, (5, 5), 10, W, H)
-    assert cache > unknown  # The cache calls every unread tile unknown, sea included.
+    assert unknown == len(pocket) and share < 0.25
+    dry = revealed_map(land | rect(24, 29, 6, 16), unrevealed=pocket)
+    assert unexplored_behind(store, anchors, (5, 5), 10, W, H, dry)[1] > 0.9
+    blind = revealed_map(unrevealed=pocket)  # Nothing revealed around: no estimate.
+    assert unexplored_behind(store, anchors, (5, 5), 10, W, H, blind)[1] == 0.5
+
+
+def test_the_cache_count_is_kept_beside_the_new_one_for_the_log():
+    land = rect(4, 20, 4, 20)
+    store = world(land)
+    pocket = rect(30, 33, 10, 13)
     tiles = [(28, 11)]
     turns = {t: 1 for t in tiles}
-    base = ctx(store, turns, cities=((5, 5),), scout=(28, 11))
-    regions = rank_regions(tiles, base, F, S, A)
-    assert regions[0].cache_unknown == cache
-    with_map = rank_regions(
-        tiles, ctx(store, turns, cities=((5, 5),), scout=(28, 11), revealed=rm), F, S, A
-    )
-    assert with_map[0].unknown == unknown and with_map[0].cache_unknown == cache
-    assert with_map[0].breakdown()["cache_unknown"] == cache
+    kw = dict(cities=((5, 5),), scout=(28, 11))
+    old = rank_regions(tiles, ctx(store, turns, **kw), F, S, A)[0]
+    rm = revealed_map(land, unrevealed=pocket)
+    new = rank_regions(tiles, ctx(store, turns, revealed=rm, **kw), F, S, A)[0]
+    assert new.unknown == len(pocket) and new.cache_unknown == old.cache_unknown > new.unknown
+    assert new.breakdown()["cache_unknown"] == old.cache_unknown

@@ -129,13 +129,13 @@ def _revealed_frontier(
     revealed: RevealedMap, turns: dict[Tile, int], w: int | None, h: int | None, radius: int
 ) -> set[Tile]:
     """Frontier from the game's revealed map (issue 466): a tile the scout can walk to that touches
-    unrevealed land. Unrevealed land with no walkable neighbour (beyond a mountain or a coast) that
-    borders a revealed tile pulls the nearest walkable tile within `radius` in as well."""
+    an unrevealed plot. An unrevealed plot with no walkable neighbour (beyond a mountain or a coast)
+    that borders a revealed tile pulls the nearest walkable tile within `radius` in as well."""
     walk = {
         t for t in turns if t in revealed.revealed_land
     }  # The field also guesses at unread tiles.
-    found = {t for t in walk if revealed.touches_unrevealed_land(*t)}
-    for u in revealed.unrevealed_land:
+    found = {t for t in walk if revealed.touches_unrevealed(*t)}
+    for u in revealed.unrevealed:
         ns = [n for n in neighbours(*u, w) if h is None or n[1] < h]
         if any(n in walk for n in ns) or not any(revealed.revealed(*n) for n in ns):
             continue
@@ -210,16 +210,21 @@ def unexplored_behind(
     """(unread tiles behind the anchors, land share of the read tiles around them). An unread tile
     is behind when it is nearer an anchor than the origin (our nearest city). The land share is
     0.5 when nothing around is read. With the game's revealed map (issue 466) the count is of
-    unrevealed LAND tiles behind the anchors and the share is 1 (it is land already)."""
+    unrevealed plots behind the anchors (fog of war: land and water under it are not told apart) and
+    the share is the land share of the REVEALED tiles around the anchors, as the cache path does
+    for read tiles, so open ocean seen around a region lowers its worth."""
     if revealed is not None:
-        behind: set[Tile] = set()
+        behind_r: set[Tile] = set()
         for a in anchors:
-            behind.update(
+            behind_r.update(
                 t
-                for t in revealed.unrevealed_land_near(*a, radius)
+                for t in revealed.unrevealed_near(*a, radius)
                 if hex_distance(*t, *a, w) < hex_distance(*t, *origin, w)
             )
-        return len(behind), 1.0
+        around = {t for a in anchors for t in _window(*a, radius, w, h)}
+        land = len(around & revealed.revealed_land)
+        water = len(around & revealed.revealed_water)
+        return len(behind_r), (land / (land + water) if land + water else 0.5)
     seen: set[Tile] = set()  # Read tiles counted; an unread tile is counted once in `behind`.
     behind = set()
     unknown = known = land = 0

@@ -6,14 +6,15 @@ scout chased tiles behind mountains and open ocean it could never reveal (STD_T1
 flipping between two tiles), and the home region counted 400+ unknown beside the capital. The
 game knows what our player has revealed; civ-mcp's overview already loops over every plot once a
 turn for its explored-land count (`PlayersVisibility[id]:IsRevealed`). This read does the same loop
-and returns, per map row, a run-length string over x of four classes:
+and returns, per map row, a run-length string over x of three classes:
 
-    R revealed land, V revealed water, U unrevealed land, . unrevealed water (irrelevant: ships and
-    coasts are not what a land scout is looking for, so it is never asked about)
+    R revealed land, V revealed water, . unrevealed (one class: unknown)
 
-e.g. `RMROW|12|3U5R2V60.` is 3 unrevealed land tiles, 5 revealed land, 2 revealed water and 60
-unrevealed water in row 12. The reply is 46 short lines on a standard map and ends with its own
-`RMDONE` line
+Fog of war is respected (docs/decisions.md, strict fairness): the Lua asks for the terrain of
+revealed plots only, which the player can see; an unrevealed plot is never queried, so land and
+water under the fog are not told apart. e.g. `RMROW|12|5R2V67.` is 5 revealed land, 2 revealed
+water and 67 unrevealed plots in row 12. The reply is 46 short lines on a standard map and ends
+with its own `RMDONE` line
 (civ6-mcp's `execute_lua` strips `---END---`, so a reply without `RMDONE` is partial and is
 dropped: the read fails closed and the caller keeps the terrain-cache behaviour).
 
@@ -46,8 +47,6 @@ local ok = pcall(function()
             local c = "."
             if pv:IsRevealed(x, y) then
                 c = Map.GetPlot(x, y):IsWater() and "V" or "R"
-            elseif not Map.GetPlot(x, y):IsWater() then
-                c = "U"
             end
             if c == last then
                 run = run + 1
@@ -62,48 +61,47 @@ local ok = pcall(function()
 end)
 if ok then print("RMDONE") end
 print("""
-    f'"{SENTINEL}")\n'
+    + f'"{SENTINEL}")'
+    + "\n"
 )
 
-_RUN = re.compile(r"(\d+)([RVU.])")
+_RUN = re.compile(r"(\d+)([RV.])")
 
 
 @dataclass
 class RevealedMap:
-    """What our player has revealed. Water that is unrevealed is not kept (see the module note)."""
+    """What our player has revealed: land and water seen, and every plot not yet seen."""
 
     width: int
     height: int
     revealed_land: set[Tile] = field(default_factory=set)
     revealed_water: set[Tile] = field(default_factory=set)
-    unrevealed_land: set[Tile] = field(default_factory=set)
+    unrevealed: set[Tile] = field(default_factory=set)
 
     def revealed(self, x: int, y: int) -> bool:
         t = (x % self.width, y)
         return t in self.revealed_land or t in self.revealed_water
 
-    def is_unrevealed_land(self, x: int, y: int) -> bool:
-        return (x % self.width, y) in self.unrevealed_land
+    def is_unrevealed(self, x: int, y: int) -> bool:
+        return (x % self.width, y) in self.unrevealed
 
-    def unrevealed_land_near(self, x: int, y: int, radius: int) -> list[Tile]:
-        """Unrevealed land tiles within `radius` of (x, y), in tile order."""
+    def unrevealed_near(self, x: int, y: int, radius: int) -> list[Tile]:
+        """Unrevealed plots within `radius` of (x, y), in tile order."""
         found = []
         for ty in range(max(0, y - radius), min(self.height, y + radius + 1)):
             for tx in range(x - radius - 1, x + radius + 2):
                 t = (tx % self.width, ty)
-                if t in self.unrevealed_land and hex_distance(x, y, tx, ty, self.width) <= radius:
+                if t in self.unrevealed and hex_distance(x, y, tx, ty, self.width) <= radius:
                     found.append(t)
         return sorted(set(found))
 
-    def touches_unrevealed_land(self, x: int, y: int) -> bool:
-        """A neighbour of (x, y) is unrevealed land."""
-        return any(
-            n in self.unrevealed_land for n in neighbours(x, y, self.width) if n[1] < self.height
-        )
+    def touches_unrevealed(self, x: int, y: int) -> bool:
+        """A neighbour of (x, y) is unrevealed."""
+        return any(n in self.unrevealed for n in neighbours(x, y, self.width) if n[1] < self.height)
 
     def counts(self) -> tuple[int, int]:
-        """(revealed land, unrevealed land): the game's explored-land figure."""
-        return len(self.revealed_land), len(self.unrevealed_land)
+        """(revealed land, unrevealed plots)."""
+        return len(self.revealed_land), len(self.unrevealed)
 
 
 def parse_revealed_map(output: str) -> RevealedMap:
@@ -123,12 +121,11 @@ def parse_revealed_map(output: str) -> RevealedMap:
         raise ValueError("revealed-map read incomplete: size or rows missing")
     width, height = size
     rm = RevealedMap(width, height)
-    target = {"R": rm.revealed_land, "V": rm.revealed_water, "U": rm.unrevealed_land}
+    target = {"R": rm.revealed_land, "V": rm.revealed_water, ".": rm.unrevealed}
     for y, text in rows.items():
         x = 0
         for count, kind in _RUN.findall(text):
-            if kind in target:
-                target[kind].update((x + i, y) for i in range(int(count)))
+            target[kind].update((x + i, y) for i in range(int(count)))
             x += int(count)
         if x != width:
             raise ValueError(f"revealed-map row {y} has {x} tiles, not {width}")

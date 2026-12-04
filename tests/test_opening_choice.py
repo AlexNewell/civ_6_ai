@@ -95,8 +95,10 @@ def test_a_quiet_start_with_good_tiles_builds_the_builder_or_the_settler():
 def test_a_met_camp_need_stops_further_military():
     met = t6(**{**PRESSED, "camp_wanted": 0, "army": 3})
     got = opening_choice([SLINGER, SETTLER, BUILDER], met)
-    assert got.winner in ("builder", "settler")
+    open_need = opening_choice([SLINGER, SETTLER, BUILDER], t6(**{**PRESSED, "army": 3}))
     assert "camp" not in military_terms(SLINGER, met, S, ProductionWeights())
+    # Without the camp the unit has less to earn.
+    assert got.values["military"] < open_need.values["military"]
 
 
 def test_each_unit_already_available_takes_value_off_the_unit_terms():

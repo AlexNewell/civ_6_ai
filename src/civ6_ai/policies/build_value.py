@@ -159,6 +159,25 @@ class BuildValueSettings:
     # cleared T27).
     camp_success: float = 0.7
     camp_mission_turns: int = 9
+    # Issue 461, a defender in a threatened city, valued by the threat it meets (`threat_term`).
+    # The plan's leftover threat (`CityCover.residual`) over `unmet_residual` is the share of the
+    # threat the assigned defence leaves unmet; production's own `pressed_cover_residual`, where
+    # the plan itself calls a city short, so the two read coverage the same way.
+    unmet_residual: float = ProductionWeights.pressed_cover_residual
+    # Chance the city falls over the horizon when the whole threat is unmet and at full pressure
+    # (nothing assigned, net at `full_pressure`). Assumption, from the loss record
+    # (`docs/research/cities-lost.md`): all 11 war captures were weak defence, none a garrisoned
+    # city held by the plan; so high for an uncovered city and, with `threat_unmet_power`, small
+    # for a covered one. Scaled by the unmet share to that power: the plan's defenders each halve
+    # the pressure (allocator `relief` 0.5), so the chance falls faster than the residual does.
+    # On STD_T1_03 T11-T36 (assigned 2 to 3, residual 1.7 to 4.6 of 8) the capital was never lost.
+    threat_fall_chance: float = 0.8
+    threat_unmet_power: float = 3.0
+
+    @property
+    def threat_scale(self) -> float:
+        """Residual that counts as the whole threat unmet (see `unmet_residual`)."""
+        return max(self.unmet_residual, 1e-9)
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -167,6 +186,19 @@ class BuildValueSettings:
                 continue
             if value < 0 or not math.isfinite(value):
                 raise ValueError(f"Setting {item.name} must be a finite number of at least 0")
+
+
+def settings_for(weights: ProductionWeights) -> BuildValueSettings:
+    """Default valuation settings that read the map and coverage on the active weights' scale.
+
+    The defaults copy production's class defaults; a caller with customised weights (an A/B or a
+    playbook) must value defence on the same thresholds `covered_cities` and the Walls rule use.
+    """
+    return BuildValueSettings(
+        full_pressure=weights.walls_full_pressure,
+        fog_weight=weights.walls_fog_weight,
+        unmet_residual=weights.pressed_cover_residual,
+    )
 
 
 # The settings that are assumptions, not measurements or game rules: `replay_builds.py` lists them
@@ -192,6 +224,8 @@ ASSUMED_SETTINGS = (
     "camp_unblock_share",
     "camp_success",
     "camp_mission_turns",
+    "threat_fall_chance",
+    "threat_unmet_power",
 )
 
 
@@ -418,9 +452,17 @@ def _district_value(
 
 
 def _settler_value(
-    option: OptionInput, inputs: DecisionInputs, s: BuildValueSettings, w: ProductionWeights
+    option: OptionInput,
+    inputs: DecisionInputs,
+    s: BuildValueSettings,
+    w: ProductionWeights,
+    gross: bool = False,
 ) -> BuildValue:
-    """The expected city, from this city's measured yields (see `BuildValueSettings`)."""
+    """The expected city, from this city's measured yields (see `BuildValueSettings`).
+
+    `gross` leaves the citizen the settler costs out: that cost is paid whether or not the settler
+    arrives, so a term that values the settler getting out (relief, a camp that blocks it) takes
+    the city's yields alone (PR 460's review)."""
     gate = ""
     if not inputs.sites_ok:
         gate = "no safe site known"
@@ -451,7 +493,8 @@ def _settler_value(
         benefit *= min(max(inputs.settler_survival, 0.0), 1.0)
     # The settler also takes a citizen, regrown over `settler_pop_regrow_turns`.
     per_citizen = city_yield(inputs, w) / max(inputs.pop, 1)
-    benefit -= per_citizen * s.settler_pop_regrow_turns
+    if not gross:
+        benefit -= per_citizen * s.settler_pop_regrow_turns
     reason = (
         f"expected city {s.new_city_start_share:g} to {s.new_city_mature_share:g} of this city's "
         f"{base:.1f} over {ramp} turns, minus a citizen"
@@ -519,13 +562,61 @@ def replace_sites(inputs: DecisionInputs) -> DecisionInputs:
 
 
 def _expected_city(option: OptionInput, inputs: DecisionInputs, s, w) -> float:
-    """Benefit of the settler's city before its chance of arriving (0 with no yields), for the
-    terms that depend on a settler getting out (a camp that blocks it, a safer route)."""
+    """Gross benefit of the settler's city before its chance of arriving and before the citizen it
+    costs (0 with no yields), for the terms that depend on a settler getting out (a camp that
+    blocks it, a safer route)."""
     data = replace_sites(inputs).to_dict()
     data.update(pressed=False, settler_survival=None, pop=max(inputs.pop, s.min_settler_pop))
     data["settler_cap"] = max(data["settler_cap"], inputs.num_cities + 1)
     settler = OptionInput("UNIT_SETTLER", "UNIT", option.cost, option.turns, None)
-    return _settler_value(settler, DecisionInputs.from_dict(data), s, w).benefit
+    return _settler_value(settler, DecisionInputs.from_dict(data), s, w, gross=True).benefit
+
+
+def unmet_share(inputs: DecisionInputs, s: BuildValueSettings) -> float:
+    """Share of the threat the role plan's assigned defence leaves unmet, 0 to 1 (issue 461).
+
+    Nothing assigned, or no plan to say: all of it. Otherwise the plan's leftover pressure
+    (`reachable_residual`) over `unmet_residual`."""
+    if inputs.assigned_defence is None or inputs.assigned_defence <= 0:
+        return 1.0
+    residual = inputs.reachable_residual
+    if residual is None:
+        return 1.0
+    return min(1.0, max(0.0, residual / s.threat_scale))
+
+
+def threat_term(
+    option: OptionInput, inputs: DecisionInputs, s: BuildValueSettings, w: ProductionWeights
+) -> float | None:
+    """What a defender earns in a threatened city by the threat it meets (issue 461), in
+    yield-turns; None with no threat-map reading (the risk is not measured).
+
+        value = chance the unmet threat takes the city x the unit's share of the strength the
+                unmet part needs x the city's future yield
+
+    - Chance: `threat_fall_chance` x risk (the map's pressure over `full_pressure`, the reach is
+      the map's own) x the unmet share (`unmet_share`: the plan's assigned defence taken off)
+      to `threat_unmet_power`. Falls to nothing once the assigned defence meets the need.
+    - Share: the unit's defence strength over the strength the unmet threat needs (the threat
+      and the unseen part, times the unmet share), at most 1.
+    - Not time-gated by the walls' arrival: the map counts only the units already there, and the
+      plan's defenders hold the city until this one is built. A city with nothing assigned is
+      valued whole, so a really short city's defender is a large value, not a rule.
+    """
+    reading = inputs.reading
+    strength = defence_strength(option.item)
+    if reading is None or strength <= 0:
+        return None
+    pressure = float(reading.get("net", 0.0)) + s.fog_weight * float(reading.get("fog", 0.0))
+    risk = min(1.0, pressure / s.full_pressure) if s.full_pressure > 0 else 1.0
+    unmet = unmet_share(inputs, s)
+    need = (
+        float(reading.get("threat", 0.0)) + s.fog_weight * float(reading.get("fog", 0.0))
+    ) * unmet
+    share = 0.0 if need <= 0 else min(1.0, strength / need)
+    chance = min(1.0, s.threat_fall_chance * risk * unmet**s.threat_unmet_power)
+    city_value = city_yield(inputs, w) * discounted_turns(option.turns, _left(inputs), s)
+    return chance * share * s.fall_loss_share * city_value
 
 
 def military_terms(
@@ -534,7 +625,9 @@ def military_terms(
     """What an early military unit earns, term by term, in yield-turns (issue 459).
 
     - threat: the share of the city's future yield a fall loses, by the threat map (production's
-      own walls reading), the unit's share of cover, as the old defender value.
+      own walls reading), the unit's share of cover, as the old defender value. In a threatened
+      city (issue 461) it is `threat_term` instead: the threat the unit meets net of the defence
+      the plan assigned.
     - boost: Archery's boost when a ranged unit can get the kill (a camp or a hostile in reach).
     - camp: the camp's era moment and the expansion it unblocks, this unit's share of the force
       (1 / units still wanted), so a met need (`camp_wanted` 0) adds nothing.
@@ -546,7 +639,11 @@ def military_terms(
     terms: dict[str, float] = {}
     reading = inputs.reading
     strength = defence_strength(option.item)
-    if reading is not None and strength > 0:
+    if inputs.under_threat or inputs.pressed:
+        threat = threat_term(option, inputs, s, w)
+        if threat is not None:
+            terms["threat"] = threat  # No army decay: the assigned defence is already taken off.
+    elif reading is not None and strength > 0:
         pressure = float(reading.get("net", 0.0)) + s.fog_weight * float(reading.get("fog", 0.0))
         risk = min(1.0, pressure / s.full_pressure) if s.full_pressure > 0 else 1.0
         cover = max(float(reading.get("cover", 0.0)), 0.0)
@@ -613,8 +710,8 @@ def value_option(
     weights: ProductionWeights | None = None,
 ) -> BuildValue:
     """What the option is worth to this city in yield-turns, or no value and the reason."""
-    s = settings or BuildValueSettings()
     w = weights or ProductionWeights()
+    s = settings or settings_for(w)
     item = option.item
     if item in WONDERS:
         return _unvalued("wonder: no yield table; the race estimator's inputs are not logged")
@@ -647,18 +744,34 @@ def is_defence_option(option: OptionInput) -> bool:
 
 @dataclass(frozen=True)
 class OpeningChoice:
-    """The opening's valued options (issue 459): value per candidate item and the winner's kind.
+    """The opening's valued options (issues 459, 461): value per candidate item and the winner.
 
     `winner` is "military", "builder", "settler" or None (no civilian option could be valued).
-    `values` holds the value of the best military unit and of the policy's civilian pick.
+    `values` holds the value of the best military unit and of the policy's civilian pick;
+    `options` the value of every candidate valued (each military unit, the Builder, the Settler);
+    `terms` the best military unit's terms; `threatened` is true when the city is under threat
+    and the defender was valued by the threat it meets.
     """
 
     values: dict[str, float]
     winner: str | None
     military: str | None = None  # The best-valued military item, when one is a candidate.
+    options: dict[str, float] = field(default_factory=dict)
+    terms: dict[str, float] = field(default_factory=dict)
+    threatened: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {"winner": self.winner, "values": {k: round(v, 3) for k, v in self.values.items()}}
+        out: dict[str, Any] = {
+            "winner": self.winner,
+            "values": {k: round(v, 3) for k, v in self.values.items()},
+        }
+        if self.options:
+            out["options"] = {k: round(v, 3) for k, v in self.options.items()}
+        if self.terms:
+            out["terms"] = {k: round(v, 3) for k, v in self.terms.items()}
+        if self.threatened:
+            out["threatened"] = True
+        return out
 
 
 def opening_choice(
@@ -675,11 +788,18 @@ def opening_choice(
     The unit wins when its value is higher; the model's own horizon values every build below its
     cost early on (#400), so the sign is not a gate, the comparison is. With no valued civilian
     option there is no decision (winner None) and the policy's order stands.
+
+    In a threatened city (issue 461) the defender is valued by the threat it meets (`threat_term`),
+    on this same scale; a city with nothing assigned against a real threat has no civilian
+    candidate (the settler and builder score 0 there), so its defender stands first in the policy's
+    order, and the valued figure is logged.
     """
-    s = settings or BuildValueSettings()
     w = weights or ProductionWeights()
+    s = settings or settings_for(w)
+    options = list(options)
     military: tuple[float, str] | None = None
     civil: tuple[float, float, str, str] | None = None  # score, value, kind, item
+    every: dict[str, float] = {}
     for o in options:
         if o.category != "UNIT":
             continue
@@ -688,10 +808,14 @@ def opening_choice(
             if o.score is None or o.score <= 0:
                 continue
             v = value_option(o, inputs, s, w).value
+            if v is not None:
+                every[o.item] = v
             if v is not None and (civil is None or (o.score, v) > civil[:2]):
                 civil = (o.score, v, "settler" if kind == "UNIT_SETTLER" else "builder", o.item)
         elif defence_strength(o.item) > 0 and o.item in COMBAT_UNITS and w.military > 0:
             v = value_option(o, inputs, s, w).value
+            if v is not None:
+                every[o.item] = v
             if v is not None and (military is None or v > military[0]):
                 military = (v, o.item)
     values: dict[str, float] = {}
@@ -700,11 +824,17 @@ def opening_choice(
     if civil is not None:
         values[civil[2]] = civil[1]
     name = military[1] if military is not None else None
+    terms: dict[str, float] = {}
+    if name is not None:
+        best = next(o for o in options if o.item == name)
+        terms = military_terms(best, inputs, s, w)
+    threatened = inputs.under_threat or inputs.pressed
+    extra = {"options": every, "terms": terms, "threatened": threatened}
     if civil is None:
-        return OpeningChoice(values, None, name)
+        return OpeningChoice(values, None, name, **extra)
     if military is not None and military[0] > civil[1]:
-        return OpeningChoice(values, "military", name)
-    return OpeningChoice(values, civil[2], name)
+        return OpeningChoice(values, "military", name, **extra)
+    return OpeningChoice(values, civil[2], name, **extra)
 
 
 @dataclass(frozen=True)

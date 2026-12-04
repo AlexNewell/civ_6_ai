@@ -188,6 +188,19 @@ class BuildValueSettings:
                 raise ValueError(f"Setting {item.name} must be a finite number of at least 0")
 
 
+def settings_for(weights: ProductionWeights) -> BuildValueSettings:
+    """Default valuation settings that read the map and coverage on the active weights' scale.
+
+    The defaults copy production's class defaults; a caller with customised weights (an A/B or a
+    playbook) must value defence on the same thresholds `covered_cities` and the Walls rule use.
+    """
+    return BuildValueSettings(
+        full_pressure=weights.walls_full_pressure,
+        fog_weight=weights.walls_fog_weight,
+        unmet_residual=weights.pressed_cover_residual,
+    )
+
+
 # The settings that are assumptions, not measurements or game rules: `replay_builds.py` lists them
 # and shows a changed pick's value at half and double each.
 ASSUMED_SETTINGS = (
@@ -697,8 +710,8 @@ def value_option(
     weights: ProductionWeights | None = None,
 ) -> BuildValue:
     """What the option is worth to this city in yield-turns, or no value and the reason."""
-    s = settings or BuildValueSettings()
     w = weights or ProductionWeights()
+    s = settings or settings_for(w)
     item = option.item
     if item in WONDERS:
         return _unvalued("wonder: no yield table; the race estimator's inputs are not logged")
@@ -781,8 +794,8 @@ def opening_choice(
     candidate (the settler and builder score 0 there), so its defender stands first in the policy's
     order, and the valued figure is logged.
     """
-    s = settings or BuildValueSettings()
     w = weights or ProductionWeights()
+    s = settings or settings_for(w)
     options = list(options)
     military: tuple[float, str] | None = None
     civil: tuple[float, float, str, str] | None = None  # score, value, kind, item

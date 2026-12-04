@@ -20,6 +20,7 @@ from civ6_ai.policies.build_value import (
     military_terms,
     opening_choice,
     options_from_record,
+    settings_for,
     threat_term,
     unmet_share,
     value_option,
@@ -282,3 +283,20 @@ def test_a_refused_winner_is_replaced_by_the_next_best_valued_option():
     assert game.tried[0] == "UNIT_WARRIOR"
     assert picked is not None and picked.item == "UNIT_SETTLER"
     assert "UNIT_SLINGER" not in game.tried
+
+
+def test_default_valuation_settings_follow_the_active_weights():
+    # Codex on PR 465: a customised coverage threshold must reach the defender's valuation, or
+    # coverage and valuation read the unmet share on different scales.
+    weights = replace(
+        ProductionWeights(),
+        pressed_cover_residual=16.0,
+        walls_full_pressure=12.0,
+        walls_fog_weight=0.25,
+    )
+    s = settings_for(weights)
+    assert s.unmet_residual == 16.0
+    assert s.threat_scale == 16.0
+    assert s.full_pressure == 12.0
+    assert s.fog_weight == 0.25
+    assert settings_for(ProductionWeights()) == BuildValueSettings()

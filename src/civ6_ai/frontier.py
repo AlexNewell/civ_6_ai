@@ -119,7 +119,12 @@ def _window(x: int, y: int, radius: int, w: int | None, h: int | None) -> Iterab
 
 
 def frontier_tiles(
-    store, turns: dict[Tile, int], w: int | None, h: int | None, approach_radius: int
+    store,
+    turns: dict[Tile, int],
+    w: int | None,
+    h: int | None,
+    approach_radius: int,
+    visited: Iterable[Tile] = (),
 ) -> list[Tile]:
     """Revealed, walkable, reachable land next to a tile never read, in a fixed order. `turns` is
     the movement service's field from the scout (water, mountains and refused tiles are absent).
@@ -140,7 +145,7 @@ def frontier_tiles(
         ]
         if near:
             found.add(min(near)[2])
-    return sorted(found)
+    return sorted(found - set(visited))
 
 
 def cluster(tiles: Iterable[Tile], radius: int, w: int | None) -> list[list[Tile]]:

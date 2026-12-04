@@ -177,3 +177,21 @@ def test_unread_count_does_not_depend_on_anchor_order():
     forward = unexplored_behind(store, [a, b], (18, 15), 10, W, None)
     backward = unexplored_behind(store, [b, a], (18, 15), 10, W, None)
     assert forward == backward
+
+
+def test_a_tile_a_scout_stood_on_is_no_frontier_so_it_cannot_flip_between_two():
+    # Live (issue 462): two adjacent tiles each kept an unread neighbour that standing on them never
+    # revealed, so the scout stepped between them every turn. The store never changes here.
+    store = world(rect(4, 9, 4, 12))
+    turns = turn_field(store, (6, 8), 2.0)
+    visited: set = set()
+    here = (9, 8)
+    for _ in range(80):
+        visited.add(here)
+        tiles = [t for t in frontier_tiles(store, turns, W, H, 3, visited) if t != here]
+        if not tiles:
+            break
+        here = tiles[0]
+    else:
+        raise AssertionError("the scout never ran out of frontier tiles to revisit")
+    assert frontier_tiles(store, turns, W, H, 3, visited) == []

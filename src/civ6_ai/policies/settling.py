@@ -1137,6 +1137,7 @@ class SettlingPolicy:
     _fled: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
     _stripped: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _automated: dict[int, int] = field(default_factory=dict, init=False, repr=False)
+    _scout_visited: set[tuple[int, int]] = field(default_factory=set, init=False, repr=False)
     _scout_targets: dict[int, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
     _scout_waits: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     # Shared with production and the expansion log. `run` fills it when it surveys the map.
@@ -2667,6 +2668,7 @@ class SettlingPolicy:
         if movement.terrain is not None:
             turns = movement.turn_field(here, max(1.0, scout.max_moves), foreign)
         use_model = s.frontier.enabled and turns is not None
+        self._scout_visited.add(here)
         if use_model:
             # Issue 462: every reachable land tile on the edge of the unread map, from the
             # terrain store; regions are valued below.
@@ -2678,6 +2680,7 @@ class SettlingPolicy:
                     s.map_width,
                     movement.terrain.map_height,
                     s.frontier.approach_radius,
+                    self._scout_visited,
                 )
                 if self._bad_frontiers.get(p, -1) < turn and p not in taken and p != here
             ]

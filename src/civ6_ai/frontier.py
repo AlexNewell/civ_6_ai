@@ -167,18 +167,19 @@ def unexplored_behind(
     """(unread tiles behind the anchors, land share of the read tiles around them). An unread tile
     is behind when it is nearer an anchor than the origin (our nearest city). The land share is
     0.5 when nothing around is read."""
-    seen: set[Tile] = set()
+    seen: set[Tile] = set()  # Read tiles counted; an unread tile is counted once in `behind`.
+    behind: set[Tile] = set()
     unknown = known = land = 0
     for a in anchors:
         for t in _window(*a, radius, w, h):
-            if t in seen:
-                continue
-            seen.add(t)
             ground = store.get(*t)
             if ground is None:
-                if hex_distance(*t, *a, w) < hex_distance(*t, *origin, w):
+                # Not marked seen on a miss: a later anchor may be the one it is behind.
+                if t not in behind and hex_distance(*t, *a, w) < hex_distance(*t, *origin, w):
+                    behind.add(t)
                     unknown += 1
-            else:
+            elif t not in seen:
+                seen.add(t)
                 known += 1
                 land += 0 if ground.water else 1
     return unknown, (land / known if known else 0.5)

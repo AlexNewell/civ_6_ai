@@ -102,6 +102,9 @@ class ThreatMapSettings:
     vision: int = 1  # A source this close to one of ours, and not seen, is no longer there.
     read_radius: int = 6  # Tiles of terrain read around a source that has none yet.
     read_retry_turns: int = 10  # Turns before an area that revealed nothing new is read again.
+    # Issue 462: the scouts' frontier model reads the terrain store, whose other writers look only
+    # around cities and sources. Ground a scout reveals beyond them is read here, at the scout.
+    scout_read_radius: int = 3  # Scout sight (2) plus one; one read per scout per turn at most.
     # A camp nobody has seen, inferred from where barbarian units first show up (issue 293).
     suspect_sightings: int = 3  # Arrivals from the same area before it is suspected.
     suspect_radius: int = 4  # Arrivals this close to one another are one area.
@@ -1057,6 +1060,7 @@ class ThreatMapHandler:
                 self.map.see_tiles(turn, tiles, baseline)
         await self._read_unit_tiles(game, turn)
         await self._read_ground_around_sources(game, turn)
+        await self._read_ground_around_scouts(game, turn, units)
         if self._dump is not None:
             with self._dump.open("a", encoding="utf-8") as out:
                 out.write(json.dumps(self.map.record(turn, cities, units)) + "\n")
@@ -1097,6 +1101,26 @@ class ThreatMapHandler:
             self.map.see_tiles(turn, tiles)
             if len(self.map.camps()) > before:
                 log.info("Threat map: camp found under a hostile unit at %s,%s", x, y)
+
+    async def _read_ground_around_scouts(self, game: Any, turn: int, units: Iterable[Unit]) -> None:
+        """Terrain around each scout of ours, so the frontier it explores moves outward as it
+        reveals ground beyond the city scan. Skipped where nothing within sight is unread, and a
+        spot that revealed nothing new is not retried for a while (as for sources)."""
+        s = self.settings
+        for u in units:
+            if "SCOUT" not in u.unit_type:
+                continue
+            if self.terrain.unknown_near(u.x, u.y, s.scout_read_radius) == 0:
+                continue
+            if self.terrain.tried_within(u.x, u.y, turn, s.read_retry_turns):
+                continue
+            self.terrain.mark_tried(u.x, u.y, turn)
+            try:
+                self.terrain.learn(await read_area(game, u.x, u.y, s.scout_read_radius))
+            except ConnectionError:
+                raise
+            except Exception:
+                log.exception("Threat map: reading the ground around a scout failed")
 
     async def _read_ground_around_sources(self, game: Any, turn: int) -> None:
         """Terrain around each source, so its reach follows the ground. Terrain doesn't change,

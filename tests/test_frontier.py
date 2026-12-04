@@ -8,6 +8,7 @@ from civ6_ai.frontier import (
     frontier_tiles,
     ordered_targets,
     rank_regions,
+    unexplored_behind,
 )
 from civ6_ai.movement import turn_field
 from civ6_ai.role_allocator import AllocatorSettings
@@ -166,3 +167,13 @@ def test_the_scout_in_std_t1_04_at_t14_is_drawn_north_east_not_west():
     assert west and best.total > max(r.total for r in west)
     assert best.unknown > max(r.unknown for r in west)
     assert ordered_targets(regions, context)[0] == target
+
+
+def test_unread_count_does_not_depend_on_anchor_order():
+    # Codex review: a tile nearer the city than the first anchor to visit it, but nearer a later
+    # anchor than the city, must still count for the later anchor.
+    store = TerrainStore(map_width=W)
+    a, b = (20, 15), (24, 15)
+    forward = unexplored_behind(store, [a, b], (18, 15), 10, W, None)
+    backward = unexplored_behind(store, [b, a], (18, 15), 10, W, None)
+    assert forward == backward

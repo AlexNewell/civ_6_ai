@@ -3157,3 +3157,71 @@ def test_two_units_near_the_settler_only_the_one_on_its_tile_is_reserved_by_the_
         units, [(62, 15)], map_width=74, pairs={7: 262146}, kept_bonus=3.0
     )
     assert got == {524292}
+
+
+# ----- issue 469 v3: Codex's three P2s on efa7ebd, and the camp mission -----
+
+
+def test_the_escort_follows_the_settlers_confirmed_position_after_a_short_flee():
+    # Codex P2 (settling.py:2731): a flee that stops mid-path reports another `now_at`.
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9
+
+    async def short(unit_index, x, y):
+        game.actions.append(("move", unit_index, x, y))
+        return f"MOVING_TO|{x},{y}|from:58,13|now_at:58,12|STOPPED_MID_PATH (moves exhausted)"
+
+    original = game.move_unit
+
+    async def move(unit_index, x, y):
+        return await (short if unit_index == 7 else original)(unit_index, x, y)
+
+    game.move_unit = move
+    run(policy, game)
+    moves = {a[1]: a[2:] for a in game.actions if a[0] == "move"}
+    assert 9 in moves and hex_distance(*moves[9], 58, 12, 74) <= 1
+
+
+def test_no_walking_route_with_terrain_known_is_unreachable():
+    # Codex P2 (settling.py:964): a warrior across water is near by hex and cannot walk there.
+    from civ6_ai.state.reader import build_tile
+    from civ6_ai.terrain import TerrainStore
+
+    store = TerrainStore(map_width=74)
+    store.learn(
+        [
+            build_tile(
+                tile(
+                    x=x, y=10, improvement=None, units=[], is_river=False,
+                    **({"terrain": "TERRAIN_OCEAN"} if x == 11 else {}),
+                )
+            )
+            for x in range(8, 15)
+        ]
+    )  # fmt: skip
+    policy = SettlingPolicy()
+    policy.terrain = store
+    movement = policy._movement()
+    across = build_unit(unit_info(unit_id=9, unit_index=9, x=10, y=10))
+    assert not escort_can_reach(movement, across, (12, 10), 74)
+    bare = SettlingPolicy()._movement()  # No terrain: the hex estimate stands in.
+    assert escort_can_reach(bare, across, (12, 10), 74)
+
+
+def test_a_hurt_guard_on_the_step_is_not_a_replacement_escort():
+    # Codex P2 (settling.py:2240): the survival check applies to the soldier on the step.
+    game, policy = _t32_game()
+    game.data["units"][2] = unit_info(unit_id=4, unit_index=4, x=63, y=24, health=3)
+    game.data["threats"] = [
+        threat_info(unit_type="UNIT_SPEARMAN", x=62, y=24, owner_id=BARBARIANS, combat_strength=25)
+    ]
+    run(policy, game)
+    assert policy.decisions[-1].action == "hold"
+    assert not [a for a in game.actions if a[0] == "move" and a[1] == 7]
+
+
+def test_a_soldier_on_a_camp_mission_is_not_conscripted_as_the_guard():
+    game, policy = _t32_game()
+    policy._movement().committed = {4}
+    run(policy, game)
+    assert not [a for a in game.actions if a[0] == "move" and a[1] == 7]

@@ -397,6 +397,9 @@ class Movement:
     # Issue 469: settler id -> the id of the escort on its trip, written by settling and read by
     # the military allocator, so a settler that fled keeps its escort reserved.
     escorts: dict[int, int] = field(default_factory=dict, init=False, repr=False)
+    # Units on a camp mission this turn, written by the military policy; settling does not take
+    # one as the replacement guard of a settler's step (issue 469).
+    committed: set[int] = field(default_factory=set, init=False, repr=False)
     _cache: dict = field(default_factory=dict, init=False, repr=False)
     _cache_revision: int = field(default=-1, init=False, repr=False)
 

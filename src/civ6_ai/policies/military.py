@@ -1131,6 +1131,12 @@ class MilitaryPolicy:
                 cities, threats, self.defence.at_war, map_width=s.map_width
             )
         mv = self._mv()
+        if self.movement is not None:
+            self.movement.committed = {
+                uid
+                for uid, (_, sent) in self._mission.items()
+                if turn - sent <= s.camp_mission_turns
+            }
         reserved = units_reserved_for_settling(
             units,
             [(c.x, c.y) for c in cities],

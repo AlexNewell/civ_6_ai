@@ -958,10 +958,10 @@ def escort_can_reach(
     if here == tile:
         return True
     moves = max(1.0, escort.max_moves)
+    if movement.terrain is None:
+        return movement.hex_turns(here, tile, moves) <= 1
     got = movement.walk_turns(here, tile, moves)
-    if got is not None:
-        return got <= 1
-    return movement.hex_turns(here, tile, moves) <= 1
+    return got is not None and got <= 1  # With terrain, no route is no reach.
 
 
 def unit_at(x: int, y: int) -> Unit:
@@ -2237,6 +2237,21 @@ class SettlingPolicy:
                     # already guards that tile and the escort cannot stack there. The settler steps
                     # on alone, the soldier is its escort now, and the old one stays adjacent.
                     tile, holder = guard
+                    # The same survival and departure checks as for the escort's own step.
+                    holds, taken, attackers = escort_holds_tile(holder, tile, danger_threats, s)
+                    if attackers and not holds:
+                        record(
+                            "hold",
+                            f"the soldier on {tile} ({holder.unit_type}, {holder.hp} hp) would "
+                            f"not hold it: {attackers} hostile unit(s) can reach it for about "
+                            f"{taken:.0f} damage",
+                            goal,
+                        )
+                        return False
+                    if leaving and self._wait_for_danger(
+                        settler, holder, goal, tile, units, danger_threats, record
+                    ):
+                        return False
                     result = await game.move_unit(settler.unit_index, *tile)
                     if move_succeeded(result):
                         self._movement().escorts[settler.unit_id] = holder.unit_id
@@ -2503,6 +2518,7 @@ class SettlingPolicy:
     def _guarded_step(self, settler, goal, units, escort):
         """The step the route takes when our own soldiers are not counted as in the way, and the
         soldier (not the escort) standing on it; None if no such step or no such soldier."""
+        movement = self._movement()
         others = [u for u in units if not _land_military(u)]
         tile = self._next_step(settler, goal, units=others, escort=escort)
         if tile is None:
@@ -2515,6 +2531,7 @@ class SettlingPolicy:
                 and u.unit_type != SCOUT
                 and u.is_combat
                 and u.unit_id != escort.unit_id
+                and u.unit_id not in movement.committed  # Not pulled off a camp mission.
                 and (u.x, u.y) == tuple(tile)
             ),
             None,
@@ -2728,7 +2745,9 @@ class SettlingPolicy:
                 if claim is not None:
                     self._fled[settler.unit_id] = claim
                 self._end_trip(settler, "fled")
-                follow = await self._escort_follows(game, settler, score.tile, danger, units)
+                ended = re.search(r"now_at:(-?\d+),(-?\d+)", str(result))
+                stands = (int(ended[1]), int(ended[2])) if ended else score.tile
+                follow = await self._escort_follows(game, settler, stands, danger, units)
                 record(
                     "flee",
                     f"{near:g} hostile unit(s) close, retreating to the safest tile "

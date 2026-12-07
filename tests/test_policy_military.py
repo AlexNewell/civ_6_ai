@@ -3505,3 +3505,16 @@ def test_an_escort_that_cannot_reach_the_settler_this_turn_costs_distance_not_a_
         unreachable_cost=4.0,
     )  # fmt: skip
     assert reserved & {1, 3}
+
+
+def test_camp_commitments_are_published_after_this_turns_missions_are_assigned():
+    # Codex P2 on 68b6602: settling runs first next turn and reads what military last published.
+    from civ6_ai.movement import Movement
+
+    game = camp_game(strong_pair(), [barbarian(x=15, y=10, cs=5)])
+    policy = MilitaryPolicy()
+    policy.movement = Movement()
+    run(policy, game)
+    sent = {uid for uid, (_, turn) in policy._mission.items() if turn == 20}
+    assert sent, "the test needs a mission assigned this turn"
+    assert sent <= policy.movement.committed

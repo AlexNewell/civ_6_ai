@@ -2231,7 +2231,7 @@ class SettlingPolicy:
             step = self._next_step(settler, goal, units=units, escort=escort)
             claimed.add(escort.unit_id)
             if step is None:
-                guard = self._guarded_step(settler, goal, units, escort)
+                guard = self._guarded_step(settler, goal, units, escort, claimed)
                 if guard is not None:
                     # Issue 469 (STD_T1_01 T32-39): a friendly soldier stands on the step, so it
                     # already guards that tile and the escort cannot stack there. The settler steps
@@ -2252,6 +2252,7 @@ class SettlingPolicy:
                         settler, holder, goal, tile, units, danger_threats, record
                     ):
                         return False
+                    claimed.add(holder.unit_id)  # No later settler takes it too.
                     result = await game.move_unit(settler.unit_index, *tile)
                     if move_succeeded(result):
                         self._movement().escorts[settler.unit_id] = holder.unit_id
@@ -2515,7 +2516,7 @@ class SettlingPolicy:
             step = line[min(moves, len(line)) - 1] if line else None
         return None if step in avoid or step in occupied else step
 
-    def _guarded_step(self, settler, goal, units, escort):
+    def _guarded_step(self, settler, goal, units, escort, claimed=()):
         """The step the route takes when our own soldiers are not counted as in the way, and the
         soldier (not the escort) standing on it; None if no such step or no such soldier."""
         movement = self._movement()
@@ -2532,6 +2533,7 @@ class SettlingPolicy:
                 and u.is_combat
                 and u.unit_id != escort.unit_id
                 and u.unit_id not in movement.committed  # Not pulled off a camp mission.
+                and u.unit_id not in claimed  # Nor taken by another settler this turn.
                 and (u.x, u.y) == tuple(tile)
             ),
             None,

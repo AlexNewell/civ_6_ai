@@ -1131,12 +1131,6 @@ class MilitaryPolicy:
                 cities, threats, self.defence.at_war, map_width=s.map_width
             )
         mv = self._mv()
-        if self.movement is not None:
-            self.movement.committed = {
-                uid
-                for uid, (_, sent) in self._mission.items()
-                if turn - sent <= s.camp_mission_turns
-            }
         reserved = units_reserved_for_settling(
             units,
             [(c.x, c.y) for c in cities],
@@ -1185,7 +1179,18 @@ class MilitaryPolicy:
         await self._ensure_orders(game, t)
         self._publish_defence(t)
         self._log_offense(t)
+        self._publish_commitments(turn)  # After this turn's missions were assigned.
         log_unit_roles(self, t)  # Issue 416: one role per combat unit, with the reason.
+
+    def _publish_commitments(self, turn: int) -> None:
+        """Hand settling the units on a camp mission (issue 469), as the missions stand at the end
+        of this turn: settling runs first next turn and must not take one as a guard."""
+        if self.movement is not None:
+            self.movement.committed = {
+                uid
+                for uid, (_, sent) in self._mission.items()
+                if turn - sent <= self.settings.camp_mission_turns
+            }
 
     async def _reread(self, game: MilitaryGame, t: _Turn, capped: bool = True) -> None:
         """Read the units and the threats again into the turn: a move may reveal a new target.

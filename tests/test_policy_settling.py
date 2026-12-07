@@ -3225,3 +3225,13 @@ def test_a_soldier_on_a_camp_mission_is_not_conscripted_as_the_guard():
     policy._movement().committed = {4}
     run(policy, game)
     assert not [a for a in game.actions if a[0] == "move" and a[1] == 7]
+
+
+def test_a_soldier_another_settler_already_claimed_is_not_the_replacement_guard():
+    # Codex P2 on 68b6602: two settlers share one units snapshot in a turn.
+    game, policy = _t32_game()
+    units = [build_unit(u) for u in game.data["units"]]
+    settler_ = units[0]
+    escort = units[1]
+    assert policy._guarded_step(settler_, (63, 24), units, escort, set()) is not None
+    assert policy._guarded_step(settler_, (63, 24), units, escort, {4}) is None

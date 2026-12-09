@@ -2053,7 +2053,7 @@ class SettlingPolicy:
             threatened
             and city_tiles
             and (not escorted or outnumbered)
-            and await self._flee(game, settler, city_tiles, record, near, danger, units)
+            and await self._flee(game, settler, city_tiles, record, near, danger, units, claimed)
         ):
             return
         # Issue 291: a settler in a city never flees, but must not walk out into the units the flee
@@ -2722,7 +2722,15 @@ class SettlingPolicy:
         return True
 
     async def _flee(
-        self, game, settler, city_tiles, record, near: int = 0, danger=None, units=()
+        self,
+        game,
+        settler,
+        city_tiles,
+        record,
+        near: int = 0,
+        danger=None,
+        units=(),
+        claimed: set[int] | None = None,
     ) -> bool:
         """Run for the nearest city, or the next nearest when the order is refused. A refusal is
         logged (issue 283: a settler stood in the open with hostile cavalry beside it and nothing
@@ -2734,10 +2742,14 @@ class SettlingPolicy:
         if safest is not None:
             score, scores = safest
             if score.tile == (settler.x, settler.y):
+                # The hold was credited with the escort's reach: bring it over.
+                follow = await self._escort_follows(
+                    game, settler, score.tile, danger, units, claimed
+                )
                 record(
                     "hold",
                     f"{near:g} hostile unit(s) close and no reachable tile is safer than this "
-                    f"one (score {score.total:.1f}, danger {score.danger:g})",
+                    f"one (score {score.total:.1f}, danger {score.danger:g}){follow}",
                     score.tile,
                 )
                 return True
@@ -2749,7 +2761,7 @@ class SettlingPolicy:
                 self._end_trip(settler, "fled")
                 ended = re.search(r"now_at:(-?\d+),(-?\d+)", str(result))
                 stands = (int(ended[1]), int(ended[2])) if ended else score.tile
-                follow = await self._escort_follows(game, settler, stands, danger, units)
+                follow = await self._escort_follows(game, settler, stands, danger, units, claimed)
                 record(
                     "flee",
                     f"{near:g} hostile unit(s) close, retreating to the safest tile "
@@ -2845,7 +2857,9 @@ class SettlingPolicy:
         reach.add((escort.x, escort.y))
         return escort, frozenset(reach)
 
-    async def _escort_follows(self, game, settler, tile, danger, units) -> str:
+    async def _escort_follows(
+        self, game, settler, tile, danger, units, claimed: set[int] | None = None
+    ) -> str:
         """Issue 469: after the settler fled to `tile`, its escort goes there too, or to the tile
         beside it that fewest hostile units can attack. Returns a note for the decision's reason.
         """
@@ -2854,6 +2868,8 @@ class SettlingPolicy:
         escort, reach = self._escort_reach(settler, units, hostiles)
         if escort is None:
             return ""
+        if claimed is not None:
+            claimed.add(escort.unit_id)  # No later settler gathers it again this turn.
         if (escort.x, escort.y) == tile:
             return "; the escort is already there"
         movement = self._movement()

@@ -3235,3 +3235,44 @@ def test_a_soldier_another_settler_already_claimed_is_not_the_replacement_guard(
     escort = units[1]
     assert policy._guarded_step(settler_, (63, 24), units, escort, set()) is not None
     assert policy._guarded_step(settler_, (63, 24), units, escort, {4}) is None
+
+
+def _flee_call(policy, game, claimed, safest=None):
+    from civ6_ai.policies.settling import _Danger
+
+    policy._last_turn = 30
+    units = [build_unit(u) for u in game.data["units"]]
+    foes = [_foe("UNIT_WARRIOR", 55, 12, 8), _foe("UNIT_SCOUT", 58, 14, 3)]
+    danger = _Danger(tuple(foes), 74, movement=policy._movement())
+    if safest is not None:
+        policy._safest_tile = lambda *a, **k: safest
+    seen = []
+    ok = asyncio.run(
+        policy._flee(
+            game, units[0], [(59, 10)], lambda *a, **k: seen.append(a), 2, danger, units, claimed
+        )
+    )
+    return ok, seen
+
+
+def test_the_escort_is_brought_over_when_the_safest_choice_is_to_hold():
+    # Codex P2 on 4982523 (settling.py:2821): holding was credited with the escort's reach, but
+    # the hold branch never moved it.
+    from civ6_ai.policies.settling import FleeScore
+
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9
+    here = FleeScore((58, 13), 0.0, 0.0, 3, 5.0, 5.0)
+    ok, _ = _flee_call(policy, game, set(), safest=(here, [here]))
+    assert ok
+    moved = [a for a in game.actions if a[0] == "move" and a[1] == 9]
+    assert moved and hex_distance(*moved[0][2:], 58, 13, 74) <= 1
+
+
+def test_an_escort_moved_by_the_flee_follow_is_claimed():
+    # Codex P2 on 4982523 (settling.py:2752): a later settler must not gather it again.
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9
+    claimed: set[int] = set()
+    ok, _ = _flee_call(policy, game, claimed)
+    assert ok and 9 in claimed

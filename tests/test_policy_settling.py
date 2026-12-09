@@ -14,6 +14,7 @@ from civ6_ai.policies.settling import (
     NEEDS_LOOK,
     SettlingPolicy,
     SettlingSettings,
+    escort_can_reach,
     frontier_points,
     hex_line,
     loyalty_margin,
@@ -2952,3 +2953,326 @@ def test_a_refused_target_is_dropped_for_the_turn_and_the_next_is_tried():
     )
     run(policy, again)
     assert any(a[0] == "move" for a in again.actions)
+
+
+# ----- issue 469: a fleeing settler keeps its escort (STD_T1_03 T28-T31) -----
+
+
+def _open_store(x0=48, x1=68, y0=3, y1=20):
+    from civ6_ai.state.reader import build_tile
+    from civ6_ai.terrain import TerrainStore
+    from fixtures.civ_state import tile
+
+    store = TerrainStore(map_width=74)
+    store.learn(
+        [
+            build_tile(tile(x=tx, y=ty, improvement=None, units=[], is_river=False))
+            for ty in range(y0, y1)
+            for tx in range(x0, x1)
+        ]
+    )
+    return store
+
+
+def _t30_game(settler_at=(58, 13), escort_at=(56, 12), hostiles=None):
+    """The T30 state of the STD_T1_03 capture: capital (59,10), the settler's escort at (56,12),
+    a hurt Warrior at (58,9), the city garrison, and four hostile units about the settler."""
+    foes = hostiles or [
+        _foe("UNIT_BARBARIAN_HORSEMAN", 60, 10, 10),
+        _foe("UNIT_SLINGER", 55, 11, 5, 15),
+        _foe("UNIT_SCOUT", 58, 14, 3),
+        _foe("UNIT_WARRIOR", 55, 12, 8),
+    ]
+    units = [
+        settler(x=settler_at[0], y=settler_at[1], moves_remaining=2.0),
+        unit_info(unit_id=9, unit_index=9, x=escort_at[0], y=escort_at[1]),
+        unit_info(unit_id=5, unit_index=5, x=58, y=9, health=60),
+        unit_info(unit_id=6, unit_index=6, x=59, y=10),
+    ]
+    game = make_game(
+        units,
+        cities=[city_info(x=59, y=10, buildings=[])],
+        threats=[
+            threat_info(
+                unit_type=f.unit_type, x=f.x, y=f.y, owner_id=BARBARIANS,
+                combat_strength=f.combat_strength, ranged_strength=f.ranged_strength,
+            )
+            for f in foes
+        ],
+        sites=[site(56, 12, food=40)],
+        turn=30,
+    )  # fmt: skip
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    policy.terrain = _open_store()
+    return game, policy
+
+
+def test_the_escort_follows_a_fleeing_settler_to_within_one_tile():
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9  # Its escort since T25-27 (`escort_move`).
+    run(policy, game)
+    decision = policy.decisions[-1]
+    assert decision.action == "flee"
+    moves = {a[1]: a[2:] for a in game.actions if a[0] == "move"}
+    assert 9 in moves, "the escort stayed behind (issue 469: act none, 3 tiles off)"
+    assert hex_distance(*moves[7], *moves[9], 74) <= 1
+    assert "escort 9 follows" in decision.reason
+
+
+def test_a_flee_target_prefers_a_tile_the_escort_can_also_reach():
+    # The same layout with the escort too far to help: the settler's pick ignores it; with the
+    # escort in reach, the pick is one the escort stands on or beside this turn.
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9
+    run(policy, game)
+    chosen = next(a for a in game.actions if a[0] == "move" and a[1] == 7)[2:]
+    escort = build_unit(unit_info(unit_id=9, unit_index=9, x=56, y=12))
+    movement = policy._movement()
+    reach = {t for t, n in movement.turn_field((56, 12), 2.0).items() if n <= 1}
+    assert chosen in reach or any(n in reach for n in neighbours(*chosen, 74))
+    assert escort_can_reach(movement, escort, (56, 12), 74)
+    assert not escort_can_reach(movement, escort, (60, 9), 74)
+
+
+def test_the_flee_score_credits_a_tile_beside_the_escorts_reach():
+    from civ6_ai.policies.settling import flee_tile_score
+
+    s = SettlingSettings()
+    reach = {(56, 12), (57, 12)}
+    near = flee_tile_score((58, 12), [], [], [(59, 10)], s, reach)
+    far = flee_tile_score((59, 12), [], [], [(59, 10)], s, reach)
+    assert near.escort == s.flee_escort_gain and far.escort == 0.0 and near.total > far.total
+
+
+def test_a_tile_one_hostile_reaches_still_wins_with_the_escort_but_two_do_not():
+    from civ6_ai.policies.settling import flee_tile_score
+
+    s = SettlingSettings()
+    reach = {(58, 12)}
+    one = flee_tile_score((58, 12), [{(58, 12)}], [], [(59, 10)], s, reach)
+    two = flee_tile_score((58, 12), [{(58, 12)}, {(58, 12)}], [], [(59, 10)], s, reach)
+    bare = flee_tile_score((60, 12), [], [], [(59, 10)], s, reach)
+    assert one.total > bare.total - s.flee_cover_gain * 2  # Weighed, not forbidden.
+    assert two.total < one.total
+
+
+def test_the_settler_escort_distance_is_logged_each_trip_turn(caplog):
+    game, policy = _t30_game(settler_at=(58, 12), escort_at=(56, 12))
+    policy._movement().escorts[7] = 9
+    with caplog.at_level(logging.INFO, logger="civ6_ai.policies.settling"):
+        run(policy, game)
+    rows = [
+        json.loads(r.message.split(" ", 1)[1])
+        for r in caplog.records
+        if r.message.startswith("settler_escort_gap")
+    ]
+    assert rows and rows[0]["gap"] == 2 and rows[0]["escort"] == 9 and rows[0]["turn"] == 30
+
+
+def _t32_game(holder_at=(63, 24)):
+    """STD_T1_01 T32 (PR 470 v1): the settler and its escort (id 9) stacked on (64,24), one step
+    from the site (63,24), where another of our soldiers (id 4, on a camp errand) stands; a
+    spearman and a scout near make the route threatened."""
+    units = [
+        settler(x=64, y=24, moves_remaining=2.0),
+        unit_info(unit_id=9, unit_index=9, x=64, y=24),
+        unit_info(unit_id=4, unit_index=4, x=holder_at[0], y=holder_at[1]),
+    ]
+    game = make_game(
+        units,
+        cities=[city_info(x=66, y=25, buildings=[])],
+        threats=[
+            threat_info(unit_type="UNIT_SPEARMAN", x=66, y=23, owner_id=BARBARIANS),
+            threat_info(unit_type="UNIT_SCOUT", x=63, y=22, owner_id=BARBARIANS, combat_strength=3),
+        ],
+        sites=[site(63, 24, food=40)],
+        turn=32,
+    )
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    policy.terrain = _open_store(55, 74, 15, 32)
+    return game, policy
+
+
+def test_a_friendly_soldier_on_the_step_guards_it_and_the_settler_steps_on():
+    game, policy = _t32_game()
+    run(policy, game)
+    decision = policy.decisions[-1]
+    assert decision.action != "hold", decision.reason  # v1 held 7 turns: "every step refused"
+    moved = [a for a in game.actions if a[0] == "move" and a[1] == 7]
+    assert moved and moved[0][2:] == (63, 24)
+    assert policy._movement().escorts[7] == 4  # The soldier standing there is its escort now.
+
+
+def test_the_escort_still_leads_when_nobody_holds_the_step():
+    game, policy = _t32_game(holder_at=(60, 20))
+    run(policy, game)
+    assert policy.decisions[-1].action == "escort_move"
+    assert {a[1] for a in game.actions if a[0] == "move"} == {7, 9}
+
+
+def test_a_kept_escort_is_a_cost_not_a_lock():
+    # STD_T1_04 T53-56: the old escort stood 5 tiles off and could not reach the settler; a unit
+    # 1 tile away that can reach it takes the job. The escort of a trip 2 tiles off is kept.
+    from civ6_ai.policies.settling import units_reserved_for_settling
+
+    units = [
+        build_unit(u)
+        for u in (
+            settler(x=67, y=13),
+            unit_info(unit_id=9, unit_index=9, x=69, y=16),
+            unit_info(unit_id=5, unit_index=5, x=67, y=14),
+        )
+    ]
+    reach = lambda u, st: u.unit_id == 5  # noqa: E731
+    far = units_reserved_for_settling(
+        units, [(62, 15)], map_width=74, pairs={7: 9}, reach=reach, unreachable_cost=4.0,
+        kept_bonus=3.0,
+    )  # fmt: skip
+    assert far == {5}
+    near = units_reserved_for_settling(
+        units, [(62, 15)], map_width=74, pairs={7: 9}, reach=lambda u, st: True,
+        unreachable_cost=4.0, kept_bonus=1.0,
+    )  # fmt: skip
+    assert near == {5}  # Distance 1 against 4 less the bonus 1: still the nearer.
+    kept = units_reserved_for_settling(
+        units, [(62, 15)], map_width=74, pairs={7: 9}, reach=lambda u, st: True,
+        unreachable_cost=4.0, kept_bonus=5.0,
+    )  # fmt: skip
+    assert kept == {9}  # A larger kept bonus is the tunable that keeps the old escort.
+
+
+def test_two_units_near_the_settler_only_the_one_on_its_tile_is_reserved_by_the_pair():
+    # STD_T1_04 T47-48: the old escort stood beside the settler, a new one on its tile.
+    from civ6_ai.policies.settling import units_reserved_for_settling
+
+    units = [
+        build_unit(u)
+        for u in (
+            settler(x=68, y=17),
+            unit_info(unit_id=262146, unit_index=2, x=67, y=17),
+            unit_info(unit_id=524292, unit_index=4, x=68, y=17),
+        )
+    ]
+    got = units_reserved_for_settling(
+        units, [(62, 15)], map_width=74, pairs={7: 262146}, kept_bonus=3.0
+    )
+    assert got == {524292}
+
+
+# ----- issue 469 v3: Codex's three P2s on efa7ebd, and the camp mission -----
+
+
+def test_the_escort_follows_the_settlers_confirmed_position_after_a_short_flee():
+    # Codex P2 (settling.py:2731): a flee that stops mid-path reports another `now_at`.
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9
+
+    async def short(unit_index, x, y):
+        game.actions.append(("move", unit_index, x, y))
+        return f"MOVING_TO|{x},{y}|from:58,13|now_at:58,12|STOPPED_MID_PATH (moves exhausted)"
+
+    original = game.move_unit
+
+    async def move(unit_index, x, y):
+        return await (short if unit_index == 7 else original)(unit_index, x, y)
+
+    game.move_unit = move
+    run(policy, game)
+    moves = {a[1]: a[2:] for a in game.actions if a[0] == "move"}
+    assert 9 in moves and hex_distance(*moves[9], 58, 12, 74) <= 1
+
+
+def test_no_walking_route_with_terrain_known_is_unreachable():
+    # Codex P2 (settling.py:964): a warrior across water is near by hex and cannot walk there.
+    from civ6_ai.state.reader import build_tile
+    from civ6_ai.terrain import TerrainStore
+
+    store = TerrainStore(map_width=74)
+    store.learn(
+        [
+            build_tile(
+                tile(
+                    x=x, y=10, improvement=None, units=[], is_river=False,
+                    **({"terrain": "TERRAIN_OCEAN"} if x == 11 else {}),
+                )
+            )
+            for x in range(8, 15)
+        ]
+    )  # fmt: skip
+    policy = SettlingPolicy()
+    policy.terrain = store
+    movement = policy._movement()
+    across = build_unit(unit_info(unit_id=9, unit_index=9, x=10, y=10))
+    assert not escort_can_reach(movement, across, (12, 10), 74)
+    bare = SettlingPolicy()._movement()  # No terrain: the hex estimate stands in.
+    assert escort_can_reach(bare, across, (12, 10), 74)
+
+
+def test_a_hurt_guard_on_the_step_is_not_a_replacement_escort():
+    # Codex P2 (settling.py:2240): the survival check applies to the soldier on the step.
+    game, policy = _t32_game()
+    game.data["units"][2] = unit_info(unit_id=4, unit_index=4, x=63, y=24, health=3)
+    game.data["threats"] = [
+        threat_info(unit_type="UNIT_SPEARMAN", x=62, y=24, owner_id=BARBARIANS, combat_strength=25)
+    ]
+    run(policy, game)
+    assert policy.decisions[-1].action == "hold"
+    assert not [a for a in game.actions if a[0] == "move" and a[1] == 7]
+
+
+def test_a_soldier_on_a_camp_mission_is_not_conscripted_as_the_guard():
+    game, policy = _t32_game()
+    policy._movement().committed = {4}
+    run(policy, game)
+    assert not [a for a in game.actions if a[0] == "move" and a[1] == 7]
+
+
+def test_a_soldier_another_settler_already_claimed_is_not_the_replacement_guard():
+    # Codex P2 on 68b6602: two settlers share one units snapshot in a turn.
+    game, policy = _t32_game()
+    units = [build_unit(u) for u in game.data["units"]]
+    settler_ = units[0]
+    escort = units[1]
+    assert policy._guarded_step(settler_, (63, 24), units, escort, set()) is not None
+    assert policy._guarded_step(settler_, (63, 24), units, escort, {4}) is None
+
+
+def _flee_call(policy, game, claimed, safest=None):
+    from civ6_ai.policies.settling import _Danger
+
+    policy._last_turn = 30
+    units = [build_unit(u) for u in game.data["units"]]
+    foes = [_foe("UNIT_WARRIOR", 55, 12, 8), _foe("UNIT_SCOUT", 58, 14, 3)]
+    danger = _Danger(tuple(foes), 74, movement=policy._movement())
+    if safest is not None:
+        policy._safest_tile = lambda *a, **k: safest
+    seen = []
+    ok = asyncio.run(
+        policy._flee(
+            game, units[0], [(59, 10)], lambda *a, **k: seen.append(a), 2, danger, units, claimed
+        )
+    )
+    return ok, seen
+
+
+def test_the_escort_is_brought_over_when_the_safest_choice_is_to_hold():
+    # Codex P2 on 4982523 (settling.py:2821): holding was credited with the escort's reach, but
+    # the hold branch never moved it.
+    from civ6_ai.policies.settling import FleeScore
+
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9
+    here = FleeScore((58, 13), 0.0, 0.0, 3, 5.0, 5.0)
+    ok, _ = _flee_call(policy, game, set(), safest=(here, [here]))
+    assert ok
+    moved = [a for a in game.actions if a[0] == "move" and a[1] == 9]
+    assert moved and hex_distance(*moved[0][2:], 58, 13, 74) <= 1
+
+
+def test_an_escort_moved_by_the_flee_follow_is_claimed():
+    # Codex P2 on 4982523 (settling.py:2752): a later settler must not gather it again.
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9
+    claimed: set[int] = set()
+    ok, _ = _flee_call(policy, game, claimed)
+    assert ok and 9 in claimed

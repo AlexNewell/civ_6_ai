@@ -72,6 +72,8 @@ from civ6_ai.policies.game_data import COMBAT_UNITS
 from civ6_ai.policies.settling import (
     _SEA_UNITS,
     SCOUT,
+    SettlingSettings,
+    escort_can_reach,
     neighbours,
     spare_garrison_tiles,
     units_reserved_for_settling,
@@ -1128,8 +1130,22 @@ class MilitaryPolicy:
             lone_ok = spare_garrison_tiles(
                 cities, threats, self.defence.at_war, map_width=s.map_width
             )
+        mv = self._mv()
         reserved = units_reserved_for_settling(
-            units, [(c.x, c.y) for c in cities], map_width=s.map_width, lone_ok=lone_ok
+            units,
+            [(c.x, c.y) for c in cities],
+            map_width=s.map_width,
+            lone_ok=lone_ok,
+            # Issue 469: a settler that fled keeps the escort of its trip, and an escort is not
+            # named when it cannot walk to the settler this turn.
+            pairs=self.movement.escorts if self.movement is not None else None,
+            reach=(
+                (lambda u, st: escort_can_reach(mv, u, (st.x, st.y), s.map_width))
+                if mv is not None
+                else None
+            ),
+            unreachable_cost=SettlingSettings.escort_unreachable_cost,
+            kept_bonus=SettlingSettings.escort_kept_bonus,
         )
         mine = [u for u in mine if u.unit_id not in reserved]
         t = _Turn(turn, tuple(units), cities, threats, mine, reserved)
@@ -1163,7 +1179,18 @@ class MilitaryPolicy:
         await self._ensure_orders(game, t)
         self._publish_defence(t)
         self._log_offense(t)
+        self._publish_commitments(turn)  # After this turn's missions were assigned.
         log_unit_roles(self, t)  # Issue 416: one role per combat unit, with the reason.
+
+    def _publish_commitments(self, turn: int) -> None:
+        """Hand settling the units on a camp mission (issue 469), as the missions stand at the end
+        of this turn: settling runs first next turn and must not take one as a guard."""
+        if self.movement is not None:
+            self.movement.committed = {
+                uid
+                for uid, (_, sent) in self._mission.items()
+                if turn - sent <= self.settings.camp_mission_turns
+            }
 
     async def _reread(self, game: MilitaryGame, t: _Turn, capped: bool = True) -> None:
         """Read the units and the threats again into the turn: a move may reveal a new target.

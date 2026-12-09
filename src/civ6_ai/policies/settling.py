@@ -20,7 +20,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Protocol
 
@@ -198,6 +198,22 @@ class SettlingSettings:
     flee_city_gain: float = 3.0
     flee_cover_gain: float = 1.5
     flee_distance_cost: float = 0.4
+    # Issue 469 (STD_T1_03 T28-31, two runs): the settler fled three tiles and its escort stayed
+    # behind, then the escort was handed to another job and the settler was captured. A tile the
+    # settler's own escort can stand on or beside this turn is worth `flee_escort_gain` (about one
+    # hostile's `flee_danger_weight`: a tile a single hostile reaches is still taken when the
+    # escort holds it, a tile two reach is not), and the escort follows the settler there. A
+    # settler with no escort in reach scores as before.
+    flee_escort_gain: float = 5.0
+    # The nearest combat unit is the settler's escort (`find_escort`), but one that cannot walk
+    # to the settler this turn costs `escort_unreachable_cost` more tiles of distance (issue 469:
+    # a hurt Warrior 4 tiles off was named while the real escort was 3 away). Weighted, not a
+    # filter: with nothing reachable the nearest is still taken.
+    escort_unreachable_cost: float = 4.0
+    # The escort a trip already has is preferred over a nearer unit by this many tiles of
+    # distance (issue 469): v1 reserved it outright, which kept an escort that could no longer
+    # help (STD_T1_04). A cost, so a unit much nearer and able to reach the settler still wins.
+    escort_kept_bonus: float = 3.0
     escort_search_radius: int = 5
     scout_threat_radius: int = 2
     # Issue 288: a hostile unit seen near a site and now out of sight has not gone, it is in the
@@ -721,6 +737,7 @@ class FleeScore:
     cover: float  # City and friendly soldiers on or beside it.
     distance: int  # Tiles from the nearest city.
     total: float
+    escort: float = 0.0  # Gain for a tile the settler's escort can stand on or beside this turn.
 
 
 def flee_tile_score(
@@ -729,17 +746,25 @@ def flee_tile_score(
     soldiers: Iterable[tuple[int, int]],
     cities: Iterable[tuple[int, int]],
     s: "SettlingSettings",
+    escort_reach: Collection[tuple[int, int]] | None = None,
 ) -> FleeScore:
     """Weigh ending the turn on `tile`: `hostile_reaches` are the tiles each hostile can attack
-    next turn, `soldiers` the tiles of our combat units, `cities` the tiles of our cities."""
+    next turn, `soldiers` the tiles of our combat units, `cities` the tiles of our cities.
+    `escort_reach` (issue 469) is where the settler's escort can end its turn: a tile in it or
+    beside one of its tiles earns `flee_escort_gain`; `soldiers` then leaves the escort out."""
     cities = list(cities)
     danger = float(sum(1 for r in hostile_reaches if tile in r))
     cover = s.flee_city_gain if tile in cities else 0.0
     beside = sum(1 for p in soldiers if hex_distance(*tile, *p, s.map_width) <= 1)
     cover += s.flee_cover_gain * min(beside, 2)
     distance = min((hex_distance(*tile, *c, s.map_width) for c in cities), default=0)
-    total = cover - s.flee_danger_weight * danger - s.flee_distance_cost * distance
-    return FleeScore(tile, danger, cover, distance, total)
+    escort = 0.0
+    if escort_reach and (
+        tile in escort_reach or any(n in escort_reach for n in neighbours(*tile, s.map_width))
+    ):
+        escort = s.flee_escort_gain
+    total = cover + escort - s.flee_danger_weight * danger - s.flee_distance_cost * distance
+    return FleeScore(tile, danger, cover, distance, total, escort)
 
 
 def garrison_may_leave(
@@ -824,14 +849,26 @@ def find_escort(
     radius: int,
     map_width: int | None = STANDARD_MAP_WIDTH,
     lone_ok: Collection[tuple[int, int]] = (),
+    reach: Callable[[Unit], bool] | None = None,
+    unreachable_cost: float = 0.0,
+    preferred: int | None = None,
+    preferred_bonus: float = 0.0,
 ) -> Unit | None:
     """The nearest combat unit that can leave to escort `settler`, or None.
 
     Never a scout, a ship, a unit in `claimed`, or the only combat unit in a city, unless that
-    city is in `lone_ok` (its threat is limited). A unit that leaves a spare is preferred.
+    city is in `lone_ok` (its threat is limited). A unit that leaves a spare is preferred. With
+    `reach` (can this unit get to the settler this turn), one that cannot counts
+    `unreachable_cost` tiles further away (issue 469), so a nearer unit that can reach wins.
     """
     city_tiles = set(city_tiles)
-    combat = [u for u in units if _land_military(u) and u.can_move and u.unit_id not in claimed]
+    combat = [
+        u
+        for u in units
+        if _land_military(u)
+        and (u.can_move or u.unit_id == preferred)  # The kept escort may have moved already.
+        and u.unit_id not in claimed
+    ]
     garrisons: dict[tuple[int, int], int] = {}
     for u in combat:
         garrisons[u.x, u.y] = garrisons.get((u.x, u.y), 0) + 1
@@ -849,13 +886,12 @@ def find_escort(
     def strips(u: Unit) -> bool:
         return (u.x, u.y) in city_tiles and garrisons[u.x, u.y] == 1
 
-    usable.sort(
-        key=lambda u: (
-            strips(u),
-            hex_distance(u.x, u.y, settler.x, settler.y, map_width),
-            u.unit_id,
-        )
-    )
+    def cost(u: Unit) -> float:
+        far = float(hex_distance(u.x, u.y, settler.x, settler.y, map_width))
+        far += unreachable_cost if reach is not None and not reach(u) else 0.0
+        return far - (preferred_bonus if u.unit_id == preferred else 0.0)
+
+    usable.sort(key=lambda u: (strips(u), cost(u), u.unit_id))
     return usable[0] if usable else None
 
 
@@ -865,8 +901,18 @@ def units_reserved_for_settling(
     radius: int = SettlingSettings.escort_search_radius,
     map_width: int | None = STANDARD_MAP_WIDTH,
     lone_ok: Collection[tuple[int, int]] = (),
+    pairs: Mapping[int, int] | None = None,
+    reach: Callable[[Unit, Unit], bool] | None = None,
+    unreachable_cost: float = 0.0,
+    kept_bonus: float = 0.0,
 ) -> frozenset[int]:
     """Ids of the units settling may use: scouts, and the escort each settler would take.
+
+    Issue 469: `pairs` maps a settler to the escort of its trip. Settling has often moved the
+    settler (a flee) before this is asked, and the nearest unit to where it now stands is not
+    always its escort: that escort is preferred by `kept_bonus` tiles of distance while the
+    settler is outside a city (a cost: a much nearer unit that can reach still wins).
+    `reach(unit, settler)` and `unreachable_cost` are as in `find_escort`.
 
     Other policies must leave these alone. A settler counts whether or not it has moves left,
     because settling may already have moved it and its escort this turn. Every combat unit that
@@ -885,10 +931,37 @@ def units_reserved_for_settling(
     for settler in settlers:
         if (settler.x, settler.y) in on_road:
             continue  # Already travelling with an escort, as `_settle` also reads it.
-        escort = find_escort(settler, units, city_tiles, reserved, radius, map_width, lone_ok)
+        escort = find_escort(
+            settler,
+            units,
+            city_tiles,
+            reserved,
+            radius,
+            map_width,
+            lone_ok,
+            (lambda u, settler=settler: reach(u, settler)) if reach is not None else None,
+            unreachable_cost,
+            None if (settler.x, settler.y) in city_tiles else (pairs or {}).get(settler.unit_id),
+            kept_bonus,
+        )
         if escort is not None:
             reserved.add(escort.unit_id)
     return frozenset(reserved)
+
+
+def escort_can_reach(
+    movement: "Movement", escort: Unit, tile: tuple[int, int], map_width: int | None
+) -> bool:
+    """Whether `escort` can be on `tile` by the end of this turn: the shared movement service's
+    walk (issue 469, no new hex-as-walk logic); the hex estimate only with no terrain."""
+    here = (escort.x, escort.y)
+    if here == tile:
+        return True
+    moves = max(1.0, escort.max_moves)
+    if movement.terrain is None:
+        return movement.hex_turns(here, tile, moves) <= 1
+    got = movement.walk_turns(here, tile, moves)
+    return got is not None and got <= 1  # With terrain, no route is no reach.
 
 
 def unit_at(x: int, y: int) -> Unit:
@@ -1865,10 +1938,18 @@ class SettlingPolicy:
         # Live: barbarians shadowed an escorted settler for turns, so every site near it was
         # "hostile unit near the site" and it never founded. A settler with a combat unit on its
         # own tile has the escort the threat rules are there to demand, so it may found.
-        escorted = any(
-            u.is_combat and (u.x, u.y) == (settler.x, settler.y) and u.unit_type != SCOUT
-            for u in units
+        on_tile_escort = next(
+            (
+                u
+                for u in sorted(units, key=lambda u: u.unit_id)
+                if u.is_combat and (u.x, u.y) == (settler.x, settler.y) and u.unit_type != SCOUT
+            ),
+            None,
         )
+        escorted = on_tile_escort is not None
+        if on_tile_escort is not None and (settler.x, settler.y) not in city_tiles:
+            self._movement().escorts[settler.unit_id] = on_tile_escort.unit_id
+        self._log_escort_gap(settler, units, turn, city_tiles)
         candidates = self._candidates(
             settler,
             exploration,
@@ -1972,7 +2053,7 @@ class SettlingPolicy:
             threatened
             and city_tiles
             and (not escorted or outnumbered)
-            and await self._flee(game, settler, city_tiles, record, near, danger, units)
+            and await self._flee(game, settler, city_tiles, record, near, danger, units, claimed)
         ):
             return
         # Issue 291: a settler in a city never flees, but must not walk out into the units the flee
@@ -2150,6 +2231,41 @@ class SettlingPolicy:
             step = self._next_step(settler, goal, units=units, escort=escort)
             claimed.add(escort.unit_id)
             if step is None:
+                guard = self._guarded_step(settler, goal, units, escort, claimed)
+                if guard is not None:
+                    # Issue 469 (STD_T1_01 T32-39): a friendly soldier stands on the step, so it
+                    # already guards that tile and the escort cannot stack there. The settler steps
+                    # on alone, the soldier is its escort now, and the old one stays adjacent.
+                    tile, holder = guard
+                    # The same survival and departure checks as for the escort's own step.
+                    holds, taken, attackers = escort_holds_tile(holder, tile, danger_threats, s)
+                    if attackers and not holds:
+                        record(
+                            "hold",
+                            f"the soldier on {tile} ({holder.unit_type}, {holder.hp} hp) would "
+                            f"not hold it: {attackers} hostile unit(s) can reach it for about "
+                            f"{taken:.0f} damage",
+                            goal,
+                        )
+                        return False
+                    if leaving and self._wait_for_danger(
+                        settler, holder, goal, tile, units, danger_threats, record
+                    ):
+                        return False
+                    claimed.add(holder.unit_id)  # No later settler takes it too.
+                    result = await game.move_unit(settler.unit_index, *tile)
+                    if move_succeeded(result):
+                        self._movement().escorts[settler.unit_id] = holder.unit_id
+                        self._note_arrival(settler, goal, result)
+                        record(
+                            "escort_move",
+                            f"a friendly {holder.unit_type} holds {tile}, so it guards the "
+                            "settler there",
+                            goal,
+                            result,
+                        )
+                        return True
+                    self._refuse(settler, tile, result)
                 record("hold", "every step towards the site was refused", goal)
                 return False
             # Issue 291: the escort must be able to hold the tile the pair ends this turn on.
@@ -2312,8 +2428,49 @@ class SettlingPolicy:
         if trip is not None and trip.goal == tuple(goal):
             trips.arrived(settler.unit_id, self._last_turn)
 
+    def _log_escort_gap(self, settler, units, turn: int, city_tiles) -> None:
+        """Issue 469: the settler-escort distance at the start of each turn of a trip (the turn's
+        moves have not been made), so a pair that came apart is in the log."""
+        escort = self._trip_escort(settler, units, movable=False)
+        if escort is None or (settler.x, settler.y) in city_tiles:
+            return
+        log.info(
+            "settler_escort_gap %s",
+            json.dumps(
+                {
+                    "turn": turn,
+                    "settler": settler.unit_id,
+                    "escort": escort.unit_id,
+                    "gap": hex_distance(
+                        settler.x, settler.y, escort.x, escort.y, self.settings.map_width
+                    ),
+                    "settler_at": [settler.x, settler.y],
+                    "escort_at": [escort.x, escort.y],
+                    "escort_hp": escort.hp,
+                },
+                sort_keys=True,
+            ),
+        )
+
+    def _trip_escort(self, settler, units, movable: bool = True) -> Unit | None:
+        """The combat unit travelling with `settler`: the one on its tile, else the escort its
+        trip was given (`Movement.escorts`). With `movable`, one that has no moves left is None."""
+        mate_id = self._movement().escorts.get(settler.unit_id)
+        found = None
+        for u in sorted(units, key=lambda u: u.unit_id):
+            if not (_land_military(u) and u.unit_type != SCOUT):
+                continue
+            on_tile = (u.x, u.y) == (settler.x, settler.y)
+            if (on_tile or u.unit_id == mate_id) and (found is None or on_tile):
+                found = u
+        if found is not None and movable and not found.can_move:
+            return None
+        return found
+
     def _end_trip(self, settler, outcome: str) -> None:
         """Close a trip the settler no longer follows (founded, no site, fled)."""
+        if outcome != "fled":
+            self._movement().escorts.pop(settler.unit_id, None)
         trips = self._movement().trips
         trips.observe(settler.unit_id, (settler.x, settler.y), self._last_turn)
         trips.abandon(settler.unit_id, self._last_turn, outcome)
@@ -2358,6 +2515,30 @@ class SettlingPolicy:
         else:
             step = line[min(moves, len(line)) - 1] if line else None
         return None if step in avoid or step in occupied else step
+
+    def _guarded_step(self, settler, goal, units, escort, claimed=()):
+        """The step the route takes when our own soldiers are not counted as in the way, and the
+        soldier (not the escort) standing on it; None if no such step or no such soldier."""
+        movement = self._movement()
+        others = [u for u in units if not _land_military(u)]
+        tile = self._next_step(settler, goal, units=others, escort=escort)
+        if tile is None:
+            return None
+        holder = next(
+            (
+                u
+                for u in sorted(units, key=lambda u: u.unit_id)
+                if _land_military(u)
+                and u.unit_type != SCOUT
+                and u.is_combat
+                and u.unit_id != escort.unit_id
+                and u.unit_id not in movement.committed  # Not pulled off a camp mission.
+                and u.unit_id not in claimed  # Nor taken by another settler this turn.
+                and (u.x, u.y) == tuple(tile)
+            ),
+            None,
+        )
+        return (tuple(tile), holder) if holder is not None else None
 
     def _order_key(self, escort, dest, units) -> tuple:
         crowd = sum(1 for u in units if _holds_tile(u) and (u.x, u.y) == tuple(dest))
@@ -2541,7 +2722,15 @@ class SettlingPolicy:
         return True
 
     async def _flee(
-        self, game, settler, city_tiles, record, near: int = 0, danger=None, units=()
+        self,
+        game,
+        settler,
+        city_tiles,
+        record,
+        near: int = 0,
+        danger=None,
+        units=(),
+        claimed: set[int] | None = None,
     ) -> bool:
         """Run for the nearest city, or the next nearest when the order is refused. A refusal is
         logged (issue 283: a settler stood in the open with hostile cavalry beside it and nothing
@@ -2553,10 +2742,14 @@ class SettlingPolicy:
         if safest is not None:
             score, scores = safest
             if score.tile == (settler.x, settler.y):
+                # The hold was credited with the escort's reach: bring it over.
+                follow = await self._escort_follows(
+                    game, settler, score.tile, danger, units, claimed
+                )
                 record(
                     "hold",
                     f"{near:g} hostile unit(s) close and no reachable tile is safer than this "
-                    f"one (score {score.total:.1f}, danger {score.danger:g})",
+                    f"one (score {score.total:.1f}, danger {score.danger:g}){follow}",
                     score.tile,
                 )
                 return True
@@ -2566,11 +2759,15 @@ class SettlingPolicy:
                 if claim is not None:
                     self._fled[settler.unit_id] = claim
                 self._end_trip(settler, "fled")
+                ended = re.search(r"now_at:(-?\d+),(-?\d+)", str(result))
+                stands = (int(ended[1]), int(ended[2])) if ended else score.tile
+                follow = await self._escort_follows(game, settler, stands, danger, units, claimed)
                 record(
                     "flee",
                     f"{near:g} hostile unit(s) close, retreating to the safest tile "
                     f"(score {score.total:.1f}: danger {score.danger:g}, cover {score.cover:g}, "
-                    f"{score.distance} from a city; best of {len(scores)})",
+                    f"escort {score.escort:g}, {score.distance} from a city; "
+                    f"best of {len(scores)}){follow}",
                     score.tile,
                     result,
                 )
@@ -2626,9 +2823,14 @@ class SettlingPolicy:
                     (t.x, t.y), budget, _RANGED_REACH if t.ranged_strength > 0 else None
                 )
             )
-        soldiers = [(u.x, u.y) for u in units if _land_military(u)]
+        escort, escort_reach = self._escort_reach(settler, units, hostiles)
+        soldiers = [
+            (u.x, u.y)
+            for u in units
+            if _land_military(u) and (escort is None or u.unit_id != escort.unit_id)
+        ]
         scores = [
-            flee_tile_score(tile, reaches, soldiers, city_tiles, s)
+            flee_tile_score(tile, reaches, soldiers, city_tiles, s, escort_reach)
             for tile, turns in sorted(field_.items())
             if (turns <= 1 and tile not in occupied)
         ]
@@ -2636,6 +2838,70 @@ class SettlingPolicy:
             return None
         best = max(scores, key=lambda f: (f.total, f.tile == here, f.tile))
         return best, scores
+
+    def _escort_reach(self, settler, units, hostiles) -> tuple[Unit | None, frozenset]:
+        """The settler's escort and the tiles it can end this turn on (the movement service's
+        walk, a hostile-held tile not entered); (None, empty) with no escort or no terrain."""
+        escort = self._trip_escort(settler, units)
+        movement = self._movement()
+        if escort is None or movement.terrain is None:
+            return None, frozenset()
+        field_ = movement.turn_field(
+            (escort.x, escort.y),
+            max(1.0, escort.moves),
+            avoid={(t.x, t.y) for t in hostiles if (t.x, t.y) != (escort.x, escort.y)},
+        )
+        if not field_:
+            return None, frozenset()
+        reach = {tile for tile, turns in field_.items() if turns <= 1}
+        reach.add((escort.x, escort.y))
+        return escort, frozenset(reach)
+
+    async def _escort_follows(
+        self, game, settler, tile, danger, units, claimed: set[int] | None = None
+    ) -> str:
+        """Issue 469: after the settler fled to `tile`, its escort goes there too, or to the tile
+        beside it that fewest hostile units can attack. Returns a note for the decision's reason.
+        """
+        s = self.settings
+        hostiles = [t for t in danger.threats if t.hostile] if danger is not None else []
+        escort, reach = self._escort_reach(settler, units, hostiles)
+        if escort is None:
+            return ""
+        if claimed is not None:
+            claimed.add(escort.unit_id)  # No later settler gathers it again this turn.
+        if (escort.x, escort.y) == tile:
+            return "; the escort is already there"
+        movement = self._movement()
+        occupied = {(u.x, u.y) for u in units if _land_military(u) and u.unit_id != escort.unit_id}
+        options = [tile, *neighbours(*tile, s.map_width)]
+        options = [t for t in options if t in reach and t not in occupied]
+        if not options:
+            return "; the escort cannot reach it"
+        reaches = [
+            movement.threat_reach(
+                (t.x, t.y),
+                s.flee_radius
+                - 1
+                + (s.flee_mounted_extra if any(m in t.unit_type for m in _MOUNTED) else 0),
+                _RANGED_REACH if t.ranged_strength > 0 else None,
+            )
+            for t in hostiles
+            if not any(word in t.unit_type for word in _SEA_UNITS)
+        ]
+        best = min(
+            options,
+            key=lambda o: (
+                sum(1 for r in reaches if r and o in r),
+                hex_distance(*o, *tile, s.map_width),
+                o,
+            ),
+        )
+        result = await game.move_unit(escort.unit_index, *best)
+        if move_succeeded(result):
+            self._movement().escorts[settler.unit_id] = escort.unit_id
+            return f"; escort {escort.unit_id} follows to {best}"
+        return f"; the escort's move to {best} was refused"
 
     def _record(self, decision: SettleDecision) -> None:
         self.decisions.append(decision)

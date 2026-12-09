@@ -3460,3 +3460,61 @@ def test_the_role_plan_is_logged_each_turn_and_counts_its_rereads(caplog):
     # The stack split (two units on one tile) re-reads the units and the threats: two calls.
     assert stats is not None and stats["plans"] == 1 and stats["extra_reads"] == 2
     assert take_stats() is None  # Taken once.
+
+
+# ----- issue 469: the escort of a settler that fled stays its escort (STD_T1_03 T30) -----
+
+
+def _t30_units():
+    # The capture's T30: the settler fled on to (59,11) before this read; its escort (id 3)
+    # stayed at (56,12);
+    # a hurt Warrior (id 1, 60 hp) stood at (58,9) and the garrison (id 2) in the capital.
+    hurt = warrior(uid=1, x=58, y=9, health=60)
+    return [
+        build_unit(u)
+        for u in (hurt, warrior(uid=2, x=59, y=10), warrior(uid=3, x=56, y=12),
+                  settler(uid=8, x=59, y=11))
+    ]  # fmt: skip
+
+
+def test_without_the_pairing_the_nearest_unit_to_the_moved_settler_is_named():
+    # What the capture did: the far, hurt Warrior is the nearer, the real escort is freed.
+    reserved = units_reserved_for_settling(
+        _t30_units(), [(59, 10)], map_width=74, lone_ok={(59, 10)}
+    )
+    assert 3 not in reserved
+
+
+def test_the_escort_of_a_fled_settler_stays_reserved_though_another_unit_is_nearer():
+    reserved = units_reserved_for_settling(
+        _t30_units(), [(59, 10)], map_width=74, lone_ok={(59, 10)}, pairs={8: 3}, kept_bonus=3.0
+    )
+    assert 3 in reserved and 1 not in reserved  # The hurt Warrior is free for its own job.
+
+
+def test_an_escort_that_cannot_reach_the_settler_this_turn_costs_distance_not_a_veto():
+    units = _t30_units()
+    reserved = units_reserved_for_settling(
+        units, [(59, 10)], map_width=74, lone_ok={(59, 10)}, reach=lambda u, s: u.unit_id == 3,
+        unreachable_cost=4.0,
+    )  # fmt: skip
+    assert 3 in reserved and 1 not in reserved
+    # Nothing reaches: the nearest is still taken (a cost, not a filter).
+    reserved = units_reserved_for_settling(
+        units, [(59, 10)], map_width=74, lone_ok={(59, 10)}, reach=lambda u, s: False,
+        unreachable_cost=4.0,
+    )  # fmt: skip
+    assert reserved & {1, 3}
+
+
+def test_camp_commitments_are_published_after_this_turns_missions_are_assigned():
+    # Codex P2 on 68b6602: settling runs first next turn and reads what military last published.
+    from civ6_ai.movement import Movement
+
+    game = camp_game(strong_pair(), [barbarian(x=15, y=10, cs=5)])
+    policy = MilitaryPolicy()
+    policy.movement = Movement()
+    run(policy, game)
+    sent = {uid for uid, (_, turn) in policy._mission.items() if turn == 20}
+    assert sent, "the test needs a mission assigned this turn"
+    assert sent <= policy.movement.committed

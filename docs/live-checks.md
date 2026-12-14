@@ -961,3 +961,42 @@ v3 explored land at T30/T40 against main: STD_T1_03 77/79 vs 63/73, STD_T1_04 13
 - **Open (#466):** "unknown" means unread in the bot's terrain cache, not unrevealed in the game. On STD_T1_04 the scout spends T5-15 beside the capital and T16-49 circling the north. Next: read the game's revealed map (one Lua loop, as the overview's explored-land count already does).
 
 Runs are in `runs/archive/main-9adf63c`, `pr465`, `pr463-60`, `combo-465-463`, `combo-v2` and `combo-v3`.
+
+## Loop 15: revealed map, settler escort, stale combat reads (2026-12-04 to 12-14)
+
+60 turns against main b5fe99f (identical to PRs 465 + 463 v3).
+
+**PR 468 (#466), draft: exploration reads the game's revealed map.** One Lua read per turn (0.11 s). It reads terrain only on revealed plots: the first version also told unrevealed land from water, which breaks fog of war (`docs/decisions.md`), and was changed before any run.
+
+| T60 | main | PR 468 |
+|---|---|---|
+| STD_T1_03 | 67 (3) | 53 (2), settler captured |
+| STD_T1_04 | 105 (3) | 123 (3) |
+| STD_T1_01 | 102 (4) | 98 (4) |
+
+Explored land at T30 was up on only one save (STD_T1_04 130 vs 138). Under fair fog, unrevealed ocean is as unknown as unrevealed land, so region counts barely move (402 vs 407 beside the STD_T1_04 capital).
+
+**PR 470 (#469), merged after 9 versions: a fleeing settler keeps its escort.** The capture on STD_T1_03 (T28-T31, twice) came from two faults:
+- The settler fled while its escort stood still with `act: none`.
+- The allocator then handed escort duty to a hurt unit 3 tiles away.
+
+Faults found along the way:
+- v1 deadlocked when a friendly soldier stood on the site tile, so the escort couldn't stack there (STD_T1_01, T32-39).
+- v6 swapped a reachable escort for whatever unit walked onto the settler's tile (STD_T1_04, T48).
+- An unthreatened step left the escort behind.
+- Codex found that an unthreatened follow could pull a city's only defender out.
+
+| T60 | main | v1 | v2 | v6 | **v9** |
+|---|---|---|---|---|---|
+| STD_T1_03 + PR 468 (capture case) | 53, captured | 65 | 68 | 65 | **68, no capture** |
+| STD_T1_03 | 67, camp T29 | 67 | 65 | 68 | **67, camp T29** |
+| STD_T1_04 | 105 | 85 | 110 | 85 | **116** (3rd city T42 vs T57) |
+| STD_T1_01 | 102 | 75 | 115 | 115 | **112**, camp T49 |
+
+Mean +6.8%, with no captures.
+
+The guardrail's `unit_drops` counts escorts leaving the `combat_units` tally and upgraded units (a new unit id). Use `military_roles` `gone` entries and check upgrades before calling a loss.
+
+**#471 filed: stale combat reads.** On STD_T1_03 T16, both runs give the same two attacks. Each attack result reads `enemy HP:100 -> 100/100` before the damage applies. The second attack's estimate reads the Slinger at 43 or 100 HP depending on when the read lands. From there the games split (camp T29 vs T57), so any change in per-turn timing can flip STD_T1_03. Main reproduced itself exactly in two samples.
+
+Runs are in `runs/archive/pr468-v1`, `pr470-v1` to `pr470-v9`, `combo-470-468` and `main-b5fe99f`.

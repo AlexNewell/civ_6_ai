@@ -2486,17 +2486,32 @@ class SettlingPolicy:
             ),
         )
 
-    def _trip_escort(self, settler, units, movable: bool = True) -> Unit | None:
-        """The combat unit travelling with `settler`: the one on its tile, else the escort its
-        trip was given (`Movement.escorts`). With `movable`, one that has no moves left is None."""
+    def _trip_escort(
+        self, settler, units, movable: bool = True, claimed: Collection[int] = ()
+    ) -> Unit | None:
+        """The combat unit travelling with `settler`: the escort its trip was given
+        (`Movement.escorts`) while it can still reach the settler this turn, else the unit on the
+        settler's tile, else the stored escort wherever it is. A unit in `claimed` (another settler
+        has it this turn) is never chosen. With `movable`, one with no moves left is None."""
+        here = (settler.x, settler.y)
         mate_id = self._movement().escorts.get(settler.unit_id)
-        found = None
+        mate = None
+        on_tile = None
         for u in sorted(units, key=lambda u: u.unit_id):
-            if not (_land_military(u) and u.unit_type != SCOUT):
+            if not (_land_military(u) and u.unit_type != SCOUT) or u.unit_id in claimed:
                 continue
-            on_tile = (u.x, u.y) == (settler.x, settler.y)
-            if (on_tile or u.unit_id == mate_id) and (found is None or on_tile):
-                found = u
+            if (u.x, u.y) == here and on_tile is None:
+                on_tile = u
+            if u.unit_id == mate_id:
+                mate = u
+        if mate is not None and (
+            mate is on_tile
+            or on_tile is None
+            or escort_can_reach(self._movement(), mate, here, self.settings.map_width)
+        ):
+            found = mate
+        else:
+            found = on_tile or mate
         if found is not None and movable and not found.can_move:
             return None
         return found
@@ -2781,7 +2796,7 @@ class SettlingPolicy:
         s = self.settings
         if (settler.x, settler.y) in city_tiles:
             return False  # Already inside walls: the usual hold and escort rules apply.
-        safest = self._safest_tile(settler, city_tiles, danger, units)
+        safest = self._safest_tile(settler, city_tiles, danger, units, claimed or ())
         if safest is not None:
             score, scores = safest
             if score.tile == (settler.x, settler.y):
@@ -2836,7 +2851,7 @@ class SettlingPolicy:
             record("hold", "fleeing to a city was refused", city, result)
         return False
 
-    def _safest_tile(self, settler, city_tiles, danger, units):
+    def _safest_tile(self, settler, city_tiles, danger, units, claimed: Collection[int] = ()):
         """Issue 408: the best-scoring tile the settler can end this turn on, with every score,
         or None when the walk is not known (the old run for the nearest city then applies)."""
         s = self.settings
@@ -2866,7 +2881,7 @@ class SettlingPolicy:
                     (t.x, t.y), budget, _RANGED_REACH if t.ranged_strength > 0 else None
                 )
             )
-        escort, escort_reach = self._escort_reach(settler, units, hostiles)
+        escort, escort_reach = self._escort_reach(settler, units, hostiles, claimed)
         soldiers = [
             (u.x, u.y)
             for u in units
@@ -2882,10 +2897,12 @@ class SettlingPolicy:
         best = max(scores, key=lambda f: (f.total, f.tile == here, f.tile))
         return best, scores
 
-    def _escort_reach(self, settler, units, hostiles) -> tuple[Unit | None, frozenset]:
+    def _escort_reach(
+        self, settler, units, hostiles, claimed: Collection[int] = ()
+    ) -> tuple[Unit | None, frozenset]:
         """The settler's escort and the tiles it can end this turn on (the movement service's
         walk, a hostile-held tile not entered); (None, empty) with no escort or no terrain."""
-        escort = self._trip_escort(settler, units)
+        escort = self._trip_escort(settler, units, claimed=claimed)
         movement = self._movement()
         if escort is None or movement.terrain is None:
             return None, frozenset()
@@ -2908,7 +2925,7 @@ class SettlingPolicy:
         """
         s = self.settings
         hostiles = [t for t in getattr(danger, "threats", danger or ()) if t.hostile]
-        escort, reach = self._escort_reach(settler, units, hostiles)
+        escort, reach = self._escort_reach(settler, units, hostiles, claimed or ())
         if escort is None:
             return ""
         if claimed is not None:

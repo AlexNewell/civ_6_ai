@@ -3398,3 +3398,32 @@ def test_without_a_travelling_settler_the_reservation_is_the_scouts_only():
         unreachable_cost=4.0, kept_bonus=3.0,
     )  # fmt: skip
     assert plain == ranked == {5}
+
+
+def test_a_claimed_escort_is_neither_scored_nor_ordered_by_a_later_settler():
+    # Codex P2 on 7f0e40b (settling.py:2915): another settler already has soldier 9 this turn.
+    game, policy = _t30_game()
+    policy._movement().escorts[7] = 9
+    ok, _ = _flee_call(policy, game, {9})
+    assert ok
+    assert not [a for a in game.actions if a[0] == "move" and a[1] == 9]
+
+
+def test_the_reachable_stored_escort_follows_not_the_soldier_on_the_tile():
+    # Codex P2 on 3e91ca0 (settling.py:2499): stored escort 3 at (67,17), settler 7 and soldier 4
+    # at (68,17), the settler's confirmed move ends at (68,15).
+    game, policy = _t47_game(escort_at=(67, 17), settler_at=(68, 17))
+    policy._movement().escorts[7] = 3
+    original = game.move_unit
+
+    async def move(unit_index, x, y):
+        if unit_index == 7:
+            game.actions.append(("move", 7, x, y))
+            return f"MOVING_TO|{x},{y}|from:68,17|now_at:68,15|STOPPED_MID_PATH (moves exhausted)"
+        return await original(unit_index, x, y)
+
+    game.move_unit = move
+    run(policy, game)
+    moved = {a[1] for a in game.actions if a[0] == "move"}
+    assert 3 in moved and 4 not in moved
+    assert policy._movement().escorts[7] == 3

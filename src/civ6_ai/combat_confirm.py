@@ -9,14 +9,14 @@ read from the UI state, then sees the stale HP too (STD_T1_03, turn 16: `HP:43` 
 `HP:100` in the other for the same two orders). Which one happened depended on how fast the bot
 ran, so two runs of the same save and code split.
 
-The replacement here confirms the result instead of waiting for it:
+The replacement here confirms the result instead of waiting for it: it reads the target tile and
+the attacker from GameCore (the game's own state) until the target's HP, its presence, or the
+attacker's HP differs from before the attack. That is the game having applied the combat.
+Bounded: after `max_core_reads` the estimate stands, and the reply says so. The bot's own
+decisions (kill, follow-up, role plan) use this value.
 
-1. Read the target tile and the attacker from GameCore (the game's own state) until the target's
-   HP, its presence, or the attacker's HP differs from before the attack. That is the game
-   having applied the combat. Bounded: after `max_core_reads` the estimate stands, and the reply
-   says so.
-2. Read the same from InGame until it agrees with GameCore, so the next combat estimate (an
-   InGame read) starts from the real HP. Bounded the same way.
+A wait for the InGame state to agree was tried and dropped: it never matched (6 reads, about
+0.7 s, every combat) although the next combat's InGame estimate already showed the true HP.
 
 There is no sleep: each read is a round trip, and the loop ends as soon as the state changes.
 Only the target tile and our own attacker are read, both in sight of the attacker, so nothing
@@ -45,8 +45,6 @@ class ConfirmSettings:
     # round trip or two; a blow that changes nothing (a city's walls took it) runs to the end,
     # so this stays small.
     max_core_reads: int = 6
-    # The same for the UI state catching up to GameCore.
-    max_ui_reads: int = 6
     # A city tile takes damage on its walls first, so the garrison's HP often does not move.
     # A shorter bound there.
     max_city_reads: int = 2
@@ -71,16 +69,14 @@ class Confirmation:
     target_max: int
     attacker_hp: int | None
     confirmed: bool  # GameCore showed a change.
-    ui_synced: bool  # InGame agreed with GameCore.
     core_reads: int
-    ui_reads: int
     seconds: float
 
 
 Read = Callable[[], Awaitable[Reading]]
 
 
-def build_combat_read(unit_index: int, target_x: int, target_y: int, core: bool) -> str:
+def build_combat_read(unit_index: int, target_x: int, target_y: int) -> str:
     """Lua for one context: our attacker's HP and every unit on the target tile.
 
     `core` selects GameCore (`FindID`) or InGame (`UnitManager.GetUnit`) for the attacker.
@@ -88,11 +84,7 @@ def build_combat_read(unit_index: int, target_x: int, target_y: int, core: bool)
     and `CITY|owner:N` if a city stands there. Only integers are written into the Lua.
     """
     unit_index, target_x, target_y = int(unit_index), int(target_x), int(target_y)
-    find = (
-        f"Players[me]:GetUnits():FindID({unit_index})"
-        if core
-        else f"UnitManager.GetUnit(me, {unit_index})"
-    )
+    find = f"Players[me]:GetUnits():FindID({unit_index})"
     return f"""
 local me = Game.GetLocalPlayer()
 local att = nil
@@ -176,13 +168,12 @@ def changed(before_target: int, before_attacker: int | None, now: Reading) -> bo
 
 async def confirm_combat(
     read_core: Read,
-    read_ui: Read,
     before_target: int,
     before_attacker: int | None,
     settings: ConfirmSettings | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> Confirmation:
-    """Read until GameCore shows the combat, then until InGame agrees. Bounded, no sleeps."""
+    """Read GameCore until it shows the combat. Bounded, no sleeps."""
     settings = settings or ConfirmSettings()
     start = clock()
     core_reads = 0
@@ -202,26 +193,15 @@ async def confirm_combat(
             break
     if now.hidden:
         confirmed = False  # The target's outcome was not seen.
-    ui_reads = 0
-    synced = False
-    if confirmed:
-        while ui_reads < settings.max_ui_reads:
-            ui = await read_ui()
-            ui_reads += 1
-            if ui.target_hp == now.target_hp and ui.attacker_hp == now.attacker_hp:
-                synced = True
-                break
     return Confirmation(
-        now.target_hp, now.target_max, now.attacker_hp, confirmed, synced,
-        core_reads, ui_reads, clock() - start,
+        now.target_hp, now.target_max, now.attacker_hp, confirmed,
+        core_reads, clock() - start,
     )  # fmt: skip
 
 
 _ENEMY_HP = re.compile(r"enemy HP:\d+ -> [^|\n]*")
 _YOUR_HP = re.compile(r"your HP:(\d+)(?: -> \d+)?")
-_COMBAT_READ = re.compile(
-    r"Combat read: core=(\d+) ui=(\d+) seconds=([\d.]+) confirmed=(\w+) synced=(\w+)"
-)
+_COMBAT_READ = re.compile(r"Combat read: core=(\d+) seconds=([\d.]+) confirmed=(\w+)")
 _CONFIRMED_HP = re.compile(r"Post-combat: (\d+)/(\d+) \(confirmed")
 _CONFIRMED_ATTACKER = re.compile(r"your HP:\d+ -> (\d+)")
 
@@ -233,8 +213,8 @@ def rewrite_result(
     replaced, `damage dealt` and `Post-combat:` follow it, and `Combat read:` records the cost.
     Unconfirmed, the estimate stands as civ6-mcp had it and the reply says so."""
     note = (
-        f"\n  Combat read: core={c.core_reads} ui={c.ui_reads} seconds={c.seconds:.2f} "
-        f"confirmed={str(c.confirmed).lower()} synced={str(c.ui_synced).lower()}"
+        f"\n  Combat read: core={c.core_reads} seconds={c.seconds:.2f} "
+        f"confirmed={str(c.confirmed).lower()}"
     )
     if not c.confirmed:
         info = post = ""
@@ -275,16 +255,14 @@ def confirmed_target_hp(result: str) -> int | None:
 
 
 def combat_read_fields(result: str) -> dict[str, object] | None:
-    """`{reads, ui_reads, seconds, confirmed, synced}` from a reply's `Combat read:` line."""
+    """`{core_reads, seconds, confirmed}` from a reply's `Combat read:` line."""
     m = _COMBAT_READ.search(result)
     if not m:
         return None
     return {
         "core_reads": int(m[1]),
-        "ui_reads": int(m[2]),
-        "seconds": float(m[3]),
-        "confirmed": m[4] == "true",
-        "synced": m[5] == "true",
+        "seconds": float(m[2]),
+        "confirmed": m[3] == "true",
     }
 
 
@@ -349,27 +327,19 @@ async def _confirm(self, result, est, unit_index, target_x, target_y, settings) 
     local = self._local_player_id
 
     async def core() -> Reading:
-        lines = await self.conn.execute_read(
-            build_combat_read(unit_index, target_x, target_y, core=True)
-        )
-        return parse_reading(lines, target_type, local)
-
-    async def ui() -> Reading:
-        lines = await self.conn.execute_write(
-            build_combat_read(unit_index, target_x, target_y, core=False)
-        )
+        lines = await self.conn.execute_read(build_combat_read(unit_index, target_x, target_y))
         return parse_reading(lines, target_type, local)
 
     try:
-        c = await confirm_combat(core, ui, before, before_att, settings)
+        c = await confirm_combat(core, before, before_att, settings)
     except ConnectionError:
         raise
     except Exception:
         log.exception("Confirming the combat failed")
-        c = Confirmation(None, 0, None, False, False, 0, 0, 0.0)
+        c = Confirmation(None, 0, None, False, 0, 0.0)
     est_dmg = est.est_damage_to_defender if est else None
     log.info(
-        "combat read target=(%d,%d) core=%d ui=%d seconds=%.2f confirmed=%s synced=%s",
-        target_x, target_y, c.core_reads, c.ui_reads, c.seconds, c.confirmed, c.ui_synced,
+        "combat read target=(%d,%d) core=%d seconds=%.2f confirmed=%s",
+        target_x, target_y, c.core_reads, c.seconds, c.confirmed,
     )  # fmt: skip
     return rewrite_result(result, before, c, est_dmg)

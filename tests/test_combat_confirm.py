@@ -39,50 +39,37 @@ def run(coro):
 
 def test_stale_then_fresh_ends_on_the_fresh_value():
     core = Script(reading(100), reading(100), reading(24, 92))
-    ui = Script(reading(100, 100), reading(24, 92))
-    c = run(cc.confirm_combat(core, ui, 100, 100))
+    c = run(cc.confirm_combat(core, 100, 100))
     assert (c.target_hp, c.attacker_hp) == (24, 92)
-    assert c.confirmed and c.ui_synced
-    assert (c.core_reads, c.ui_reads) == (3, 2)
+    assert c.confirmed and c.core_reads == 3
 
 
 def test_the_target_gone_confirms_a_kill():
-    c = run(cc.confirm_combat(Script(reading(None, 80)), Script(reading(None, 80)), 43, 83))
+    c = run(cc.confirm_combat(Script(reading(None, 80)), 43, 83))
     assert c.confirmed and c.target_hp is None and c.core_reads == 1
 
 
 def test_the_attacker_hit_alone_confirms_the_combat():
-    c = run(cc.confirm_combat(Script(reading(100, 70)), Script(reading(100, 70)), 100, 100))
+    c = run(cc.confirm_combat(Script(reading(100, 70)), 100, 100))
     assert c.confirmed and c.attacker_hp == 70
 
 
-def test_gives_up_after_the_bound_and_asks_nothing_of_the_ui():
+def test_gives_up_after_the_bound():
     s = cc.ConfirmSettings(max_core_reads=4)
-    core, ui = Script(reading(100)), Script(reading(50))
-    c = run(cc.confirm_combat(core, ui, 100, 100, s))
-    assert not c.confirmed and core.calls == 4 and ui.calls == 0
-
-
-def test_a_ui_that_never_agrees_stops_at_its_bound():
-    s = cc.ConfirmSettings(max_ui_reads=3)
-    ui = Script(reading(100))
-    c = run(cc.confirm_combat(Script(reading(24)), ui, 100, 100, s))
-    assert c.confirmed and not c.ui_synced and ui.calls == 3
+    core = Script(reading(100))
+    c = run(cc.confirm_combat(core, 100, 100, s))
+    assert not c.confirmed and core.calls == 4
 
 
 def test_a_city_tile_gets_the_shorter_bound():
     core = Script(reading(100, 100, city=True))
-    c = run(cc.confirm_combat(core, Script(reading(100)), 100, 100))
+    c = run(cc.confirm_combat(core, 100, 100))
     assert not c.confirmed and core.calls == cc.ConfirmSettings().max_city_reads
 
 
 def test_time_is_measured_with_the_given_clock():
     ticks = iter([10.0, 10.5])
-    c = run(
-        cc.confirm_combat(
-            Script(reading(1)), Script(reading(1)), 100, 100, clock=lambda: next(ticks)
-        )
-    )
+    c = run(cc.confirm_combat(Script(reading(1)), 100, 100, clock=lambda: next(ticks)))
     assert c.seconds == pytest.approx(0.5)
 
 
@@ -104,18 +91,16 @@ def test_parse_reading_picks_the_unit_of_the_attacked_type():
 
 
 def test_the_lua_holds_only_integers_and_no_template_leftovers():
-    for core in (True, False):
-        lua = cc.build_combat_read("327683", 58.0, 9, core)
-        assert "{target_x}" not in lua and "{find}" not in lua and "{SENTINEL}" not in lua
-        assert "58" in lua and lua.rstrip().endswith('print("---END---")')
-    assert "FindID(327683)" in cc.build_combat_read(327683, 1, 2, True)
-    assert "UnitManager.GetUnit(me, 327683)" in cc.build_combat_read(327683, 1, 2, False)
+    lua = cc.build_combat_read("327683", 58.0, 9)
+    assert "{target_x}" not in lua and "{find}" not in lua and "{SENTINEL}" not in lua
+    assert "58" in lua and lua.rstrip().endswith('print("---END---")')
+    assert "FindID(327683)" in lua
     with pytest.raises(ValueError):
-        cc.build_combat_read(1, "2; os.exit()", 3, True)  # type: ignore[arg-type]
+        cc.build_combat_read(1, "2; os.exit()", 3)  # type: ignore[arg-type]
 
 
 def test_a_confirmed_hit_rewrites_the_stale_result_line():
-    c = cc.Confirmation(24, 100, 92, True, True, 3, 2, 0.4)
+    c = cc.Confirmation(24, 100, 92, True, 3, 0.4)
     out = cc.rewrite_result(FIRST, 100, c, 76)
     assert "enemy HP:100 -> 24/100" in out
     assert "your HP:100 -> 92" in out
@@ -124,12 +109,12 @@ def test_a_confirmed_hit_rewrites_the_stale_result_line():
     assert cc.confirmed_target_hp(out) == 24 and cc.confirmed_attacker_hp(out) == 92
     assert attack_landed(out)
     assert cc.combat_read_fields(out) == {
-        "core_reads": 3, "ui_reads": 2, "seconds": 0.4, "confirmed": True, "synced": True,
+        "core_reads": 3, "seconds": 0.4, "confirmed": True,
     }  # fmt: skip
 
 
 def test_a_confirmed_kill_says_killed():
-    c = cc.Confirmation(None, 0, 83, True, True, 1, 1, 0.1)
+    c = cc.Confirmation(None, 0, 83, True, 1, 0.1)
     out = cc.rewrite_result(SECOND, 43, c, 43)
     assert "enemy HP:43 -> KILLED" in out and "damage dealt:43 (killed)" in out
     assert "Target eliminated" in out
@@ -137,8 +122,8 @@ def test_a_confirmed_kill_says_killed():
 
 def test_the_second_attack_reads_the_same_whether_the_first_was_slow_or_fast():
     # The same game, two timings: the second reply must not depend on which one it was.
-    fast = cc.Confirmation(43, 100, 83, True, True, 1, 1, 0.1)
-    slow = cc.Confirmation(43, 100, 83, True, True, 4, 2, 0.9)
+    fast = cc.Confirmation(43, 100, 83, True, 1, 0.1)
+    slow = cc.Confirmation(43, 100, 83, True, 4, 0.9)
     a = cc.rewrite_result(SECOND_STALE, 100, fast, 65)
     b = cc.rewrite_result(SECOND_STALE, 100, slow, 65)
     strip = lambda s: s.split("Combat read")[0]  # noqa: E731
@@ -146,16 +131,15 @@ def test_the_second_attack_reads_the_same_whether_the_first_was_slow_or_fast():
 
 
 def test_unconfirmed_keeps_the_estimate_and_says_so():
-    c = cc.Confirmation(None, 0, None, False, False, 6, 0, 1.2)
+    c = cc.Confirmation(None, 0, None, False, 6, 1.2)
     out = cc.rewrite_result(FIRST, 100, c, 76)
     assert "est damage dealt:~76" in out and "unconfirmed" in out
     assert cc.confirmed_target_hp(out) is None and cc.confirmed_attacker_hp(out) is None
 
 
 class FakeConn:
-    def __init__(self, core_replies, ui_replies):
+    def __init__(self, core_replies):
         self.core = list(core_replies)
-        self.ui = list(ui_replies)
         self.writes = []
 
     async def execute_read(self, lua, timeout=5.0):
@@ -163,9 +147,7 @@ class FakeConn:
 
     async def execute_write(self, lua, timeout=5.0):
         self.writes.append(lua)
-        if "Combat" in lua or "RequestOperation" in lua or "ATT|" not in lua:
-            return ["OK:" + FIRST, "---END---"]
-        return self.ui.pop(0) if len(self.ui) > 1 else self.ui[0]
+        return ["OK:" + FIRST, "---END---"]
 
 
 def test_fix_attack_unit_replaces_the_method_and_confirms(monkeypatch):
@@ -180,8 +162,7 @@ def test_fix_attack_unit_replaces_the_method_and_confirms(monkeypatch):
             [
                 ["ATT|100/100", "UNIT|UNIT_SLINGER|100/100|owner:63"],
                 ["ATT|92/100", "UNIT|UNIT_SLINGER|24/100|owner:63"],
-            ],
-            [["ATT|92/100", "UNIT|UNIT_SLINGER|24/100|owner:63"]],
+            ]
         )
 
         async def no_popup():
@@ -190,7 +171,7 @@ def test_fix_attack_unit_replaces_the_method_and_confirms(monkeypatch):
         gs.dismiss_popup = no_popup
         out = run(gs.attack_unit(1, 58, 9))
         assert "Post-combat: 24/100 (confirmed)" in out
-        assert "core=2 ui=1" in out
+        assert "core=2" in out
     finally:
         game_state.GameState.attack_unit = original
 
@@ -210,7 +191,7 @@ def test_the_policy_takes_the_confirmed_hp_over_its_own_sum():
     t = _Turn(16, (), (), (), [], frozenset())
     policy = MilitaryPolicy()
     # The bot believed 100 and the first blow (estimated 76) left 24 after the game's own roll.
-    c = cc.Confirmation(31, 100, 90, True, True, 2, 1, 0.2)
+    c = cc.Confirmation(31, 100, 90, True, 2, 0.2)
     result = cc.rewrite_result(FIRST, 100, c, 76)
     policy._record_hit(t, (58, 9), result, 34.0, 100)
     assert t.target_hp[58, 9] == 31
@@ -220,7 +201,7 @@ def test_the_policy_takes_the_confirmed_hp_over_its_own_sum():
 def test_a_hidden_target_tile_is_never_read_as_gone():
     # Fog of war (docs/decisions.md): the Lua reads units only on a visible tile, and an unseen
     # tile must not turn into a kill.
-    lua = cc.build_combat_read(5, 58, 9, core=True)
+    lua = cc.build_combat_read(5, 58, 9)
     assert lua.index("IsVisible(58, 9)") < lua.index("GetUnits():Members()")
     hidden = cc.parse_reading(["ATT|100/100", "HIDDEN"], "UNIT_SLINGER", 0)
     assert hidden.hidden and hidden.target_hp is None
@@ -229,9 +210,6 @@ def test_a_hidden_target_tile_is_never_read_as_gone():
     async def core():
         return hidden
 
-    async def ui():
-        return hidden
-
-    c = asyncio.run(cc.confirm_combat(core, ui, 100, 100))
+    c = asyncio.run(cc.confirm_combat(core, 100, 100))
     assert c.target_hp == 100
     assert not c.confirmed

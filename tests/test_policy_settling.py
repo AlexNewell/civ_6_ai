@@ -3156,7 +3156,7 @@ def test_two_units_near_the_settler_only_the_one_on_its_tile_is_reserved_by_the_
     got = units_reserved_for_settling(
         units, [(62, 15)], map_width=74, pairs={7: 262146}, kept_bonus=3.0
     )
-    assert got == {524292}
+    assert got == {262146, 524292}  # v7: the kept escort is reserved beside the stranger.
 
 
 # ----- issue 469 v3: Codex's three P2s on efa7ebd, and the camp mission -----
@@ -3311,3 +3311,90 @@ def test_settling_ranks_escorts_like_the_allocator_reach_cost_and_kept_pair():
     policy._movement().escorts[7] = 3
     kept = policy._find_escort(units[0], units, [(5, 10)], set(), None)
     assert kept.unit_id == 4  # The kept bonus is a cost: it does not beat an unreachable one.
+
+
+# ----- issue 469 v7: STD_T1_04 T47-48 (PR 470 v6) -----
+
+
+def _t47_game(escort_at=(67, 17), settler_at=(67, 17), hostiles=()):
+    """STD_T1_04 T47: the settler and its escort (id 3, stacked) at (67,17), site (68,11) to the
+    north, nothing hostile near the route; an explorer (id 4) walks by."""
+    units = [
+        settler(x=settler_at[0], y=settler_at[1], moves_remaining=2.0),
+        unit_info(unit_id=3, unit_index=3, x=escort_at[0], y=escort_at[1]),
+        unit_info(unit_id=4, unit_index=4, x=68, y=17),
+    ]
+    game = make_game(
+        units,
+        cities=[city_info(x=66, y=19, buildings=[])],
+        threats=list(hostiles),
+        sites=[site(68, 11, food=40)],
+        turn=47,
+    )
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    policy.terrain = _open_store(55, 74, 5, 24)
+    return game, policy
+
+
+def test_an_unthreatened_step_brings_the_trips_escort_along():
+    # v6 T47-54: "heading for the best site" moved the settler alone; the gap grew 1, 2, 3, 5.
+    game, policy = _t47_game()
+    policy._movement().escorts[7] = 3
+    original = game.move_unit
+
+    async def move(unit_index, x, y):
+        if unit_index == 7:  # The real reply: two tiles along the route, then out of moves.
+            game.actions.append(("move", 7, x, y))
+            return f"MOVING_TO|{x},{y}|from:67,17|now_at:67,15|STOPPED_MID_PATH (moves exhausted)"
+        return await original(unit_index, x, y)
+
+    game.move_unit = move
+    run(policy, game)
+    assert policy.decisions[-1].action == "move"
+    moves = {a[1]: a[2:] for a in game.actions if a[0] == "move"}
+    assert 3 in moves, "the escort stayed behind"
+    assert hex_distance(*moves[3], 67, 15, 74) <= 1
+
+
+def test_a_reachable_kept_escort_is_not_swapped_for_a_unit_that_walks_onto_the_tile():
+    # v6 T48: the explorer (id 4) stood on the settler's tile and became the escort, while the
+    # trip's own escort (id 3) was one tile off and could reach it.
+    game, policy = _t47_game(escort_at=(67, 17), settler_at=(68, 17))
+    policy._movement().escorts[7] = 3
+    run(policy, game)
+    assert policy._movement().escorts[7] == 3
+
+
+def test_a_kept_escort_is_reserved_while_a_stranger_stands_on_the_settlers_tile():
+    from civ6_ai.policies.settling import units_reserved_for_settling
+
+    units = [
+        build_unit(u)
+        for u in (
+            settler(x=68, y=17),
+            unit_info(unit_id=3, unit_index=3, x=67, y=17),
+            unit_info(unit_id=4, unit_index=4, x=68, y=17),
+        )
+    ]
+    got = units_reserved_for_settling(units, [(66, 19)], map_width=74, pairs={7: 3})
+    assert got == {3, 4}
+
+
+def test_without_a_travelling_settler_the_reservation_is_the_scouts_only():
+    # Issue 469 v7: PR 470 must not change play when no settler is on the road.
+    from civ6_ai.policies.settling import units_reserved_for_settling
+
+    units = [
+        build_unit(u)
+        for u in (
+            unit_info(unit_id=3, unit_index=3, x=59, y=10),
+            unit_info(unit_id=4, unit_index=4, x=58, y=9),
+            unit_info(unit_id=5, unit_index=5, x=55, y=12, unit_type="UNIT_SCOUT", name="Scout"),
+        )
+    ]
+    plain = units_reserved_for_settling(units, [(59, 10)], map_width=74)
+    ranked = units_reserved_for_settling(
+        units, [(59, 10)], map_width=74, pairs={7: 3}, reach=lambda u, s: False,
+        unreachable_cost=4.0, kept_bonus=3.0,
+    )  # fmt: skip
+    assert plain == ranked == {5}

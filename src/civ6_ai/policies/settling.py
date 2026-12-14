@@ -928,9 +928,22 @@ def units_reserved_for_settling(
     escorts = [u for u in units if u.is_combat and (u.x, u.y) in settler_tiles]
     reserved |= {u.unit_id for u in escorts}
     on_road = {(u.x, u.y) for u in escorts if u.unit_type != SCOUT}
+    by_id = {u.unit_id: u for u in units}
     for settler in settlers:
         if (settler.x, settler.y) in on_road:
-            continue  # Already travelling with an escort, as `_settle` also reads it.
+            # Already travelling with an escort, as `_settle` also reads it. The trip's own escort,
+            # when it is a different unit that can still reach the settler, stays reserved too.
+            mate = by_id.get((pairs or {}).get(settler.unit_id, -1))
+            if (
+                mate is not None
+                and (settler.x, settler.y) not in city_tiles
+                and mate.is_combat
+                and mate.unit_id not in reserved
+                and hex_distance(mate.x, mate.y, settler.x, settler.y, map_width) <= radius
+                and (reach is None or reach(mate, settler))
+            ):
+                reserved.add(mate.unit_id)
+            continue
         escort = find_escort(
             settler,
             units,
@@ -1948,7 +1961,21 @@ class SettlingPolicy:
         )
         escorted = on_tile_escort is not None
         if on_tile_escort is not None and (settler.x, settler.y) not in city_tiles:
-            self._movement().escorts[settler.unit_id] = on_tile_escort.unit_id
+            # Issue 469 (v6 STD_T1_04 T48): a unit that walks onto the tile does not replace the
+            # trip's own escort while that one can still reach the settler this turn.
+            mate = next(
+                (u for u in units if u.unit_id == self._movement().escorts.get(settler.unit_id)),
+                None,
+            )
+            keeps = (
+                mate is not None
+                and mate.unit_id != on_tile_escort.unit_id
+                and escort_can_reach(
+                    self._movement(), mate, (settler.x, settler.y), self.settings.map_width
+                )
+            )
+            if not keeps:
+                self._movement().escorts[settler.unit_id] = on_tile_escort.unit_id
         self._log_escort_gap(settler, units, turn, city_tiles)
         candidates = self._candidates(
             settler,
@@ -2325,6 +2352,13 @@ class SettlingPolicy:
         moved = move_succeeded(result)
         if moved:
             self._note_arrival(settler, goal, result)
+            # Issue 469 (v6 STD_T1_04 T47-54): a trip's escort comes along on an unthreatened
+            # step too, or the gap grows each turn until a hostile finds the settler alone.
+            ended = re.search(r"now_at:(-?\d+),(-?\d+)", str(result))
+            stands = (int(ended[1]), int(ended[2])) if ended else tuple(dest)
+            reason += await self._escort_follows(
+                game, settler, stands, danger_threats, units, claimed, min_gap=2
+            )
         if not moved and gap > max(1, int(settler.moves)):
             # Issue 394: the long order was refused; step along the terrain path this turn.
             # The refusal says the route is blocked somewhere between, not that the site is
@@ -2867,19 +2901,19 @@ class SettlingPolicy:
         return escort, frozenset(reach)
 
     async def _escort_follows(
-        self, game, settler, tile, danger, units, claimed: set[int] | None = None
+        self, game, settler, tile, danger, units, claimed: set[int] | None = None, min_gap: int = 0
     ) -> str:
         """Issue 469: after the settler fled to `tile`, its escort goes there too, or to the tile
         beside it that fewest hostile units can attack. Returns a note for the decision's reason.
         """
         s = self.settings
-        hostiles = [t for t in danger.threats if t.hostile] if danger is not None else []
+        hostiles = [t for t in getattr(danger, "threats", danger or ()) if t.hostile]
         escort, reach = self._escort_reach(settler, units, hostiles)
         if escort is None:
             return ""
         if claimed is not None:
             claimed.add(escort.unit_id)  # No later settler gathers it again this turn.
-        if (escort.x, escort.y) == tile:
+        if hex_distance(escort.x, escort.y, *tile, s.map_width) < max(1, min_gap):
             return "; the escort is already there"
         movement = self._movement()
         occupied = {(u.x, u.y) for u in units if _land_military(u) and u.unit_id != escort.unit_id}

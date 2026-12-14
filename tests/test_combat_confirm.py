@@ -215,3 +215,23 @@ def test_the_policy_takes_the_confirmed_hp_over_its_own_sum():
     policy._record_hit(t, (58, 9), result, 34.0, 100)
     assert t.target_hp[58, 9] == 31
     assert (58, 9) not in t.killed
+
+
+def test_a_hidden_target_tile_is_never_read_as_gone():
+    # Fog of war (docs/decisions.md): the Lua reads units only on a visible tile, and an unseen
+    # tile must not turn into a kill.
+    lua = cc.build_combat_read(5, 58, 9, core=True)
+    assert lua.index("IsVisible(58, 9)") < lua.index("GetUnits():Members()")
+    hidden = cc.parse_reading(["ATT|100/100", "HIDDEN"], "UNIT_SLINGER", 0)
+    assert hidden.hidden and hidden.target_hp is None
+    assert not cc.changed(100, 100, hidden)
+
+    async def core():
+        return hidden
+
+    async def ui():
+        return hidden
+
+    c = asyncio.run(cc.confirm_combat(core, ui, 100, 100))
+    assert c.target_hp == 100
+    assert not c.confirmed

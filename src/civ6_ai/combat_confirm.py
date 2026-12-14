@@ -60,6 +60,9 @@ class Reading:
     target_max: int
     attacker_hp: int | None
     city: bool = False
+    # The target tile is not visible to us, so nothing on it was read (fog of war,
+    # docs/decisions.md). Never taken as the target gone.
+    hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,10 @@ if att ~= nil then
 else
     print("ATT|GONE")
 end
+local vis = PlayersVisibility[me]
+if not (vis and vis:IsVisible({target_x}, {target_y})) then
+    print("HIDDEN")
+else
 for i = 0, 63 do
     if Players[i] and Players[i]:IsAlive() then
         for _, u in Players[i]:GetUnits():Members() do
@@ -119,6 +126,7 @@ for i = 0, 63 do
         end)
     end
 end
+end
 print("{SENTINEL}")
 """
 
@@ -130,11 +138,14 @@ def parse_reading(lines: list[str], target_type: str | None, local_id: int) -> R
     target: tuple[int, int] | None = None
     fallback: tuple[int, int] | None = None
     city = False
+    hidden = False
     for line in lines:
         parts = line.strip().split("|")
         if parts[0] == "ATT" and len(parts) >= 2:
             m = re.match(r"(\d+)/", parts[1])
             attacker = int(m[1]) if m else None
+        elif parts[0] == "HIDDEN":
+            hidden = True
         elif parts[0] == "CITY":
             city = True
         elif parts[0] == "UNIT" and len(parts) >= 4:
@@ -150,12 +161,15 @@ def parse_reading(lines: list[str], target_type: str | None, local_id: int) -> R
                 fallback = hp
     if target is None and target_type is None:
         target = fallback
-    return Reading(target[0] if target else None, target[1] if target else 0, attacker, city)
+    return Reading(
+        target[0] if target else None, target[1] if target else 0, attacker, city, hidden
+    )
 
 
 def changed(before_target: int, before_attacker: int | None, now: Reading) -> bool:
-    """True if the combat shows: the target is gone or hurt, or the attacker was hit."""
-    if now.target_hp is None or now.target_hp != before_target:
+    """True if the combat shows: the target is gone or hurt, or the attacker was hit. A hidden
+    target tile shows nothing about the target."""
+    if not now.hidden and (now.target_hp is None or now.target_hp != before_target):
         return True
     return before_attacker is not None and now.attacker_hp != before_attacker
 
@@ -178,11 +192,16 @@ async def confirm_combat(
     while core_reads < limit:
         now = await read_core()
         core_reads += 1
+        if now.hidden:
+            # Unseen: keep the pre-combat figure rather than read the target as gone.
+            now = Reading(before_target, now.target_max, now.attacker_hp, now.city, True)
         if now.city:
             limit = min(limit, settings.max_city_reads)
         if changed(before_target, before_attacker, now):
             confirmed = True
             break
+    if now.hidden:
+        confirmed = False  # The target's outcome was not seen.
     ui_reads = 0
     synced = False
     if confirmed:

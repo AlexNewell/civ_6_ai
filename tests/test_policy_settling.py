@@ -3276,3 +3276,38 @@ def test_an_escort_moved_by_the_flee_follow_is_claimed():
     claimed: set[int] = set()
     ok, _ = _flee_call(policy, game, claimed)
     assert ok and 9 in claimed
+
+
+def test_settling_ranks_escorts_like_the_allocator_reach_cost_and_kept_pair():
+    # Codex P2 on 1f90ec2 (military.py:1148): a nearer warrior across water must not be the one
+    # settling picks while military reserves the reachable one.
+    from civ6_ai.state.reader import build_tile
+    from civ6_ai.terrain import TerrainStore
+
+    store = TerrainStore(map_width=74)
+    store.learn(
+        [
+            build_tile(
+                tile(
+                    x=x, y=10, improvement=None, units=[], is_river=False,
+                    **({"terrain": "TERRAIN_OCEAN"} if x == 11 else {}),
+                )
+            )
+            for x in range(4, 16)
+        ]
+    )  # fmt: skip
+    policy = SettlingPolicy()
+    policy.terrain = store
+    units = [
+        build_unit(u)
+        for u in (
+            settler(x=10, y=10),
+            unit_info(unit_id=3, unit_index=3, x=12, y=10),  # Across the water, no walk.
+            unit_info(unit_id=4, unit_index=4, x=8, y=10),  # Reachable, as near.
+        )
+    ]
+    pick = policy._find_escort(units[0], units, [(5, 10)], set(), None)
+    assert pick.unit_id == 4
+    policy._movement().escorts[7] = 3
+    kept = policy._find_escort(units[0], units, [(5, 10)], set(), None)
+    assert kept.unit_id == 4  # The kept bonus is a cost: it does not beat an unreachable one.

@@ -2558,6 +2558,7 @@ class SettlingPolicy:
 
     def _find_escort(self, settler, units, city_tiles, claimed, danger) -> Unit | None:
         s = self.settings
+        movement_escorts = self._movement().escorts
         return find_escort(
             settler,
             units,
@@ -2566,6 +2567,14 @@ class SettlingPolicy:
             s.escort_search_radius,
             s.map_width,
             self._lone_ok,
+            # The same ranking as the military allocator's reservation (issue 469), so both
+            # policies agree on who owns the escort job.
+            lambda u: escort_can_reach(self._movement(), u, (settler.x, settler.y), s.map_width),
+            s.escort_unreachable_cost,
+            None
+            if (settler.x, settler.y) in set(city_tiles)
+            else movement_escorts.get(settler.unit_id),
+            s.escort_kept_bonus,
         )
 
     def _tidy_stripped(self, units: Iterable[Unit]) -> None:

@@ -2356,9 +2356,12 @@ class SettlingPolicy:
             # step too, or the gap grows each turn until a hostile finds the settler alone.
             ended = re.search(r"now_at:(-?\d+),(-?\d+)", str(result))
             stands = (int(ended[1]), int(ended[2])) if ended else tuple(dest)
+            # Only the escort `_settle` chose may follow (its garrison rules stand): never a city's
+            # last defender that happens to share the tile (issue 469, Codex on d4747fe).
             reason += await self._escort_follows(
-                game, settler, stands, danger_threats, units, claimed, min_gap=2
-            )
+                game, settler, stands, danger_threats, units, claimed, min_gap=2,
+                restrict=True, only=escort,
+            )  # fmt: skip
         if not moved and gap > max(1, int(settler.moves)):
             # Issue 394: the long order was refused; step along the terrain path this turn.
             # The refusal says the route is blocked somewhere between, not that the site is
@@ -2918,7 +2921,16 @@ class SettlingPolicy:
         return escort, frozenset(reach)
 
     async def _escort_follows(
-        self, game, settler, tile, danger, units, claimed: set[int] | None = None, min_gap: int = 0
+        self,
+        game,
+        settler,
+        tile,
+        danger,
+        units,
+        claimed: set[int] | None = None,
+        min_gap: int = 0,
+        restrict: bool = False,
+        only: Unit | None = None,
     ) -> str:
         """Issue 469: after the settler fled to `tile`, its escort goes there too, or to the tile
         beside it that fewest hostile units can attack. Returns a note for the decision's reason.
@@ -2927,6 +2939,14 @@ class SettlingPolicy:
         hostiles = [t for t in getattr(danger, "threats", danger or ()) if t.hostile]
         escort, reach = self._escort_reach(settler, units, hostiles, claimed or ())
         if escort is None:
+            return ""
+        # A unit outside the cities (the trip's stored escort) leaves no garrison behind; one on a
+        # city tile follows only when `_settle` chose it.
+        if (
+            restrict
+            and (only is None or escort.unit_id != only.unit_id)
+            and (escort.x, escort.y) in {(c[0], c[1]) for c in self._own_cities}
+        ):
             return ""
         if claimed is not None:
             claimed.add(escort.unit_id)  # No later settler gathers it again this turn.

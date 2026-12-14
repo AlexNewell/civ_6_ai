@@ -3427,3 +3427,31 @@ def test_the_reachable_stored_escort_follows_not_the_soldier_on_the_tile():
     moved = {a[1] for a in game.actions if a[0] == "move"}
     assert 3 in moved and 4 not in moved
     assert policy._movement().escorts[7] == 3
+
+
+def test_a_cities_sole_defender_on_the_settlers_tile_does_not_follow_an_unthreatened_step():
+    # Codex P2 on d4747fe (settling.py:2361): the follow path bypassed `_settle`'s garrison rules.
+    units = [
+        settler(x=66, y=19, moves_remaining=2.0),
+        unit_info(unit_id=3, unit_index=3, x=66, y=19),
+    ]
+    game = make_game(
+        units,
+        cities=[city_info(x=66, y=19, buildings=[])],
+        sites=[site(68, 11, food=40)],
+        turn=47,
+    )
+    policy = SettlingPolicy(SettlingSettings(threat_radius=2))
+    policy.terrain = _open_store(55, 74, 5, 24)
+    original = game.move_unit
+
+    async def move(unit_index, x, y):
+        if unit_index == 7:
+            game.actions.append(("move", 7, x, y))
+            return f"MOVING_TO|{x},{y}|from:66,19|now_at:67,17|STOPPED_MID_PATH (moves exhausted)"
+        return await original(unit_index, x, y)
+
+    game.move_unit = move
+    run(policy, game)
+    assert [a for a in game.actions if a[0] == "move" and a[1] == 7]
+    assert not [a for a in game.actions if a[0] == "move" and a[1] == 3]

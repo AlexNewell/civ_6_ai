@@ -67,6 +67,11 @@ from civ6_ai.camp_exec import (
     strike_order,
     team_verdict,
 )
+from civ6_ai.combat_confirm import (
+    combat_read_fields,
+    confirmed_attacker_hp,
+    confirmed_target_hp,
+)
 from civ6_ai.movement import Movement, MovementSettings, Trip, straight_line
 from civ6_ai.policies.game_data import COMBAT_UNITS
 from civ6_ai.policies.settling import (
@@ -900,6 +905,8 @@ class MilitaryDecision:
     target: tuple[int, int] | None = None
     odds: dict[str, Any] | None = None
     result: str = ""
+    # Reads and seconds the attack's outcome took to confirm (issue 471); None for other orders.
+    combat: dict[str, Any] | None = None
 
 
 class MilitaryGame(GameReads, Protocol):
@@ -2334,6 +2341,9 @@ class MilitaryPolicy:
         dealt = _DAMAGE_DEALT.search(result)
         hp_now = t.target_hp.get(where, hp)
         t.target_hp[where] = 0 if killed else hp_now - (int(dealt[1]) if dealt else fallback)
+        left = confirmed_target_hp(result)
+        if left is not None and not killed:
+            t.target_hp[where] = left  # What the game shows after the combat, not our sum.
         if killed or t.target_hp[where] <= 0:
             t.dead.add(where)
             t.killed.add(where)
@@ -2554,6 +2564,9 @@ class MilitaryPolicy:
         if unit.ranged_strength <= 0:
             t.melee_hit.setdefault(where, set()).add(unit.unit_id)
         t.hp[unit.unit_id] = max(0.0, t.hp.get(unit.unit_id, unit.hp) - odds.taken)  # Expected.
+        hit_back = confirmed_attacker_hp(result)
+        if hit_back is not None:
+            t.hp[unit.unit_id] = float(hit_back)  # The game's number, read after the combat.
         self._fortified.pop(unit.unit_id, None)  # Attacking ends a fortification.
         self._record_hit(t, where, result, odds.dealt, target.hp)
         killed = where in t.killed
@@ -2563,7 +2576,10 @@ class MilitaryPolicy:
                 self.settings.camp_defender_radius
             ):
                 self._camp_hit[camp] = t.turn  # The campaign is doing damage.
-        self._log(t, unit, "attack", reason, target=where, odds=numbers, result=result)
+        self._log(
+            t, unit, "attack", reason,
+            target=where, odds=numbers, result=result, combat=combat_read_fields(result),
+        )  # fmt: skip
         return True
 
     def _attack_options(self, t: _Turn, unit: Unit) -> list[tuple[AttackOdds, Target, Threat]]:

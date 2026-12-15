@@ -83,16 +83,21 @@ Read = Callable[[], Awaitable[Reading]]
 def build_combat_read(unit_index: int, target_x: int, target_y: int) -> str:
     """Lua for one context: our attacker's HP and every unit on the target tile.
 
-    `core` selects GameCore (`FindID`) or InGame (`UnitManager.GetUnit`) for the attacker.
+    `unit_index` is the per-player index the attack commands take (`unit_id % 65536`), while
+    GameCore's `FindID` wants the composite `GetID()` (131073 for index 1 in the fixtures), so
+    the attacker is found by scanning our units for that index, which holds for either form.
     Prints `ATT|hp/max` (or `ATT|GONE`), then `UNIT|type|hp/max|owner:N` per unit on the tile,
     and `CITY|owner:N` if a city stands there. Only integers are written into the Lua.
     """
     unit_index, target_x, target_y = int(unit_index), int(target_x), int(target_y)
-    find = f"Players[me]:GetUnits():FindID({unit_index})"
     return f"""
 local me = Game.GetLocalPlayer()
 local att = nil
-pcall(function() att = {find} end)
+pcall(function()
+    for _, u in Players[me]:GetUnits():Members() do
+        if u:GetID() % 65536 == {unit_index} then att = u; break end
+    end
+end)
 if att ~= nil then
     local ok, hp = pcall(function() return att:GetMaxDamage() - att:GetDamage() end)
     if ok then print("ATT|" .. hp .. "/" .. att:GetMaxDamage()) else print("ATT|GONE") end
@@ -178,7 +183,13 @@ def changed(before_target: int, before_attacker: int | None, now: Reading) -> bo
     target tile shows nothing about the target."""
     if not now.hidden and (now.target_hp is None or now.target_hp != before_target):
         return True
-    return before_attacker is not None and now.attacker_hp != before_attacker
+    # `ATT|GONE` (attacker_hp None) says the lookup found no unit, not that it was hit: it is no
+    # evidence the combat resolved (Codex, PR 473).
+    return (
+        before_attacker is not None
+        and now.attacker_hp is not None
+        and now.attacker_hp != before_attacker
+    )
 
 
 async def confirm_combat(

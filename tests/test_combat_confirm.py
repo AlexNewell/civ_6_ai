@@ -95,7 +95,7 @@ def test_the_lua_holds_only_integers_and_no_template_leftovers():
     lua = cc.build_combat_read("327683", 58.0, 9)
     assert "{target_x}" not in lua and "{find}" not in lua and "{SENTINEL}" not in lua
     assert "58" in lua and "END|ok" in lua and lua.rstrip().endswith('print("---END---")')
-    assert "FindID(327683)" in lua
+    assert "FindID" not in lua and "GetID() % 65536 == 327683" in lua
     with pytest.raises(ValueError):
         cc.build_combat_read(1, "2; os.exit()", 3)  # type: ignore[arg-type]
 
@@ -204,7 +204,7 @@ def test_a_hidden_target_tile_is_never_read_as_gone():
     # Fog of war (docs/decisions.md): the Lua reads units only on a visible tile, and an unseen
     # tile must not turn into a kill.
     lua = cc.build_combat_read(5, 58, 9)
-    assert lua.index("IsVisible(58, 9)") < lua.index("GetUnits():Members()")
+    assert lua.index("IsVisible(58, 9)") < lua.rindex("GetUnits():Members()")
     hidden = cc.parse_reading(["ATT|100/100", "HIDDEN", "END|ok"], "UNIT_SLINGER", 0)
     assert hidden.hidden and hidden.target_hp is None
     assert not cc.changed(100, 100, hidden)
@@ -278,3 +278,26 @@ def test_attack_unit_reads_the_baseline_from_core_before_the_attack(monkeypatch)
         assert "damage dealt:33" in out and "core=2" in out
     finally:
         game_state.GameState.attack_unit = original
+
+
+def test_the_attacker_is_found_by_index_whatever_the_id_form():
+    # Fixture pair: unit id 131073 (composite), index 1. FindID wants the composite, so the Lua
+    # compares the index part and matches both.
+    lua = cc.build_combat_read(1, 58, 9)
+    assert "FindID" not in lua and "u:GetID() % 65536 == 1" in lua
+    assert 131073 % 65536 == 1
+
+
+def test_a_missing_attacker_is_no_evidence_of_a_resolved_combat():
+    gone = cc.parse_reading(
+        ["ATT|GONE", "UNIT|UNIT_SLINGER|100/100|owner:63", "END|ok"], "UNIT_SLINGER", 0
+    )
+    assert gone.attacker_hp is None and gone.complete and gone.target_hp == 100
+    assert not cc.changed(100, 100, gone)
+    core = Script(reading(100, None))
+    c = run(cc.confirm_combat(core, 100, 100, cc.ConfirmSettings(max_core_reads=3)))
+    assert not c.confirmed and core.calls == 3
+
+
+def test_a_living_attacker_read_shows_its_hit():
+    assert cc.changed(100, 100, reading(100, 82))

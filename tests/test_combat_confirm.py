@@ -74,7 +74,7 @@ def test_time_is_measured_with_the_given_clock():
 
 
 def test_parse_reading_skips_our_own_unit_on_the_tile_after_a_kill():
-    lines = ["ATT|83/100", "UNIT|UNIT_WARRIOR|83/100|owner:0", "---END---"]
+    lines = ["ATT|83/100", "UNIT|UNIT_WARRIOR|83/100|owner:0", "END|ok"]
     r = cc.parse_reading(lines, "UNIT_SLINGER", 0)
     assert r.target_hp is None and r.attacker_hp == 83
 
@@ -85,6 +85,7 @@ def test_parse_reading_picks_the_unit_of_the_attacked_type():
         "UNIT|UNIT_BUILDER|100/100|owner:63",
         "UNIT|UNIT_SLINGER|43/100|owner:63",
         "CITY|owner:63",
+        "END|ok",
     ]
     r = cc.parse_reading(lines, "UNIT_SLINGER", 0)
     assert (r.target_hp, r.target_max, r.city) == (43, 100, True)
@@ -93,7 +94,7 @@ def test_parse_reading_picks_the_unit_of_the_attacked_type():
 def test_the_lua_holds_only_integers_and_no_template_leftovers():
     lua = cc.build_combat_read("327683", 58.0, 9)
     assert "{target_x}" not in lua and "{find}" not in lua and "{SENTINEL}" not in lua
-    assert "58" in lua and lua.rstrip().endswith('print("---END---")')
+    assert "58" in lua and "END|ok" in lua and lua.rstrip().endswith('print("---END---")')
     assert "FindID(327683)" in lua
     with pytest.raises(ValueError):
         cc.build_combat_read(1, "2; os.exit()", 3)  # type: ignore[arg-type]
@@ -160,8 +161,9 @@ def test_fix_attack_unit_replaces_the_method_and_confirms(monkeypatch):
         gs._local_player_id = 0
         gs.conn = FakeConn(
             [
-                ["ATT|100/100", "UNIT|UNIT_SLINGER|100/100|owner:63"],
-                ["ATT|92/100", "UNIT|UNIT_SLINGER|24/100|owner:63"],
+                ["ATT|100/100", "UNIT|UNIT_SLINGER|100/100|owner:63", "END|ok"],  # before
+                ["ATT|100/100", "UNIT|UNIT_SLINGER|100/100|owner:63", "END|ok"],  # not yet
+                ["ATT|92/100", "UNIT|UNIT_SLINGER|24/100|owner:63", "END|ok"],
             ]
         )
 
@@ -203,7 +205,7 @@ def test_a_hidden_target_tile_is_never_read_as_gone():
     # tile must not turn into a kill.
     lua = cc.build_combat_read(5, 58, 9)
     assert lua.index("IsVisible(58, 9)") < lua.index("GetUnits():Members()")
-    hidden = cc.parse_reading(["ATT|100/100", "HIDDEN"], "UNIT_SLINGER", 0)
+    hidden = cc.parse_reading(["ATT|100/100", "HIDDEN", "END|ok"], "UNIT_SLINGER", 0)
     assert hidden.hidden and hidden.target_hp is None
     assert not cc.changed(100, 100, hidden)
 
@@ -213,3 +215,66 @@ def test_a_hidden_target_tile_is_never_read_as_gone():
     c = asyncio.run(cc.confirm_combat(core, 100, 100))
     assert c.target_hp == 100
     assert not c.confirmed
+
+
+def test_an_empty_reply_is_not_a_kill():
+    # Codex P1: a timed-out read returns no lines, which parsed as "target gone".
+    empty = cc.parse_reading([], "UNIT_SLINGER", 0)
+    assert not empty.complete
+    no_end = cc.parse_reading(["ATT|100/100"], "UNIT_SLINGER", 0)  # cut before the sentinel
+    assert not no_end.complete
+    no_att = cc.parse_reading(["END|ok"], "UNIT_SLINGER", 0)
+    assert not no_att.complete
+
+
+def test_incomplete_reads_never_confirm_and_a_complete_one_after_them_does():
+    short = cc.Reading(None, 0, None, complete=False)
+    core = Script(short, short, reading(24, 92))
+    c = run(cc.confirm_combat(core, 100, 100))
+    assert c.confirmed and c.target_hp == 24 and c.core_reads == 3
+
+
+def test_only_incomplete_reads_end_unconfirmed_at_the_bound():
+    core = Script(cc.Reading(None, 0, None, complete=False))
+    c = run(cc.confirm_combat(core, 100, 100, cc.ConfirmSettings(max_core_reads=3)))
+    assert not c.confirmed and core.calls == 3 and c.target_hp == 100
+
+
+def test_consecutive_attacks_compare_against_the_core_baseline():
+    # Codex P2: the reply says 100 but the first hit already left 43, and this attack leaves 10.
+    # With the core baseline (43), a read of 43 is not this attack's result.
+    core = Script(reading(43, 100), reading(43, 100), reading(10, 91))
+    c = run(cc.confirm_combat(core, 43, 100))
+    assert c.target_hp == 10 and c.core_reads == 3
+
+
+def test_the_reply_baseline_would_have_confirmed_the_earlier_hit():
+    core = Script(reading(43, 100), reading(10, 91))
+    c = run(cc.confirm_combat(core, 100, 100))  # the stale baseline, for contrast
+    assert c.target_hp == 43 and c.core_reads == 1
+
+
+def test_attack_unit_reads_the_baseline_from_core_before_the_attack(monkeypatch):
+    original = game_state.GameState.attack_unit
+    cc.fix_attack_unit()
+    try:
+        gs = game_state.GameState.__new__(game_state.GameState)
+        gs._local_player_id = 0
+        # Before: 43 (an earlier hit). The reply says 100 (stale InGame). Then 43 again, then 10.
+        gs.conn = FakeConn(
+            [
+                ["ATT|100/100", "UNIT|UNIT_SLINGER|43/100|owner:63", "END|ok"],
+                ["ATT|100/100", "UNIT|UNIT_SLINGER|43/100|owner:63", "END|ok"],
+                ["ATT|91/100", "UNIT|UNIT_SLINGER|10/100|owner:63", "END|ok"],
+            ]
+        )
+
+        async def no_popup():
+            return ""
+
+        gs.dismiss_popup = no_popup
+        out = run(gs.attack_unit(1, 58, 9))
+        assert "Post-combat: 10/100 (confirmed)" in out
+        assert "damage dealt:33" in out and "core=2" in out
+    finally:
+        game_state.GameState.attack_unit = original

@@ -61,6 +61,10 @@ class Reading:
     # The target tile is not visible to us, so nothing on it was read (fog of war,
     # docs/decisions.md). Never taken as the target gone.
     hidden: bool = False
+    # The reply ended with `END|ok` and held an `ATT|` record. civ6-mcp drops the sentinel and
+    # returns what it has when a read times out, so a short reply looks like "nothing there".
+    # An incomplete reading is never read as a kill (Codex, PR 473).
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -119,6 +123,7 @@ for i = 0, 63 do
     end
 end
 end
+print("END|ok")
 print("{SENTINEL}")
 """
 
@@ -131,9 +136,14 @@ def parse_reading(lines: list[str], target_type: str | None, local_id: int) -> R
     fallback: tuple[int, int] | None = None
     city = False
     hidden = False
+    ended = False
+    saw_attacker = False
     for line in lines:
         parts = line.strip().split("|")
-        if parts[0] == "ATT" and len(parts) >= 2:
+        if parts[0] == "END":
+            ended = True
+        elif parts[0] == "ATT" and len(parts) >= 2:
+            saw_attacker = True
             m = re.match(r"(\d+)/", parts[1])
             attacker = int(m[1]) if m else None
         elif parts[0] == "HIDDEN":
@@ -154,7 +164,12 @@ def parse_reading(lines: list[str], target_type: str | None, local_id: int) -> R
     if target is None and target_type is None:
         target = fallback
     return Reading(
-        target[0] if target else None, target[1] if target else 0, attacker, city, hidden
+        target[0] if target else None,
+        target[1] if target else 0,
+        attacker,
+        city,
+        hidden,
+        ended and saw_attacker,
     )
 
 
@@ -183,6 +198,10 @@ async def confirm_combat(
     while core_reads < limit:
         now = await read_core()
         core_reads += 1
+        if not now.complete:
+            # A short reply shows nothing: not a kill, not a change. Read again within the bound.
+            now = Reading(before_target, 0, before_attacker, complete=False)
+            continue
         if now.hidden:
             # Unseen: keep the pre-combat figure rather than read the target as gone.
             now = Reading(before_target, now.target_max, now.attacker_hp, now.city, True)
@@ -191,7 +210,7 @@ async def confirm_combat(
         if changed(before_target, before_attacker, now):
             confirmed = True
             break
-    if now.hidden:
+    if now.hidden or not now.complete:
         confirmed = False  # The target's outcome was not seen.
     return Confirmation(
         now.target_hp, now.target_max, now.attacker_hp, confirmed,
@@ -304,17 +323,32 @@ def fix_attack_unit(settings: ConfirmSettings | None = None) -> None:
                 estimate_str = gs.narrate_combat_estimate(est) + "\n"
         except Exception as e:
             log.debug("Combat estimate failed: %s", e)
+        # The baseline comes from GameCore, read just before the attack: the reply's own figure is
+        # the InGame one and can still be from before an earlier hit (Codex, PR 473).
+        pre_lines: list[str] = []
+        try:
+            pre_lines = await self.conn.execute_read(
+                build_combat_read(unit_index, target_x, target_y)
+            )
+        except ConnectionError:
+            raise
+        except Exception:
+            log.debug("Pre-attack combat read failed", exc_info=True)
         lines = await self.conn.execute_write(lq.build_attack_unit(unit_index, target_x, target_y))
         result = gs._action_result(lines)
         if result.startswith(("RANGE_ATTACK", "MELEE_ATTACK", "AIR_ATTACK")):
-            result = await _confirm(self, result, est, unit_index, target_x, target_y, settings)
+            result = await _confirm(
+                self, result, est, unit_index, target_x, target_y, settings, pre_lines
+            )
         return estimate_str + result
 
     attack_unit._confirms_combat = True  # type: ignore[attr-defined]
     game_state.GameState.attack_unit = attack_unit  # type: ignore[method-assign]
 
 
-async def _confirm(self, result, est, unit_index, target_x, target_y, settings) -> str:
+async def _confirm(
+    self, result, est, unit_index, target_x, target_y, settings, pre_lines=()
+) -> str:
     from civ_mcp import game_state as gs
 
     before = gs._extract_pre_hp(result)
@@ -325,6 +359,12 @@ async def _confirm(self, result, est, unit_index, target_x, target_y, settings) 
     m = _YOUR_HP.search(result)
     before_att = int(m[1]) if m else None
     local = self._local_player_id
+    base = parse_reading(list(pre_lines), target_type, local)
+    from_core = base.complete and not base.hidden and base.target_hp is not None
+    if from_core:
+        before = base.target_hp
+        if base.attacker_hp is not None:
+            before_att = base.attacker_hp
 
     async def core() -> Reading:
         lines = await self.conn.execute_read(build_combat_read(unit_index, target_x, target_y))
@@ -339,7 +379,8 @@ async def _confirm(self, result, est, unit_index, target_x, target_y, settings) 
         c = Confirmation(None, 0, None, False, 0, 0.0)
     est_dmg = est.est_damage_to_defender if est else None
     log.info(
-        "combat read target=(%d,%d) core=%d seconds=%.2f confirmed=%s",
+        "combat read target=(%d,%d) core=%d seconds=%.2f confirmed=%s baseline=%s before=%d",
         target_x, target_y, c.core_reads, c.seconds, c.confirmed,
+        "core" if from_core else "reply", before,
     )  # fmt: skip
     return rewrite_result(result, before, c, est_dmg)

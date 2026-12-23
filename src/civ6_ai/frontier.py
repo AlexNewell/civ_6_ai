@@ -67,9 +67,10 @@ class FrontierSettings:
     look_weight: float = 1.5  # The region holds the tile chosen to look at a site or camp.
     walk_weight: float = 0.4  # Per walk turn to the nearest tile of the region.
     exposure_weight: float = 1.5  # Per hostile unit weight near the region's safest tile.
-    # Hysteresis: the region the scout was heading to (one with a tile within `hold_radius` of its
-    # last target) gets this share of its gain on top, until fewer than `hold_min_unknown` unread
-    # tiles are left behind it (mapped); another region must beat it by the margin.
+    # Hysteresis: the region the scout was heading to (the one region nearest its last target,
+    # within `hold_radius`) gets this share of its gain on top, until fewer than
+    # `hold_min_unknown` unread tiles are left behind it (mapped); another region must beat it
+    # by the margin.
     hold_ratio: float = 0.3
     hold_radius: int = 4
     hold_min_unknown: int = 8
@@ -197,6 +198,22 @@ def _sample(tiles: list[Tile], count: int) -> list[Tile]:
     return [tiles[int(i * step)] for i in range(count)]
 
 
+def _held_group(
+    groups: list[list[Tile]], previous: Tile | None, radius: int, w: int | None
+) -> list[Tile] | None:
+    """The one region the scout was heading to: the group nearest its last target, if within
+    `radius`. Only that group is held; a rival region that merely reaches near the old target
+    must not get the hold too, or the hold can turn the scout around (STD_T1_01 T6)."""
+    if previous is None:
+        return None
+    best: tuple[int, int] | None = None
+    for i, group in enumerate(groups):
+        d = min(hex_distance(*t, *previous, w) for t in group)
+        if d <= radius and (best is None or d < best[0]):
+            best = (d, i)
+    return groups[best[1]] if best is not None else None
+
+
 def rank_regions(
     tiles: Iterable[Tile],
     ctx: ScoutContext,
@@ -207,8 +224,10 @@ def rank_regions(
     """Cluster `tiles` into regions, value them, best first (ties: nearer, then by tile). The
     tiles of the best `ranked_regions` regions are scored and ordered; the others follow."""
     w, h = ctx.map_width, ctx.map_height
+    groups = cluster(tiles, f.region_radius, w)
+    held_group = _held_group(groups, ctx.previous, f.hold_radius, w)
     regions: list[Region] = []
-    for group in cluster(tiles, f.region_radius, w):
+    for group in groups:
         mx = sum(t[0] for t in group) / len(group)
         my = sum(t[1] for t in group) / len(group)
         centre = min(group, key=lambda t: ((t[0] - mx) ** 2 + (t[1] - my) ** 2, t))
@@ -229,10 +248,7 @@ def rank_regions(
         region.look = f.look_weight if ctx.look in group else 0.0
         region.walk = f.walk_weight * min(walk_turns_to(t, ctx) for t in group)
         region.exposure = f.exposure_weight * min(ctx.exposure(t) for t in group)
-        held = ctx.previous is not None and any(
-            hex_distance(*t, *ctx.previous, w) <= f.hold_radius for t in group
-        )
-        if held and region.unknown >= f.hold_min_unknown:
+        if group is held_group and region.unknown >= f.hold_min_unknown:
             region.hold = f.hold_ratio * (
                 region.area + region.site + region.camp + region.sighting + region.look
             )

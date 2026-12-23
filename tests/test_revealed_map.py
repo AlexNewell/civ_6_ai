@@ -157,3 +157,10 @@ def test_an_uncached_revealed_mountain_is_not_a_frontier_target():
     assert (11, 10) in turns  # The failure: the field walks onto the unread tile.
     tiles = frontier_tiles(store, turns, W, H, F.approach_radius, revealed=rm)
     assert (11, 10) not in tiles and tiles == [(10, 10)]
+
+
+def test_lua_uses_lua_keywords_not_python():
+    # A Python `elif` in the Lua is a syntax error in game: the read fails every turn and the
+    # frontier silently falls back to the terrain cache (a 3-save live run matched main exactly).
+    words = set(re.findall(r"[A-Za-z_]+", REVEALED_MAP_LUA))
+    assert not words & {"elif", "None", "True", "False", "def", "len", "pass"}

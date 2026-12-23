@@ -52,7 +52,7 @@ local ok = pcall(function()
             if pv:IsRevealed(x, y) then
                 local plot = Map.GetPlot(x, y)
                 if plot:IsWater() then c = "V"
-                elif plot:IsImpassable() then c = "M"
+                elseif plot:IsImpassable() then c = "M"
                 else c = "R" end
             end
             if c == last then

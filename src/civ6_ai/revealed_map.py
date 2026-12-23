@@ -8,7 +8,11 @@ game knows what our player has revealed; civ-mcp's overview already loops over e
 turn for its explored-land count (`PlayersVisibility[id]:IsRevealed`). This read does the same loop
 and returns, per map row, a run-length string over x of three classes:
 
-    R revealed land, V revealed water, . unrevealed (one class: unknown)
+    R revealed land, M revealed impassable land (mountain), V revealed water,
+    . unrevealed (one class: unknown)
+
+M is read inside the IsRevealed branch only. It lets the frontier skip a mountain the terrain
+cache has not read (the cache prices unread tiles as walkable). It also counts as revealed land.
 
 Fog of war is respected (docs/decisions.md, strict fairness): the Lua asks for the terrain of
 revealed plots only, which the player can see; an unrevealed plot is never queried, so land and
@@ -46,7 +50,10 @@ local ok = pcall(function()
         for x = 0, w - 1 do
             local c = "."
             if pv:IsRevealed(x, y) then
-                c = Map.GetPlot(x, y):IsWater() and "V" or "R"
+                local plot = Map.GetPlot(x, y)
+                if plot:IsWater() then c = "V"
+                elif plot:IsImpassable() then c = "M"
+                else c = "R" end
             end
             if c == last then
                 run = run + 1
@@ -65,7 +72,7 @@ print("""
     + "\n"
 )
 
-_RUN = re.compile(r"(\d+)([RV.])")
+_RUN = re.compile(r"(\d+)([RMV.])")
 
 
 @dataclass
@@ -77,6 +84,7 @@ class RevealedMap:
     revealed_land: set[Tile] = field(default_factory=set)
     revealed_water: set[Tile] = field(default_factory=set)
     unrevealed: set[Tile] = field(default_factory=set)
+    impassable: set[Tile] = field(default_factory=set)  # Subset of revealed_land: no unit walks it.
 
     def revealed(self, x: int, y: int) -> bool:
         t = (x % self.width, y)
@@ -125,7 +133,11 @@ def parse_revealed_map(output: str) -> RevealedMap:
     for y, text in rows.items():
         x = 0
         for count, kind in _RUN.findall(text):
-            target[kind].update((x + i, y) for i in range(int(count)))
+            tiles = [(x + i, y) for i in range(int(count))]
+            if kind == "M":
+                rm.impassable.update(tiles)
+                kind = "R"
+            target[kind].update(tiles)
             x += int(count)
         if x != width:
             raise ValueError(f"revealed-map row {y} has {x} tiles, not {width}")

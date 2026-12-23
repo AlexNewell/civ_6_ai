@@ -132,8 +132,8 @@ def _revealed_frontier(
     an unrevealed plot. An unrevealed plot with no walkable neighbour (beyond a mountain or a coast)
     that borders a revealed tile pulls the nearest walkable tile within `radius` in as well."""
     walk = {
-        t for t in turns if t in revealed.revealed_land
-    }  # The field also guesses at unread tiles.
+        t for t in turns if t in revealed.revealed_land and t not in revealed.impassable
+    }  # The field also guesses at unread tiles, mountains among them.
     found = {t for t in walk if revealed.touches_unrevealed(*t)}
     for u in revealed.unrevealed:
         ns = [n for n in neighbours(*u, w) if h is None or n[1] < h]

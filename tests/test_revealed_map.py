@@ -54,7 +54,8 @@ def test_fog_of_war_the_lua_never_reads_terrain_of_an_unrevealed_plot():
     # The only terrain call after the test sits in the revealed branch, before the `end`.
     revealed_branch = branch[: branch.index("end")]
     assert revealed_branch.count("IsWater") == 1 and branch.count("IsWater") == 1
-    assert set(re.findall(r'"([A-Z.])"', lua)) == {"R", "V", "."}
+    assert branch.count("IsImpassable") == 1  # Also inside the revealed branch.
+    assert set(re.findall(r'"([A-Z.])"', lua)) == {"R", "M", "V", "."}
 
 
 def test_a_partial_or_malformed_read_is_refused():
@@ -138,3 +139,21 @@ def test_the_cache_count_is_kept_beside_the_new_one_for_the_log():
     new = rank_regions(tiles, ctx(store, turns, revealed=rm, **kw), F, S, A)[0]
     assert new.unknown == len(pocket) and new.cache_unknown == old.cache_unknown > new.unknown
     assert new.breakdown()["cache_unknown"] == old.cache_unknown
+
+
+def test_parse_marks_revealed_mountains_impassable_and_still_revealed_land():
+    rm = parse_revealed_map(reply({12: "2R1M2V69."}))
+    assert rm.impassable == {(2, 12)} and (2, 12) in rm.revealed_land
+    assert rm.revealed(2, 12) and len(rm.revealed_land) == 3
+
+
+def test_an_uncached_revealed_mountain_is_not_a_frontier_target():
+    # Cached grass (10,10), uncached revealed mountain (11,10), fog (12,10): the terrain cache
+    # prices the unread mountain as walkable, so only the game's own class keeps it out.
+    store = world({(10, 10)})
+    rm = revealed_map({(10, 10), (11, 10)}, unrevealed={(12, 10)})
+    rm.impassable.add((11, 10))
+    turns = turn_field(store, (10, 10), 2.0)
+    assert (11, 10) in turns  # The failure: the field walks onto the unread tile.
+    tiles = frontier_tiles(store, turns, W, H, F.approach_radius, revealed=rm)
+    assert (11, 10) not in tiles and tiles == [(10, 10)]

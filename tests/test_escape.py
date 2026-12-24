@@ -155,3 +155,23 @@ def test_military_roles_shows_the_escape_decision_in_why(caplog):
     line = next(r.getMessage() for r in caplog.records if "military_roles" in r.getMessage())
     row = next(u for u in json.loads(line.split(" ", 1)[1])["units"] if u["u"] == 9)
     assert row["act"] == "escape" and "escape" in row["why"] and row["to"]
+
+
+def test_an_escape_into_a_city_counts_as_a_defender_there():
+    # Codex P2: an escape onto the city tile updated `placed` but not `at_city`, so the published
+    # defender count missed it and production could read a defended city as short.
+    game = MilitaryGame([warrior(x=11, y=10, health=40)], [barbarian(x=13, y=10)])
+    policy = MilitaryPolicy()
+    policy._resting[1] = (11, 10)
+    seen = {}
+    publish = policy._publish_defence
+
+    def capture(t):
+        seen.update(t.at_city)
+        publish(t)
+
+    policy._publish_defence = capture
+    run(policy, game)
+    moved = _moves(game, 1)
+    assert moved and moved[-1][2:4] == (10, 10)
+    assert seen.get((10, 10)) == 1

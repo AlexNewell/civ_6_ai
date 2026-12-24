@@ -2856,7 +2856,12 @@ class MilitaryPolicy:
         if result is not None and move_succeeded(result):
             t.acted.add(unit.unit_id)
             self._leave(t, unit)
-            t.placed[unit.unit_id] = self._reached(result, goal)
+            reached = self._reached(result, goal)
+            t.placed[unit.unit_id] = reached
+            # An escape into a city counts as a defender there, as a walk home does.
+            city = next((c for c in t.cities if (c.x, c.y) == reached), None)
+            if city is not None:
+                t.at_city[reached] = t.at_city.get(reached, 0) + 1
             self._resting.pop(unit.unit_id, None)
             self._fortified.pop(unit.unit_id, None)
             self._log(t, unit, "escape", choice.why, goal, result=result)

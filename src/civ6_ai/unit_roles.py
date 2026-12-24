@@ -47,7 +47,7 @@ _BY_ACTION = {
     "garrison": "garrison", "swap": "garrison", "cover": "cover", "heal": "heal_retreat",
     "retreat": "heal_retreat", "flee": "heal_retreat", "camp": "camp", "attack": "attack",
     "city_strike": "attack", "escort": "escort", "hunt": "attack", "recapture": "recapture",
-    "recon": "recon",
+    "recon": "recon", "escape": "heal_retreat",
     "explore": "recon", "probe": "recon", "stack": "stack",
 }  # fmt: skip
 
@@ -339,6 +339,9 @@ def _entry(
         owner = "settling"
         role = "recon" if unit.unit_type.endswith("SCOUT") else "escort"
         why = "settling_reserved (units_reserved_for_settling)"
+        if made:  # Issue 476: the escape rule's decision for a reserved scout.
+            decision = made[-1]
+            why = f"settling_reserved; {decision.reason}"
     elif uid not in mine:
         owner, role, why = "none", "other", "not_land_military (is_land_military: ship/air)"
     elif role is None:

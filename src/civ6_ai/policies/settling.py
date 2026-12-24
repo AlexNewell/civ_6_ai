@@ -2694,11 +2694,18 @@ class SettlingPolicy:
             tile for tile, owner in self._border_memory.items() if owner != self._player_id
         )
         turns = None
+        revealed = None
         if movement.terrain is not None:
-            turns = movement.turn_field(here, max(1.0, scout.max_moves), foreign)
+            # Issue 466: a revealed water or impassable plot missing from the terrain cache would
+            # get a finite step cost and route the scout through it, so they are blocked here.
+            if s.frontier.enabled:
+                revealed = await self._revealed(game, turn)
+            blocked = foreign
+            if revealed is not None:
+                blocked = foreign | revealed.revealed_water | revealed.impassable
+            turns = movement.turn_field(here, max(1.0, scout.max_moves), blocked)
         use_model = s.frontier.enabled and turns is not None
         self._scout_visited.add(here)
-        revealed = await self._revealed(game, turn) if use_model else None
         if use_model:
             # Issue 462: every reachable land tile on the edge of the unread map, from the
             # terrain store; regions are valued below.

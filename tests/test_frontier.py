@@ -14,7 +14,7 @@ from civ6_ai.movement import turn_field
 from civ6_ai.role_allocator import AllocatorSettings
 from civ6_ai.scout_targets import ScoutContext, ScoutSettings
 from civ6_ai.state.reader import build_tile, hex_distance
-from civ6_ai.terrain import TerrainStore
+from civ6_ai.terrain import TerrainStore, neighbours
 from fixtures.civ_state import tile
 
 F, S, A = FrontierSettings(), ScoutSettings(), AllocatorSettings()
@@ -195,3 +195,46 @@ def test_a_tile_a_scout_stood_on_is_no_frontier_so_it_cannot_flip_between_two():
     else:
         raise AssertionError("the scout never ran out of frontier tiles to revisit")
     assert frontier_tiles(store, turns, W, H, 3, visited) == []
+
+
+def _revealed_map(land, water=(), impassable=()):
+    from civ6_ai.revealed_map import RevealedMap
+
+    rm = RevealedMap(W, H, set(land) | set(impassable), set(water), set(), set(impassable))
+    rm.unrevealed = {
+        (x, y)
+        for x in range(W)
+        for y in range(H)
+        if (x, y) not in rm.revealed_land | rm.revealed_water
+    }
+    return rm
+
+
+def test_a_ring_of_revealed_mountains_missing_from_the_cache_leaves_no_target():
+    # Codex on PR 468: the scout at (10,10) is ringed by revealed mountains the cache never read,
+    # so the field would step through them to grass at (13,10) beside fog (14,10).
+    store = world({(10, 10)})
+    ring = set(neighbours(10, 10, W))
+    far = {(13, 10)}
+    rm = _revealed_map({(10, 10)} | far, impassable=ring)
+    rm.unrevealed.discard((13, 10))
+    rm.unrevealed.add((14, 10))
+    blocked = rm.revealed_water | rm.impassable
+    open_field = turn_field(store, (10, 10), 2.0)
+    assert (13, 10) in open_field  # The bug: the uncached ring is passable to the field.
+    turns = turn_field(store, (10, 10), 2.0, blocked)
+    assert (13, 10) not in turns
+    assert frontier_tiles(store, turns, W, H, F.approach_radius, [(10, 10)], rm) == []
+
+
+def test_revealed_water_missing_from_the_cache_blocks_a_route():
+    # A revealed channel (x=12) the cache never read cuts the strip in two.
+    store = world(rect(8, 11, 8, 12))
+    channel = {(12, y) for y in range(0, H)}
+    east = rect(13, 15, 8, 12)
+    rm = _revealed_map(rect(8, 11, 8, 12) | east, water=channel)
+    rm.unrevealed.add((16, 10))
+    turns = turn_field(store, (9, 10), 2.0, rm.revealed_water | rm.impassable)
+    assert not any(12 <= t[0] <= 20 for t in turns)
+    tiles = frontier_tiles(store, turns, W, H, F.approach_radius, (), rm)
+    assert not any(t[0] >= 13 for t in tiles)

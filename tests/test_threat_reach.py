@@ -169,6 +169,9 @@ def test_multi_turn_warning_resets_movement_each_turn():
     t = store(rows)
     one = attack_tiles(t, (10 + 1, 10), 2.0, 0, False, None, 1)
     two = attack_tiles(t, (10 + 1, 10), 2.0, 0, False, None, 2)
-    assert (15, 10) in two and (15, 10) not in one
-    # Two turns of 2 moves: hill(2) ends turn 1, flat, hill(2)... not one turn of 4 points.
-    assert (13, 10) in two
+    three = attack_tiles(t, (10 + 1, 10), 2.0, 0, False, None, 3)
+    # A hostile starts each turn fresh. Turn 1: flat (1 used); the hill (2) is not covered by
+    # the 1 left, so it waits. Turn 2: the hill (all 2). Turn 3: flat, flat.
+    assert (12, 10) in one and (13, 10) not in one
+    assert (13, 10) in two and (14, 10) not in two
+    assert (15, 10) in three and (15, 10) not in two

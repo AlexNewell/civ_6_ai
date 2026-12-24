@@ -15,9 +15,10 @@ terrain store (`terrain.py`) so no policy keeps its own version:
 logs one `movement_trip` line when the unit gets there or the trip is abandoned, so the estimate
 can be judged against what happened (`scripts/trip_report.py`).
 
-The turn rule is the game's: a unit may enter a tile while it has any movement left, however much
-the tile costs. A builder (2 moves) crosses two flat tiles or one hill a turn, not "total cost
-over moves, rounded up". A tile never read keeps `TerrainStore`'s convention (a walker's guess).
+The turn rule is the game's (Civ VI): a unit enters a tile only if its moves left cover the cost,
+except that a unit with full moves always takes one step. A builder (2 moves) crosses two flat
+tiles or one hill a turn, not "total cost over moves, rounded up". A tile never read
+keeps `TerrainStore`'s convention (a walker's guess).
 """
 
 import heapq
@@ -33,6 +34,7 @@ from civ6_ai.terrain import TerrainStore, neighbours
 log = logging.getLogger(__name__)
 Tile = tuple[int, int]
 _FAR = 1 << 30
+_EPSILON = 1e-9  # Float slack when comparing movement costs.
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,17 @@ def straight_line(x1: int, y1: int, x2: int, y2: int, map_width: int | None) -> 
     return tiles
 
 
+def this_turn(unit: Any) -> dict[str, float]:
+    """The `moves` and `spent` arguments for "where can this unit of ours get this turn": its
+    per-turn rate is `max_moves` and what it has already used is `max_moves - moves`. The moves
+    left alone would read a unit that has moved as a slow one, and miss that it cannot enter a
+    tile it cannot afford (the Civ VI entry rule)."""
+    return {
+        "moves": max(1.0, unit.max_moves),
+        "spent": max(0.0, unit.max_moves - unit.moves),
+    }
+
+
 def turn_field(
     terrain: TerrainStore,
     start: Tile,
@@ -150,9 +163,13 @@ def turn_field(
     """The turn in which a unit with `moves` per turn first stands on each tile: 1 for a tile it
     reaches this turn, 0 for `start`. `spent` is movement already used this turn.
 
-    The game's rule: a unit may enter a tile while it has any movement left. Water and mountains
-    are never entered by a walker (a ship enters water only), nor are `avoid` tiles, nor rows past
-    the map's height. A tile with no route within `horizon_turns` is absent.
+    The game's rule (Civ VI): a unit enters a tile only if its moves left cover the tile's cost.
+    The exception is a unit that has not moved yet this turn: with full moves it can always take
+    one step, whatever the cost, and that step uses up whatever it had. A step the moves left do
+    not cover waits for the next turn, which starts fresh. `spent` above 0 means the unit has
+    already moved, so it gets no such exception on turn 1. Water and mountains are never entered
+    by a walker (a ship enters water only), nor are `avoid` tiles, nor rows past the map's height.
+    A tile with no route within `horizon_turns` is absent.
     """
     blocked = set(avoid)
     per_turn = max(1.0, moves)
@@ -170,7 +187,10 @@ def turn_field(
                 or (terrain.map_height is not None and nxt[1] >= terrain.map_height)
             ):
                 continue
-            state = (turn + 1, step) if used >= per_turn else (turn, used + step)
+            if used == 0 or used + step <= per_turn + _EPSILON:
+                state = (turn, used + step)
+            else:
+                state = (turn + 1, step)  # Next turn it starts fresh and takes the step.
             if state[0] <= horizon_turns and state < best.get(nxt, (_FAR, 0.0)):
                 best[nxt] = state
                 heapq.heappush(queue, (state[0], state[1], nxt[0], nxt[1]))
@@ -484,11 +504,13 @@ class Movement:
         turn: int = 0,
         occupied: Iterable[Tile] = (),
         stop_short: bool = False,
+        spent: float = 0.0,
     ) -> Tile | None:
-        """The farthest tile along the cheapest walk that this turn's moves reach. `avoid` are
-        tiles we must not enter; `trip`'s refused tiles join them (a stacking refusal only on the
-        turn it was given); `occupied` tiles can be crossed but not ended on. None when there is
-        no walk (use a straight step) or no terrain store."""
+        """The farthest tile along the cheapest walk that this turn's moves reach (`moves` per
+        turn, `spent` already used). `avoid` are tiles we must not enter; `trip`'s refused tiles
+        join them (a stacking refusal only on the turn it was given); `occupied` tiles can be
+        crossed but not ended on. None when there is no walk (use a straight step) or no terrain
+        store."""
         terrain = self.terrain
         if terrain is None:
             return None
@@ -501,25 +523,34 @@ class Movement:
             path = path[:-1]
         if not path:
             return None
-        # The same rule as `turn_field`: a tile is entered while any movement is left.
-        spent, reached = 0.0, None
+        # The same rule as `turn_field`: a tile is entered if the moves left cover its cost, or
+        # if nothing is spent yet (full moves always take one step).
+        per_turn, used, reached = max(1.0, moves), spent, None
         for tile in path:
-            if spent >= max(1.0, moves):
+            cost = terrain.step_cost(tile[0], tile[1], False) or 0.0
+            if used > 0 and used + cost > per_turn + _EPSILON:
                 break
-            spent += terrain.step_cost(tile[0], tile[1], False) or 0.0
+            used += cost
             if tile not in taken:
                 reached = tile
         if reached is not None or not taken:
             return reached
-        return self._free_step(start, goal, moves, blocked, taken, stop_short)
+        return self._free_step(start, goal, moves, blocked, taken, stop_short, spent)
 
     def _free_step(
-        self, start: Tile, goal: Tile, moves: float, blocked: set[Tile], taken: set[Tile], short
+        self,
+        start: Tile,
+        goal: Tile,
+        moves: float,
+        blocked: set[Tile],
+        taken: set[Tile],
+        short: bool,
+        spent: float = 0.0,
     ) -> Tile | None:
         """The path's reachable tiles are all taken: of every tile reachable this turn, the free
         one with the least terrain cost left to the goal, then the nearer by hex distance, then
         the lowest coordinates. A tile no nearer than where the unit stands is skipped."""
-        field_ = self.turn_field(start, moves, blocked) or {}
+        field_ = self.turn_field(start, moves, blocked, spent=spent) or {}
         if blocked and self.terrain is not None:  # Costs must not run through refused tiles.
             left = cost_to_goal(self.terrain, goal, self.settings.cost_field_max, blocked)
         else:

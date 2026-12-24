@@ -3518,3 +3518,21 @@ def test_camp_commitments_are_published_after_this_turns_missions_are_assigned()
     sent = {uid for uid, (_, turn) in policy._mission.items() if turn == 20}
     assert sent, "the test needs a mission assigned this turn"
     assert sent <= policy.movement.committed
+
+
+def test_a_march_does_not_count_a_rough_tile_a_unit_that_already_moved_cannot_afford():
+    # Hills cost 2. A Warrior with 2 moves and 1 left has spent 1: the hill ahead is next turn,
+    # not this one (Civ VI entry rule). The same unit with full moves enters it this turn.
+    policy = MilitaryPolicy()
+    policy.settings = dataclasses.replace(policy.settings, map_width=74)
+    policy.terrain = _store(_land())
+    ridge = [  # A column of hills, so there is no flat way round.
+        build_tile(tile(x=11, y=y, improvement=None, units=[], is_hills=True)) for y in range(2, 19)
+    ]
+    policy.terrain.learn(ridge)
+    spent_game = MilitaryGame([warrior(uid=1, x=10, y=10, moves_remaining=1.0)])
+    policy, t = _turn_for(policy, spent_game)
+    assert policy._march_tiles(t.mine[0], (10, 10), (14, 10)) == []
+    fresh = MilitaryGame([warrior(uid=1, x=10, y=10)])
+    policy, t = _turn_for(policy, fresh)
+    assert policy._march_tiles(t.mine[0], (10, 10), (14, 10))[:1] == [(11, 10)]

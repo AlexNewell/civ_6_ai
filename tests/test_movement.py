@@ -89,12 +89,37 @@ def test_open_ground_parity_with_the_old_builder_estimate(moves):
         assert new[where] == math.ceil(old[where]), where
 
 
-def test_a_unit_may_enter_a_tile_while_it_has_any_movement_left():
-    # Flat then hills: the old estimate said ceil(3 / 2) = 2 turns; the game lets the unit onto
-    # the hill with one move left, so it is there this turn.
-    assert Movement(store({(8, 10): "h"})).walk_turns((6, 10), (8, 10), 2) == 1
+def test_a_unit_enters_a_tile_only_if_its_moves_left_cover_the_cost():
+    # Flat then hills (cost 2) with 2 moves: 1 left is not enough, so the hill is next turn (Civ
+    # VI; the old Civ V rule let the unit on with any move left).
+    assert Movement(store({(8, 10): "h"})).walk_turns((6, 10), (8, 10), 2) == 2
     # Hills first use both moves, so the flat tile after it is next turn.
     assert Movement(store({(7, 10): "h"})).walk_turns((6, 10), (8, 10), 2) == 2
+    # Two flat tiles are covered by 2 moves.
+    assert Movement(store()).walk_turns((6, 10), (8, 10), 2) == 1
+
+
+def test_a_cost_three_tile_needs_three_moves_left_unless_the_unit_is_fresh():
+    t = store()
+    # Hills on a river: 2 + 1 river = 3 in the terrain model.
+    t.learn([build_tile(tile(x=8, y=10, terrain="TERRAIN_GRASS", is_hills=True, is_river=True,
+                             improvement=None, units=[]))])  # fmt: skip
+    assert t.step_cost(8, 10, False) == 3
+    # 3 moves, 2 spent: 1 left, so the tile is next turn; fresh, the same tile is this turn.
+    assert turn_field(t, (7, 10), 3.0, spent=2.0)[(8, 10)] == 2
+    assert turn_field(t, (7, 10), 3.0)[(8, 10)] == 1
+    # 3 moves with 1 spent leaves 2: still short.
+    assert turn_field(t, (7, 10), 3.0, spent=1.0)[(8, 10)] == 2
+
+
+def test_a_fresh_unit_always_takes_one_step_then_stops():
+    t = store({(8, 10): "h"})
+    # One move per turn against a cost-2 hill: the fresh unit still enters it on turn 1, but it
+    # has nothing left, so the tile after it is turn 2.
+    field_ = turn_field(t, (7, 10), 1.0)
+    assert field_[(8, 10)] == 1 and field_[(9, 10)] == 2
+    # A unit that has already moved gets no such step on turn 1.
+    assert turn_field(t, (7, 10), 1.0, spent=0.5)[(8, 10)] == 2
 
 
 def test_moves_already_spent_this_turn_count():
@@ -337,10 +362,12 @@ def test_builder_route_danger_still_counts_a_lost_builder_and_is_capped():
     )
 
 
-def test_builder_walk_uses_the_any_movement_left_rule():
+def test_builder_walk_uses_the_entry_rule():
     policy = BuilderPolicy(terrain=store({(8, 10): "h"}))
-    reach = policy._reach(worker_unit(6, 10))  # A builder has 2 moves.
-    assert reach[(8, 10)] == 1.0
+    reach = policy._reach(
+        worker_unit(6, 10)
+    )  # A builder has 2 moves: flat, then 1 left for a hill.
+    assert reach[(8, 10)] == 2.0
     assert BuilderPolicy()._reach(worker_unit(6, 10)) is None
 
 
@@ -476,10 +503,15 @@ def test_trip_report_finds_the_bot_log_from_a_turn_log_or_a_folder(tmp_path):
 # ----- the step follows the same rule as the estimate (review of #402) -----
 
 
-def test_next_step_enters_a_hill_with_a_move_left_like_walk_turns():
+def test_next_step_does_not_enter_a_hill_it_cannot_afford_like_walk_turns():
     m = Movement(store({(8, 10): "h"}))
-    assert m.walk_turns((6, 10), (8, 10), 2) == 1
-    assert m.next_step((6, 10), (8, 10), 2) == (8, 10)  # Flat, then the hill, in one turn.
+    assert m.walk_turns((6, 10), (8, 10), 2) == 2
+    assert m.next_step((6, 10), (8, 10), 2) == (7, 10)  # The flat tile; the hill is next turn.
+    # A unit that has moved already (1 of 2 spent) cannot enter the cost-2 hill beside it, and a
+    # fresh one can.
+    hill = Movement(store({(7, 10): "h"}))
+    assert hill.next_step((6, 10), (7, 10), 2, spent=1.0) is None
+    assert hill.next_step((6, 10), (7, 10), 2) == (7, 10)
 
 
 def test_next_step_is_always_a_tile_the_estimate_reaches_this_turn():

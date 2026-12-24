@@ -195,3 +195,20 @@ def test_a_tile_a_scout_stood_on_is_no_frontier_so_it_cannot_flip_between_two():
     else:
         raise AssertionError("the scout never ran out of frontier tiles to revisit")
     assert frontier_tiles(store, turns, W, H, 3, visited) == []
+
+
+def test_only_the_region_nearest_the_last_target_is_held():
+    # Several regions can reach within `hold_radius` of the old target. Holding them all lets a
+    # rival region take the hold and turn the scout around (STD_T1_01 T6, issue 466 runs).
+    a_pocket, b_pocket = rect(30, 37, 20, 27), rect(46, 52, 26, 34)
+    store = _two_pockets(a_pocket, b_pocket)
+    tiles, turns = _tiles_and_turns(store, 1, 1, a_pocket, b_pocket)
+    regions = rank_regions(tiles, ctx(store, turns, previous=(33, 23)), F, S, A)
+    near = [
+        r for r in regions if min(hex_distance(*t, 33, 23, W) for t in r.tiles) <= F.hold_radius
+    ]
+    assert len(near) >= 2  # The case: more than one region is near the old target.
+    held = [r for r in regions if r.hold > 0]
+    assert len(held) == 1
+    nearest = min(min(hex_distance(*t, 33, 23, W) for t in r.tiles) for r in regions)
+    assert min(hex_distance(*t, 33, 23, W) for t in held[0].tiles) == nearest

@@ -2346,7 +2346,7 @@ def test_a_refused_step_stays_avoided_for_the_whole_trip_so_the_pair_does_not_bo
     from types import SimpleNamespace
 
     policy._last_turn = 2
-    other = SimpleNamespace(unit_id=7, x=12, y=13, moves=2.0)
+    other = SimpleNamespace(unit_id=7, x=12, y=13, moves=2.0, max_moves=2.0)
     step = policy._next_step(other, (14, 6))
     assert step not in refused
     # A new goal starts a new trip, with no refusals of the old one.
@@ -2362,7 +2362,7 @@ def test_the_escort_step_skips_a_tile_our_own_unit_holds():
 
     from civ6_ai.state.reader import build_unit
 
-    settler_unit = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0)
+    settler_unit = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0, max_moves=2.0)
     escort = build_unit(unit_info(unit_id=9, unit_index=9, x=10, y=14))
     free = policy._next_step(settler_unit, (14, 6), units=[escort], escort=escort)
     blocker = build_unit(unit_info(unit_id=11, unit_index=11, x=free[0], y=free[1]))
@@ -2430,7 +2430,7 @@ def test_a_refused_long_move_does_not_mark_the_site_as_a_refused_tile():
     assert trip is None or (14, 6) not in trip.refused
     from types import SimpleNamespace
 
-    s = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0)
+    s = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0, max_moves=2.0)
     assert policy._next_step(s, (14, 6), stop_short=False) is not None
     game.actions.clear()
     run(policy, game)

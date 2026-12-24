@@ -333,8 +333,8 @@ class BuilderPolicy:
         return min(self.settings.danger_cap, danger)
 
     def _reach(self, unit: Unit) -> dict | None:
-        """Turns to walk to each tile the builder can reach (the game's rule: a unit may enter a
-        tile while it has any movement left), None with no terrain store."""
+        """Turns to walk to each tile the builder can reach (the game's rule: a unit enters a
+        tile only if its moves left cover the cost), None with no terrain store."""
         found = self._movement().turn_field((unit.x, unit.y), max(1.0, unit.max_moves))
         return None if found is None else {tile: float(t) for tile, t in found.items()}
 

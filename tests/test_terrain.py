@@ -57,6 +57,9 @@ def test_step_costs_follow_the_ground():
     assert t.step_cost(4, 0, naval=False) is None  # A walker can't enter water.
     assert t.step_cost(5, 0, naval=False) == 2  # A river costs one more.
     assert t.step_cost(4, 0, naval=True) == 1
+    # Issue 479 (live): plains hills with jungle cost 3; hills and the feature each add one.
+    t.learn([ground(6, 0, terrain="TERRAIN_PLAINS_HILLS", feature="FEATURE_JUNGLE", hills=True)])
+    assert t.step_cost(6, 0, naval=False) == 3
     assert t.step_cost(0, 0, naval=True) is None  # A ship can't enter land.
 
 

@@ -72,7 +72,7 @@ from civ6_ai.combat_confirm import (
     confirmed_attacker_hp,
     confirmed_target_hp,
 )
-from civ6_ai.movement import Movement, MovementSettings, Trip, straight_line
+from civ6_ai.movement import Movement, MovementSettings, Trip, straight_line, this_turn
 from civ6_ai.policies.game_data import COMBAT_UNITS
 from civ6_ai.policies.settling import (
     _SEA_UNITS,
@@ -1407,7 +1407,15 @@ class MilitaryPolicy:
             return goal
         mv = self._mv()
         if mv is not None:
-            found = mv.next_step(here, goal, unit.moves, avoid, trip, turn, occupied)
+            found = mv.next_step(
+                here,
+                goal,
+                avoid=avoid,
+                trip=trip,
+                turn=turn,
+                occupied=occupied,
+                **this_turn(unit),
+            )
             return here if found is None else found
         line = straight_line(*here, *goal, self.settings.map_width)[1:]
         return line[min(max(1, int(unit.moves)), len(line)) - 1] if line else goal
@@ -1421,7 +1429,7 @@ class MilitaryPolicy:
         if mv is None:
             line = straight_line(*here, *goal, self.settings.map_width)[1:]
             return line[: max(1, int(unit.moves))]
-        reach = mv.turn_field(here, max(1.0, unit.moves)) or {}
+        reach = mv.turn_field(here, **this_turn(unit)) or {}
         route = mv.route_tiles(here, goal)[1:]
         return [p for p in route[: max(1, int(unit.moves))] if reach.get(p) == 1]
 
@@ -2764,7 +2772,7 @@ class MilitaryPolicy:
             if hex_distance(*here, *where, s.map_width) <= rng:
                 continue  # In range already: the plain follow-up counts it when it has a target.
             mv = self._mv()
-            reach = mv.turn_field(here, max(1.0, u.moves)) if mv is not None else None
+            reach = mv.turn_field(here, **this_turn(u)) if mv is not None else None
             for p in neighbours(*here, s.map_width):
                 if p in taken or not self._passable(p):
                     continue
@@ -3797,7 +3805,7 @@ class MilitaryPolicy:
         here = self._pos(t, unit)
         rng = self._attack_range(unit)
         mv = self._mv()
-        reach = mv.turn_field(here, max(1.0, unit.moves)) if mv is not None else None
+        reach = mv.turn_field(here, **this_turn(unit)) if mv is not None else None
         taken = {self._pos(t, u) for u in t.units if holds_tile(u)} | t.blocked
         taken |= {(b.x, b.y) for b in t.threats}
         hostiles = [b for b in t.threats if b.hostile and (b.x, b.y) not in t.dead]

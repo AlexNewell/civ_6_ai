@@ -33,6 +33,7 @@ from civ6_ai.movement import (
     expected_trip_turns,
     route_heat,
     straight_line,
+    this_turn,
 )
 from civ6_ai.policies.expansion import ExpansionState
 from civ6_ai.policies.game_data import COMBAT_UNITS
@@ -2468,9 +2469,9 @@ class SettlingPolicy:
 
     def _site_turns(self, settler, site, distance: int, avoid) -> int:
         """Turns for the settler to walk to the site: the walk by terrain (the game's rule, a
-        tile is entered while any movement is left), not the hex distance. Already there is 0. A
-        site no walk reaches within the horizon reads as the horizon, which the travel cost then
-        weighs; with no terrain it is the hex estimate."""
+        tile is entered only if the moves left cover its cost), not the hex distance. Already there
+        is 0. A site no walk reaches within the horizon reads as the horizon, which the travel cost
+        then weighs; with no terrain it is the hex estimate."""
         moves = max(1.0, settler.max_moves)
         if distance == 0:
             return 0
@@ -2609,10 +2610,22 @@ class SettlingPolicy:
         }
         if movement.terrain is not None and len(movement.terrain):
             found = movement.next_step(
-                here, goal, moves, trip=trip, turn=turn, occupied=occupied, stop_short=stop_short
+                here,
+                goal,
+                trip=trip,
+                turn=turn,
+                occupied=occupied,
+                stop_short=stop_short,
+                **this_turn(settler),
             )
             if found is not None or avoid or occupied:
                 return found  # None with refusals: the route is used up, so the caller holds.
+            # Issue 479 (Codex on PR 480): a route is known but the moves left do not cover its
+            # first tile. The game would refuse the straight step too, so hold until next turn.
+            if this_turn(settler)["spent"] > 0 and movement.terrain.path_to(
+                here, tuple(goal), (), movement.settings.route_max_cost
+            ):
+                return None
         line = straight_line(*here, *goal, self.settings.map_width)[1:]
         if stop_short:
             step = line[-2] if len(line) >= 2 else None
@@ -2783,7 +2796,8 @@ class SettlingPolicy:
         for _ in range(2, max(1, s.trip_lookahead_turns) + 1):
             # Where the pair finishes each turn follows the terrain costs (Movement.next_step),
             # not the route index times the moves: slow ground advances fewer tiles.
-            ahead = movement.next_step(tiles[-1], goal, moves)
+            # A later turn starts with full moves.
+            ahead = movement.next_step(tiles[-1], goal, max(1.0, settler.max_moves))
             if ahead is None and movement.terrain is None:  # No terrain known: the straight line.
                 line = hex_line(tiles[-1], goal, s.map_width)[1:]
                 ahead = line[min(moves, len(line)) - 1] if line else None
@@ -2917,7 +2931,7 @@ class SettlingPolicy:
         hostiles = [t for t in danger.threats if t.hostile]
         # A hostile-held tile is not walked through, so nothing beyond it counts as reachable.
         field_ = movement.turn_field(
-            here, max(1.0, settler.moves), avoid={(t.x, t.y) for t in hostiles}
+            here, avoid={(t.x, t.y) for t in hostiles}, **this_turn(settler)
         )
         if not field_:
             return None
@@ -2964,8 +2978,8 @@ class SettlingPolicy:
             return None, frozenset()
         field_ = movement.turn_field(
             (escort.x, escort.y),
-            max(1.0, escort.moves),
             avoid={(t.x, t.y) for t in hostiles if (t.x, t.y) != (escort.x, escort.y)},
+            **this_turn(escort),
         )
         if not field_:
             return None, frozenset()

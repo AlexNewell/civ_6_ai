@@ -165,6 +165,16 @@ class SettlingSettings:
     # it, 1 counts it in full. Live: full counting cut the STD_T1_04 T60 score 8.6% (settlers
     # waited for escorts); 0.5 lets one archer across water pass unremarked, two still count.
     ranged_reach_weight: float = 0.5
+    # Issue 481 (STD_T1_03 T30-31: settler stopped a tile short, escort stayed one tile off, settler
+    # captured; STD_T1_02 T23-24 the same with the escort a tile behind). With a hostile seen near,
+    # the escort stacks on the settler's tile. When it cannot reach the tile the settler would end
+    # on, the step costs `unjoined_step_cost` per hostile that can reach that tile (a seen-near
+    # hostile not in sight counts `unjoined_unseen_exposure` of one) against `unjoined_step_gain`
+    # per tile of progress; the settler waits with its escort when the cost is higher. A weighed
+    # cost, not a rule: a long step still wins against one hostile.
+    unjoined_step_cost: float = 3.0
+    unjoined_unseen_exposure: float = 0.5
+    unjoined_step_gain: float = 1.0
     flee_radius: int = 2  # A settler this close to a hostile unit runs.
     flee_mounted_extra: int = 2  # A mounted hostile unit is this many tiles further a danger.
     # The same for a settler's walk: a route this much further from a mounted hostile unit
@@ -637,6 +647,14 @@ def _strength(threat: Threat) -> tuple[float, bool]:
     if stats is not None:
         return float(max(stats[0], stats[1])), stats[4] == "SIEGE" or stats[2] > 0
     return float(max(threat.combat_strength, threat.ranged_strength)), False
+
+
+def unjoined_step_is_worse(exposure: int, seen_near: bool, tiles_gained: int, s) -> bool:
+    """Issue 481: a settler step its escort cannot join costs more than it gains. The cost is
+    `unjoined_step_cost` per hostile that can reach the end tile (a seen-near hostile not in sight
+    counts a part of one); the gain is `unjoined_step_gain` per tile nearer the site."""
+    cost = s.unjoined_step_cost * (exposure + (s.unjoined_unseen_exposure if seen_near else 0.0))
+    return cost > s.unjoined_step_gain * max(0, tiles_gained)
 
 
 def escort_holds_tile(
@@ -2348,6 +2366,32 @@ class SettlingPolicy:
         if target.recent_near and 2 <= gap <= max(1, int(settler.moves)):
             dest = self._next_step(settler, goal, stop_short=True) or goal
             reason = "a hostile unit was seen near the site, so stopping a tile short"
+        # Issue 481: with a hostile seen near, the pair ends the turn on one tile. When the escort
+        # cannot join the settler there, the step is weighed against waiting with the escort.
+        hostiles = [t for t in danger_threats if t.hostile]
+        reaches = self._hostile_reaches(hostiles)
+        exposure = sum(1 for r in reaches if r and tuple(dest) in r)
+        if (target.recent_near or exposure) and tuple(dest) != (settler.x, settler.y):
+            lead, lead_reach = self._escort_reach(settler, units, hostiles, claimed)
+            if (
+                lead is not None
+                and (lead.x, lead.y) != (settler.x, settler.y)
+                and tuple(dest) not in lead_reach
+                and (settler.x, settler.y) in lead_reach
+                and unjoined_step_is_worse(
+                    exposure, target.recent_near, gap - hex_distance(*dest, *goal, s.map_width), s
+                )
+            ):
+                reason = (
+                    f"a hostile unit was seen near and the escort cannot join the settler on "
+                    f"{tuple(dest)} ({exposure} in sight reach it), so waiting with the escort"
+                )
+                reason += await self._escort_follows(
+                    game, settler, (settler.x, settler.y), danger_threats, units, claimed,
+                    min_gap=1, restrict=True, only=escort, stack=True,
+                )  # fmt: skip
+                record("hold", reason, goal)
+                return False
         result = await game.move_unit(settler.unit_index, *dest)
         moved = move_succeeded(result)
         if moved:
@@ -2358,9 +2402,12 @@ class SettlingPolicy:
             stands = (int(ended[1]), int(ended[2])) if ended else tuple(dest)
             # Only the escort `_settle` chose may follow (its garrison rules stand): never a city's
             # last defender that happens to share the tile (issue 469, Codex on d4747fe).
+            # Issue 481: with a hostile seen near the pair shares a tile (min_gap 1) as a civilian
+            # is captured by a unit stepping on its tile; otherwise the #469 gap of 2 stands.
+            near = target.recent_near or any(r and tuple(stands) in r for r in reaches)
             reason += await self._escort_follows(
-                game, settler, stands, danger_threats, units, claimed, min_gap=2,
-                restrict=True, only=escort,
+                game, settler, stands, danger_threats, units, claimed, min_gap=1 if near else 2,
+                restrict=True, only=escort, stack=near,
             )  # fmt: skip
         if not moved and gap > max(1, int(settler.moves)):
             # Issue 394: the long order was refused; step along the terrain path this turn.
@@ -2920,6 +2967,24 @@ class SettlingPolicy:
         reach.add((escort.x, escort.y))
         return escort, frozenset(reach)
 
+    def _hostile_reaches(self, hostiles) -> list:
+        """The tiles each visible land hostile can walk to and strike (the movement service)."""
+        s = self.settings
+        movement = self._movement()
+        if movement.terrain is None:
+            return []
+        return [
+            movement.threat_reach(
+                (t.x, t.y),
+                s.flee_radius
+                - 1
+                + (s.flee_mounted_extra if any(m in t.unit_type for m in _MOUNTED) else 0),
+                _RANGED_REACH if t.ranged_strength > 0 else None,
+            )
+            for t in hostiles
+            if not any(word in t.unit_type for word in _SEA_UNITS)
+        ]
+
     async def _escort_follows(
         self,
         game,
@@ -2931,6 +2996,7 @@ class SettlingPolicy:
         min_gap: int = 0,
         restrict: bool = False,
         only: Unit | None = None,
+        stack: bool = False,
     ) -> str:
         """Issue 469: after the settler fled to `tile`, its escort goes there too, or to the tile
         beside it that fewest hostile units can attack. Returns a note for the decision's reason.
@@ -2952,26 +3018,16 @@ class SettlingPolicy:
             claimed.add(escort.unit_id)  # No later settler gathers it again this turn.
         if hex_distance(escort.x, escort.y, *tile, s.map_width) < max(1, min_gap):
             return "; the escort is already there"
-        movement = self._movement()
         occupied = {(u.x, u.y) for u in units if _land_military(u) and u.unit_id != escort.unit_id}
         options = [tile, *neighbours(*tile, s.map_width)]
         options = [t for t in options if t in reach and t not in occupied]
         if not options:
             return "; the escort cannot reach it"
-        reaches = [
-            movement.threat_reach(
-                (t.x, t.y),
-                s.flee_radius
-                - 1
-                + (s.flee_mounted_extra if any(m in t.unit_type for m in _MOUNTED) else 0),
-                _RANGED_REACH if t.ranged_strength > 0 else None,
-            )
-            for t in hostiles
-            if not any(word in t.unit_type for word in _SEA_UNITS)
-        ]
+        reaches = self._hostile_reaches(hostiles)
         best = min(
             options,
             key=lambda o: (
+                stack and o != tuple(tile),  # Issue 481: sharing the tile beats a neighbour.
                 sum(1 for r in reaches if r and o in r),
                 hex_distance(*o, *tile, s.map_width),
                 o,

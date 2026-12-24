@@ -572,8 +572,11 @@ def test_scouts_are_never_ordered():
     game = MilitaryGame(
         [scout(x=12, y=10, health=40, targets=[target()]), warrior(uid=5)], [barbarian(x=11, y=11)]
     )
-    run(MilitaryPolicy(), game)
-    assert not any(a[1] == 9 for a in game.actions)
+    policy = MilitaryPolicy()
+    run(policy, game)
+    # Issue 476: the only order a held scout gets is the escape rule's step to a safer tile.
+    assert {a[0] for a in game.actions if a[1] == 9} <= {"move"}
+    assert all(d.action in ("escape", "skip") for d in policy.decisions if d.unit_id == 9)
 
 
 def test_a_settlers_escort_is_not_taken_for_the_garrison():

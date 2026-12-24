@@ -2346,7 +2346,7 @@ def test_a_refused_step_stays_avoided_for_the_whole_trip_so_the_pair_does_not_bo
     from types import SimpleNamespace
 
     policy._last_turn = 2
-    other = SimpleNamespace(unit_id=7, x=12, y=13, moves=2.0)
+    other = SimpleNamespace(unit_id=7, x=12, y=13, moves=2.0, max_moves=2.0)
     step = policy._next_step(other, (14, 6))
     assert step not in refused
     # A new goal starts a new trip, with no refusals of the old one.
@@ -2362,7 +2362,7 @@ def test_the_escort_step_skips_a_tile_our_own_unit_holds():
 
     from civ6_ai.state.reader import build_unit
 
-    settler_unit = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0)
+    settler_unit = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0, max_moves=2.0)
     escort = build_unit(unit_info(unit_id=9, unit_index=9, x=10, y=14))
     free = policy._next_step(settler_unit, (14, 6), units=[escort], escort=escort)
     blocker = build_unit(unit_info(unit_id=11, unit_index=11, x=free[0], y=free[1]))
@@ -2378,6 +2378,18 @@ def test_the_escort_step_skips_a_tile_our_own_unit_holds():
     # The escort's own tile is not a blocker.
     on_escort = build_unit(unit_info(unit_id=9, unit_index=9, x=free[0], y=free[1]))
     assert policy._next_step(settler_unit, (14, 6), units=[on_escort], escort=on_escort) == free
+
+
+def test_a_settler_whose_moves_left_do_not_cover_the_next_tile_holds():
+    # Issue 479 (Codex on PR 480): with a route known and too little movement left for its first
+    # tile, the straight-line fallback would send the move the game refuses.
+    game, policy = _escort_pair_game({})
+    from types import SimpleNamespace
+
+    fresh = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0, max_moves=2.0)
+    assert policy._next_step(fresh, (14, 6)) is not None
+    spent = SimpleNamespace(unit_id=7, x=10, y=14, moves=0.5, max_moves=2.0)
+    assert policy._next_step(spent, (14, 6)) is None
 
 
 def _lone_settler_game(goal=(14, 6)):
@@ -2430,7 +2442,7 @@ def test_a_refused_long_move_does_not_mark_the_site_as_a_refused_tile():
     assert trip is None or (14, 6) not in trip.refused
     from types import SimpleNamespace
 
-    s = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0)
+    s = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0, max_moves=2.0)
     assert policy._next_step(s, (14, 6), stop_short=False) is not None
     game.actions.clear()
     run(policy, game)
@@ -3455,3 +3467,101 @@ def test_a_cities_sole_defender_on_the_settlers_tile_does_not_follow_an_unthreat
     run(policy, game)
     assert [a for a in game.actions if a[0] == "move" and a[1] == 7]
     assert not [a for a in game.actions if a[0] == "move" and a[1] == 3]
+
+
+# ----- issue 481: the pair ends the turn on one tile when a hostile was seen near -----
+
+
+def _short_step_game(sighted, escort_at, foes=(), escorts=True, unseen=0.0, extra=()):
+    """A settler 2 tiles from its site (14,10), a hostile seen near the site, an escort of ours."""
+    policy = SettlingPolicy(SettlingSettings(map_width=74, unjoined_unseen_exposure=unseen))
+    policy.threat_map = _Sightings(*sighted)
+    policy._fog = {}
+    policy.terrain = _open_store(4, 24, 3, 18)
+    if escorts:
+        policy._movement().escorts[7] = 9
+    units = [
+        settler(x=12, y=10, moves_remaining=2.0, max_moves=2.0),
+        unit_info(unit_id=9, unit_index=9, x=escort_at[0], y=escort_at[1]),
+        *extra,
+    ]
+    game = make_game(
+        units,
+        cities=[alpha()],
+        threats=[
+            threat_info(unit_type="UNIT_WARRIOR", x=x, y=y, owner_id=BARBARIANS) for x, y in foes
+        ],
+        sites=[site(14, 10, food=40)],
+        turn=100,
+    )  # fmt: skip
+    return policy, game
+
+
+def _moves(game):
+    return {a[1]: a[2:] for a in game.actions if a[0] == "move"}
+
+
+def test_the_escort_joins_the_settler_on_the_stop_short_tile_when_a_hostile_was_seen_near():
+    # STD_T1_03 T30-31: the settler stopped a tile short, the escort stayed a tile off, and a
+    # unit stepping onto the settler's tile captured it.
+    policy, game = _short_step_game([(14, 7)], escort_at=(12, 11))
+    run(policy, game)
+    moves = _moves(game)
+    assert moves[7] == (13, 10)
+    assert moves.get(9) == (13, 10), moves
+
+
+def test_with_no_hostile_seen_near_an_escort_one_tile_off_is_left_alone():
+    # Issue 469: min_gap 2 stands when nothing was seen; the escort is not ordered around.
+    policy, game = _short_step_game([], escort_at=(13, 11))
+    run(policy, game)
+    moves = _moves(game)
+    assert moves[7] == (14, 10)
+    assert 9 not in moves
+
+
+def test_a_step_the_escort_cannot_join_waits_with_the_escort_when_a_hostile_was_seen_near():
+    # The end tile (13,10) is 3 from the escort (10,11): it cannot stand there this turn. A
+    # hostile was seen near the site, so the settler waits and the escort comes to its tile.
+    policy, game = _short_step_game([(14, 7)], escort_at=(10, 11), unseen=0.5)
+    run(policy, game)
+    decision = policy.decisions[-1]
+    moves = _moves(game)
+    assert decision.action == "hold", decision.reason
+    assert 7 not in moves
+    assert moves.get(9) == (12, 10)
+
+
+def test_a_soldier_on_the_settlers_tile_goes_with_it_while_the_trip_escort_trails():
+    # Codex on PR 482: `_settle` picks the soldier on the settler's tile as this step's escort;
+    # the hold must judge that one, not the stored escort two tiles behind.
+    beside = unit_info(unit_id=11, unit_index=11, x=12, y=10)
+    policy, game = _short_step_game([(14, 7)], escort_at=(10, 11), unseen=0.5, extra=[beside])
+    run(policy, game)
+    assert policy.decisions[-1].action != "hold", policy.decisions[-1].reason
+    assert 7 in _moves(game)
+
+
+def test_by_default_a_sighting_alone_does_not_hold_the_settler():
+    # Live v1 (STD_T1_01 T26): holding with nothing in sight cost the site and 5 turns.
+    policy, game = _short_step_game([(14, 7)], escort_at=(10, 11))
+    run(policy, game)
+    assert 7 in _moves(game)
+
+
+def test_the_same_step_is_taken_when_nothing_was_seen_near():
+    policy, game = _short_step_game([], escort_at=(10, 11))
+    run(policy, game)
+    assert _moves(game)[7] == (14, 10)
+
+
+def test_the_unjoined_step_cost_is_weighed_against_progress():
+    from civ6_ai.policies.settling import unjoined_step_is_worse
+
+    s = SettlingSettings()
+    assert unjoined_step_is_worse(1, False, 1, s)
+    assert not unjoined_step_is_worse(0, False, 1, s)
+    assert not unjoined_step_is_worse(0, True, 1, s)  # A sighting alone does not hold it.
+    part = SettlingSettings(unjoined_unseen_exposure=0.5)
+    assert unjoined_step_is_worse(0, True, 1, part)  # Unless set to count a part of one.
+    assert not unjoined_step_is_worse(1, False, 4, s)  # A long step beats one hostile.

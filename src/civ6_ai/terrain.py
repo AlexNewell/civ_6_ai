@@ -142,7 +142,11 @@ class TerrainStore:
             return self.unknown_land_cost
         if ground.water or ground.mountain:
             return None
-        cost = 2.0 if ground.hills or ground.feature in SLOW_FEATURES else 1.0
+        # Hills and a woods, jungle or marsh feature each add one (issue 479, live: plains hills
+        # with jungle cost a Scout 3, so 1 move left was refused).
+        cost = (
+            1.0 + (1.0 if ground.hills else 0.0) + (1.0 if ground.feature in SLOW_FEATURES else 0.0)
+        )
         return cost + (self.river_extra if ground.river else 0.0)
 
     def path_to(

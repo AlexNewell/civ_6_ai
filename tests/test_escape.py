@@ -246,3 +246,36 @@ def test_a_barred_tile_is_offered_again_once_one_of_ours_stands_on_it():
     policy._barred[(28, 28)] = 1
     run(policy, game)
     assert (29, 30) not in policy._barred and (28, 28) in policy._barred
+
+
+def test_a_refused_idle_escape_ends_the_units_moves():
+    # Issue 429 (PR 477 v2, STD_T1_01 T15-16): a refused move stayed queued and the game walked
+    # the Scout there at the turn's end. With no other order to give, its moves are ended.
+    game = MilitaryGame([warrior(x=40, y=40)], [barbarian(x=42, y=40)])
+    game.replies["move"] = "MOVING_TO|BLOCKED (tile appears passable - path may be blocked)"
+    skipped = []
+
+    async def skip_unit(index):
+        skipped.append(index)
+        return "OK"
+
+    game.skip_unit = skip_unit
+    policy = _policy()
+    run(policy, game)
+    refused = [d for d in policy.decisions if d.reason == "escape: move refused"]
+    assert refused, [(d.action, d.reason) for d in policy.decisions]
+    assert len(skipped) == 1
+
+
+def test_a_refused_heal_escape_leaves_the_order_to_the_heal():
+    game = MilitaryGame([warrior(x=30, y=30, health=40)], [barbarian(x=32, y=30)])
+    game.replies["move"] = "MOVING_TO|BLOCKED (tile appears passable - path may be blocked)"
+    skipped = []
+
+    async def skip_unit(index):
+        skipped.append(index)
+        return "OK"
+
+    game.skip_unit = skip_unit
+    run(_policy(), game)
+    assert skipped == []

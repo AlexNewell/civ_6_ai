@@ -73,7 +73,7 @@ from civ6_ai.combat_confirm import (
     confirmed_target_hp,
 )
 from civ6_ai.escape import EscapeSettings, EscapeTile, choose_escape
-from civ6_ai.movement import Movement, MovementSettings, Trip, straight_line
+from civ6_ai.movement import Movement, MovementSettings, Trip, straight_line, this_turn
 from civ6_ai.policies.game_data import COMBAT_UNITS
 from civ6_ai.policies.settling import (
     _SEA_UNITS,
@@ -1420,7 +1420,15 @@ class MilitaryPolicy:
             return goal
         mv = self._mv()
         if mv is not None:
-            found = mv.next_step(here, goal, unit.moves, avoid, trip, turn, occupied)
+            found = mv.next_step(
+                here,
+                goal,
+                avoid=avoid,
+                trip=trip,
+                turn=turn,
+                occupied=occupied,
+                **this_turn(unit),
+            )
             return here if found is None else found
         line = straight_line(*here, *goal, self.settings.map_width)[1:]
         return line[min(max(1, int(unit.moves)), len(line)) - 1] if line else goal
@@ -1434,7 +1442,7 @@ class MilitaryPolicy:
         if mv is None:
             line = straight_line(*here, *goal, self.settings.map_width)[1:]
             return line[: max(1, int(unit.moves))]
-        reach = mv.turn_field(here, max(1.0, unit.moves)) or {}
+        reach = mv.turn_field(here, **this_turn(unit)) or {}
         route = mv.route_tiles(here, goal)[1:]
         return [p for p in route[: max(1, int(unit.moves))] if reach.get(p) == 1]
 
@@ -2777,7 +2785,7 @@ class MilitaryPolicy:
             if hex_distance(*here, *where, s.map_width) <= rng:
                 continue  # In range already: the plain follow-up counts it when it has a target.
             mv = self._mv()
-            reach = mv.turn_field(here, max(1.0, u.moves)) if mv is not None else None
+            reach = mv.turn_field(here, **this_turn(u)) if mv is not None else None
             for p in neighbours(*here, s.map_width):
                 if p in taken or not self._passable(p):
                     continue
@@ -2852,7 +2860,8 @@ class MilitaryPolicy:
         barred = set(self._barred)
         mv = self._mv()
         field_ = (
-            mv.turn_field(here.tile, max(1.0, unit.moves), taken | barred | t.blocked)
+            # Issue 479: the moves left this turn (an escape often follows another move).
+            mv.turn_field(here.tile, avoid=taken | barred | t.blocked, **this_turn(unit))
             if mv is not None
             else None
         )
@@ -2894,6 +2903,21 @@ class MilitaryPolicy:
             t.blocked.add(goal)  # Refused for any other reason: not tried again this turn.
         self._refuse(t, unit, "move")
         self._log(t, unit, "skip", "escape: move refused", goal, result=result or "")
+        if path != "heal":
+            # Issue 429: a refused move stays queued and the game walks the unit there at the
+            # turn's end (STD_T1_01 T15-16, a Scout). The heal path gives its own order next; the
+            # idle and reserve paths give none, so the unit's moves are ended here.
+            skip = getattr(game, "skip_unit", None)
+            if skip is not None:
+                try:
+                    await skip(unit.unit_index)
+                    t.acted.add(unit.unit_id)
+                except ConnectionError:
+                    raise
+                except Exception:
+                    log.exception(
+                        "Ending the moves of unit %s after a refused escape failed", unit.unit_id
+                    )
         return False
 
     async def _escape_reserved(self, game: MilitaryGame, t: _Turn) -> None:
@@ -3915,7 +3939,7 @@ class MilitaryPolicy:
         here = self._pos(t, unit)
         rng = self._attack_range(unit)
         mv = self._mv()
-        reach = mv.turn_field(here, max(1.0, unit.moves)) if mv is not None else None
+        reach = mv.turn_field(here, **this_turn(unit)) if mv is not None else None
         taken = {self._pos(t, u) for u in t.units if holds_tile(u)} | t.blocked
         taken |= {(b.x, b.y) for b in t.threats}
         hostiles = [b for b in t.threats if b.hostile and (b.x, b.y) not in t.dead]

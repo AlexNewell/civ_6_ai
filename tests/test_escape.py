@@ -16,8 +16,8 @@ from test_policy_military import MilitaryGame, _land, _store, barbarian, scout, 
 S = EscapeSettings()
 
 
-def at(tile, exposure=0, turns=1, in_city=False, friends=0):
-    return EscapeTile(tile, turns, exposure, in_city, friends)
+def at(tile, exposure=0, turns=1, in_city=False, friends=0, covers=False):
+    return EscapeTile(tile, turns, exposure, in_city, friends, covers)
 
 
 def test_a_quiet_unit_that_was_not_hit_stays_without_a_reason_to_move():
@@ -175,3 +175,62 @@ def test_an_escape_into_a_city_counts_as_a_defender_there():
     moved = _moves(game, 1)
     assert moved and moved[-1][2:4] == (10, 10)
     assert seen.get((10, 10)) == 1
+
+
+# ----- v2: cover value and the avoid set -----
+
+
+def test_cover_value_keeps_a_unit_beside_a_pressed_city_over_a_step_away():
+    # STD_T1_01 T19: units beside the capital left it, its cover fell and the settler waited.
+    beside = at((5, 6), 1, covers=True)  # Still in a hostile's reach, but covering the city.
+    away = at((9, 9), 0)
+    assert choose_escape(S, at((5, 5), 1, 0, covers=True), False, [away]).tile is None
+    # Without the city to cover the same unit leaves.
+    assert choose_escape(S, at((5, 5), 1, 0), False, [away]).tile == (9, 9)
+    # Stepping back to a covering tile out of reach beats both.
+    safe_beside = at((4, 5), 0, covers=True)
+    assert choose_escape(S, at((7, 7), 2, 0), False, [away, safe_beside, beside]).tile == (4, 5)
+
+
+def _t19():
+    from civ6_ai.state.models import City  # noqa: F401
+
+    policy = _policy()
+    # The capital at (10,10) is threatened; the warrior stands beside it with a hostile two off.
+    game = MilitaryGame(
+        [warrior(uid=1, x=11, y=10), warrior(uid=2, x=10, y=10)],
+        [barbarian(x=13, y=10)],
+    )
+    policy.terrain = _store(_land(x_range=range(2, 30), y_range=range(2, 20)))
+    return policy, game
+
+
+def test_t19_a_unit_beside_the_threatened_capital_does_not_walk_away():
+    policy, game = _t19()
+    run(policy, game)
+    assert not any(d.action == "escape" and d.unit_id == 1 for d in policy.decisions)
+
+
+def test_kumasi_a_border_refusal_bars_the_tile_for_later_turns():
+    # Live: "need suzerainty or Open Borders" on city-state land. The tile is not offered again.
+    game = MilitaryGame([warrior(x=30, y=30, health=40)], [barbarian(x=32, y=30)])
+    game.replies["move"] = "Error: need suzerainty or Open Borders"
+    policy = _policy()
+    run(policy, game)
+    assert policy._barred  # Remembered with the turn.
+    refused = set(policy._barred)
+    game.actions.clear()
+    game.data["overview"] = __import__("fixtures.civ_state", fromlist=["overview"]).overview(
+        turn=21, num_cities=1
+    )
+    run(policy, game)
+    sent = {a[2:] for a in game.orders("move")}
+    assert not sent & refused
+
+
+def test_a_tile_the_game_refused_this_turn_is_not_tried_again_this_turn():
+    game = MilitaryGame([warrior(x=30, y=30, health=40)], [barbarian(x=32, y=30)])
+    game.replies["move"] = "Error: PATH_BLOCKED"
+    run(_policy(), game)
+    sent = [a[2:] for a in game.orders("move")]
+    assert len(sent) == len(set(sent))

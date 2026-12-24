@@ -148,6 +148,7 @@ _ATTACK_TAGS = ("RANGE_ATTACK", "MELEE_ATTACK", "AIR_ATTACK")
 _DAMAGE_DEALT = re.compile(r"damage dealt:~?(\d+)")
 _HP_AFTER = re.compile(r"your HP:\s*-?\d+\s*->\s*(-?\d+)")
 _NOW_AT = re.compile(r"now_at:(-?\d+),(-?\d+)")
+_BORDER_REFUSAL = re.compile(r"suzerainty|open borders|border", re.IGNORECASE)
 _ALREADY_ON = re.compile(r"STACKING_CONFLICT.*already on \((-?\d+),\s*(-?\d+)\)")
 # Units that hold a tile like a military unit does: the game refuses a second one of the class
 # (Run 7: "Friendly UNIT_MILITARY_ENGINEER already on (64,28). Cannot stack same formation class").
@@ -1048,6 +1049,8 @@ class MilitaryPolicy:
     # Issue 476: each unit's hp at the end of last turn, and the units that lost hp since.
     _last_hp: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _hit: set[int] = field(default_factory=set, init=False, repr=False)
+    # Tiles the game refused an escape onto for a border reason, with the turn (issue 476).
+    _barred: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     # The shared movement service (#399): walking turns, next steps, threat reach and trip log.
     # Built from `terrain` when none is given (tests, no bot).
     movement: Movement | None = field(default=None, repr=False)
@@ -2808,12 +2811,18 @@ class MilitaryPolicy:
             for u in t.units
             if u.unit_id != unit.unit_id and u.is_combat and self._pos(t, u) in beside
         )
+        threatened = [
+            c for c in t.cities if c.is_threatened or self._state_threatened(c)
+            or self._exposure(t, (c.x, c.y)) > 0
+        ]  # fmt: skip
+        covers = any((c.x, c.y) == tile_ or (c.x, c.y) in beside for c in threatened)
         return EscapeTile(
             tile_,
             turns,
             self._exposure(t, tile_),
             any((c.x, c.y) == tile_ for c in t.cities),
             friends,
+            covers,
         )
 
     async def _escape(self, game: MilitaryGame, t: _Turn, unit: Unit, path: str) -> bool:
@@ -2835,8 +2844,15 @@ class MilitaryPolicy:
         if here.exposure == 0 and not hit:
             return False
         taken = {(th.x, th.y) for th in t.threats if th.hostile}
+        # The same avoid set other moves use: tiles refused for borders (city-state territory
+        # without access, foreign borders) and tiles the game said are full this turn.
+        barred = {p for p, turn in self._barred.items() if t.turn - turn <= s.escape.barred_turns}
         mv = self._mv()
-        field_ = mv.turn_field(here.tile, max(1.0, unit.moves), taken) if mv is not None else None
+        field_ = (
+            mv.turn_field(here.tile, max(1.0, unit.moves), taken | barred | t.blocked)
+            if mv is not None
+            else None
+        )
         if field_ is not None:
             reachable = {p: n for p, n in field_.items() if 0 < n <= s.escape.max_turns}
         else:  # No terrain read yet: only the tiles beside it, as the game's own adjacency.
@@ -2844,7 +2860,9 @@ class MilitaryPolicy:
         options = [
             self._escape_tile(t, unit, p, n)
             for p, n in sorted(reachable.items())
-            if p not in taken and self._passable(p) and not self._held(t, p, unit)
+            if p not in taken | barred | t.blocked
+            and self._passable(p)
+            and not self._held(t, p, unit)
         ]
         choice = choose_escape(s.escape, here, hit, options)
         if not choice.leaves:
@@ -2867,6 +2885,10 @@ class MilitaryPolicy:
             self._log(t, unit, "escape", choice.why, goal, result=result)
             return True
         self._learn_full_tile(t, result)
+        if _BORDER_REFUSAL.search(result or ""):
+            self._barred[goal] = t.turn
+        else:
+            t.blocked.add(goal)  # Refused for any other reason: not tried again this turn.
         self._refuse(t, unit, "move")
         self._log(t, unit, "skip", "escape: move refused", goal, result=result or "")
         return False

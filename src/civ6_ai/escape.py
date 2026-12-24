@@ -35,6 +35,15 @@ class EscapeSettings:
     damage_cost: float = 6.0
     # A city tile: walls, a garrison and the fastest healing. Taken off the tile's cost.
     city_bonus: float = 5.0
+    # A tile in or beside one of our cities that faces a threat: a unit there is counted as that
+    # city's cover by the defence model (`_beside`, the threat map's residual). STD_T1_01 T19:
+    # units escaping from beside the capital cut its counted cover, the city read pressed, the
+    # settler waited 7 turns and production went to military (10 vs 5 units). Less than
+    # `exposure_cost`, so a unit still leaves when two hostiles reach it and a clean tile is near.
+    cover_value: float = 8.0
+    # Turns a tile the game refused for border reasons (city-state territory, foreign borders)
+    # is kept out of the candidates: borders change slowly, a one-turn memory would retry them.
+    barred_turns: int = 20
     # Each friendly combat unit on a tile beside the candidate, up to `cover_cap`: a hostile has
     # to get past it. Smaller than a city; a friend can be hurt too.
     cover_bonus: float = 2.0
@@ -59,6 +68,7 @@ class EscapeTile:
     exposure: int
     in_city: bool = False
     friends: int = 0
+    covers: bool = False  # In or beside one of our cities that faces a threat.
 
 
 @dataclass(frozen=True)
@@ -85,6 +95,7 @@ def tile_cost(s: EscapeSettings, c: EscapeTile, damaged: bool = False) -> float:
     unit stands on."""
     cost = s.exposure_cost * c.exposure
     cost -= s.city_bonus if c.in_city else 0.0
+    cost -= s.cover_value if c.covers else 0.0
     cost -= s.cover_bonus * min(c.friends, s.cover_cap)
     cost += s.turn_cost * max(0, c.turns - 1)
     if damaged:

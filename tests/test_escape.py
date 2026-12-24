@@ -234,3 +234,15 @@ def test_a_tile_the_game_refused_this_turn_is_not_tried_again_this_turn():
     run(_policy(), game)
     sent = [a[2:] for a in game.orders("move")]
     assert len(sent) == len(set(sent))
+
+
+def test_a_barred_tile_is_offered_again_once_one_of_ours_stands_on_it():
+    # No fixed backoff: a border bar holds until access is shown to have changed.
+    game = MilitaryGame(
+        [warrior(x=30, y=30, health=40), warrior(uid=5, x=29, y=30)], [barbarian(x=32, y=30)]
+    )
+    policy = _policy()
+    policy._barred[(29, 30)] = 1
+    policy._barred[(28, 28)] = 1
+    run(policy, game)
+    assert (29, 30) not in policy._barred and (28, 28) in policy._barred

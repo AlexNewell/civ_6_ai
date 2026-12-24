@@ -41,9 +41,6 @@ class EscapeSettings:
     # settler waited 7 turns and production went to military (10 vs 5 units). Less than
     # `exposure_cost`, so a unit still leaves when two hostiles reach it and a clean tile is near.
     cover_value: float = 8.0
-    # Turns a tile the game refused for border reasons (city-state territory, foreign borders)
-    # is kept out of the candidates: borders change slowly, a one-turn memory would retry them.
-    barred_turns: int = 20
     # Each friendly combat unit on a tile beside the candidate, up to `cover_cap`: a hostile has
     # to get past it. Smaller than a city; a friend can be hurt too.
     cover_bonus: float = 2.0

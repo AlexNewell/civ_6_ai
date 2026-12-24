@@ -1049,7 +1049,8 @@ class MilitaryPolicy:
     # Issue 476: each unit's hp at the end of last turn, and the units that lost hp since.
     _last_hp: dict[int, int] = field(default_factory=dict, init=False, repr=False)
     _hit: set[int] = field(default_factory=set, init=False, repr=False)
-    # Tiles the game refused an escape onto for a border reason, with the turn (issue 476).
+    # Tiles the game refused an escape onto for a border reason, with the turn (issue 476). Kept
+    # until one of our units is seen on the tile (access changed), not for a fixed number of turns.
     _barred: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     # The shared movement service (#399): walking turns, next steps, threat reach and trip log.
     # Built from `terrain` when none is given (tests, no bot).
@@ -2846,7 +2847,9 @@ class MilitaryPolicy:
         taken = {(th.x, th.y) for th in t.threats if th.hostile}
         # The same avoid set other moves use: tiles refused for borders (city-state territory
         # without access, foreign borders) and tiles the game said are full this turn.
-        barred = {p for p, turn in self._barred.items() if t.turn - turn <= s.escape.barred_turns}
+        for u in t.units:  # One of ours stands there: access changed, so try it again.
+            self._barred.pop((u.x, u.y), None)
+        barred = set(self._barred)
         mv = self._mv()
         field_ = (
             mv.turn_field(here.tile, max(1.0, unit.moves), taken | barred | t.blocked)

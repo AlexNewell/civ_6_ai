@@ -1000,3 +1000,43 @@ The guardrail's `unit_drops` counts escorts leaving the `combat_units` tally and
 **#471 filed: stale combat reads.** On STD_T1_03 T16, both runs give the same two attacks. Each attack result reads `enemy HP:100 -> 100/100` before the damage applies. The second attack's estimate reads the Slinger at 43 or 100 HP depending on when the read lands. From there the games split (camp T29 vs T57), so any change in per-turn timing can flip STD_T1_03. Main reproduced itself exactly in two samples.
 
 Runs are in `runs/archive/pr468-v1`, `pr470-v1` to `pr470-v9`, `combo-470-468` and `main-b5fe99f`.
+
+## Loop 16: combat reads, scout hold, revealed map, escape rule (2026-12-23 to 12-24)
+
+All runs are 60 turns. Main baselines: `2c27668` (after PR 473), then `d590d96` (after PR 475).
+
+**PR 473 (#471), merged: confirm a combat's outcome from GameCore before reading it.** The final head (attacker found by composite id, a Codex P1) matched the previous version turn by turn: STD_T1_03 69 with a camp at T29, STD_T1_01 88. Runs on the same save now replay identically. The owner accepted the earlier STD_T1_01 drop against main (88 vs 105-112) for exact replays and true post-combat HP.
+
+**PR 475 (#474), merged: the scout's hold bonus goes only to the region nearest its last target.** Before, every region with a tile within 4 of the old target got the hold, so a rival region could take it and turn the scout around (found tracing PR 468 on STD_T1_01, T6).
+
+| T60 vs main 2c27668 | explored land T30 / T40 | score | units lost |
+|---|---|---|---|
+| STD_T1_03 | 77 / 79, identical | 69 = 69 | 4 = 4 |
+| STD_T1_04 | 135 / 141 -> 134 / 178 | 116 -> 114, camp T43 | 1 -> 3 |
+| STD_T1_01 | 156 / 161 -> 188 / 243 | 88 -> 114, camp T32 | 3 -> 0 |
+
+Region switches before T40 fell from 8 to 2 (STD_T1_04) and 3 to 2 (STD_T1_01). Score mean +9.3%. The owner approved the merge despite STD_T1_04's losses: all three were units left healing or idle in place under attack (main lost the same Warrior the same way), filed as #476.
+
+**PR 468 (#466), parked after 4 versions: exploration from the game's revealed map.**
+- v2's Lua used Python's `elif`, so the read failed every turn and the runs matched main exactly. A test now rejects Python keywords in the Lua.
+- v3 (vs 2c27668): explored land up at T40 on two saves but down at T30. Focus missed.
+- v4 (revealed barriers in the movement field, vs d590d96): STD_T1_04 80 vs 114 (third Settler fled and held T40-T60 and never founded), STD_T1_01 101 vs 114. Score mean -13.6%.
+
+Under fair fog, unrevealed land and water look the same, so the revealed map adds little. With PR 475 on main, the cache-based frontier already gains more.
+
+**PR 477 (#476), parked after 2 versions: units under attack step to a safer tile instead of healing or idling in place.**
+
+| T60 | main d590d96 | v1 | v2 |
+|---|---|---|---|
+| STD_T1_03 | 69, lost 4, camp T29 | 69, lost 4, camp T41 | 76, lost 3, camp T33 |
+| STD_T1_04 | 114, lost 3 | 111, lost 1 | 111, lost 1 |
+| STD_T1_01 | 114, lost 0 | 90, lost 0 | 90, lost 0 |
+| STD_T1_02 | 86, 2 cities, lost 2 | - | 79, 1 city, lost 2, 2 Settlers captured |
+
+- Losses fell (v2: 9 to 6), but the v2 score mean over four saves is -5.4%.
+- v1 on STD_T1_01: units escaping from beside the capital cut its counted cover, so the city read pressed on T19. The Settler waited and production went to military. v2 values that cover, but STD_T1_01 still splits at T15-17, after a refused scout escape.
+- STD_T1_02: both Settler captures follow a Settler stepping ahead of its escort.
+
+**Tooling.** `guardrails.py` captures now include `military_capture_unknown` lines. These are logged late and were missed before: a Trader on PR 468 v4 STD_T1_04, and both Settlers on PR 477 v2 STD_T1_02. `military_recapture_skip` also lists other players' captured civilians, so it is not a loss signal.
+
+Runs are in `runs/archive/pr473-v4`, `main-2c27668`, `pr475-v1` (= main d590d96), `main-d590d96`, `pr468-v2-luaerror`, `pr468-v3`, `pr468-v4`, `pr477-v1` and `pr477-v2`.

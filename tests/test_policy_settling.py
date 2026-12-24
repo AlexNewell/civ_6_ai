@@ -2380,6 +2380,18 @@ def test_the_escort_step_skips_a_tile_our_own_unit_holds():
     assert policy._next_step(settler_unit, (14, 6), units=[on_escort], escort=on_escort) == free
 
 
+def test_a_settler_whose_moves_left_do_not_cover_the_next_tile_holds():
+    # Issue 479 (Codex on PR 480): with a route known and too little movement left for its first
+    # tile, the straight-line fallback would send the move the game refuses.
+    game, policy = _escort_pair_game({})
+    from types import SimpleNamespace
+
+    fresh = SimpleNamespace(unit_id=7, x=10, y=14, moves=2.0, max_moves=2.0)
+    assert policy._next_step(fresh, (14, 6)) is not None
+    spent = SimpleNamespace(unit_id=7, x=10, y=14, moves=0.5, max_moves=2.0)
+    assert policy._next_step(spent, (14, 6)) is None
+
+
 def _lone_settler_game(goal=(14, 6)):
     game = make_game(
         [settler(x=10, y=14, moves_remaining=2.0)],

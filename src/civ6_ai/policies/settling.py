@@ -2568,6 +2568,12 @@ class SettlingPolicy:
             )
             if found is not None or avoid or occupied:
                 return found  # None with refusals: the route is used up, so the caller holds.
+            # Issue 479 (Codex on PR 480): a route is known but the moves left do not cover its
+            # first tile. The game would refuse the straight step too, so hold until next turn.
+            if this_turn(settler)["spent"] > 0 and movement.terrain.path_to(
+                here, tuple(goal), (), movement.settings.route_max_cost
+            ):
+                return None
         line = straight_line(*here, *goal, self.settings.map_width)[1:]
         if stop_short:
             step = line[-2] if len(line) >= 2 else None

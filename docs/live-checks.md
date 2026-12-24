@@ -1040,3 +1040,39 @@ Under fair fog, unrevealed land and water look the same, so the revealed map add
 **Tooling.** `guardrails.py` captures now include `military_capture_unknown` lines. These are logged late and were missed before: a Trader on PR 468 v4 STD_T1_04, and both Settlers on PR 477 v2 STD_T1_02. `military_recapture_skip` also lists other players' captured civilians, so it is not a loss signal.
 
 Runs are in `runs/archive/pr473-v4`, `main-2c27668`, `pr475-v1` (= main d590d96), `main-d590d96`, `pr468-v2-luaerror`, `pr468-v3`, `pr468-v4`, `pr477-v1` and `pr477-v2`.
+
+## Loop 17: movement entry rule, settler and escort on one tile (2026-12-24)
+
+All runs are 60 turns against main `d590d96`, which has the same `src` as `b375039`.
+
+**Correction to loop 16 (PR 477 v2, STD_T1_02).**
+- The T52 "capture" was settling's own disband (`DELETED|UNIT_SETTLER`, no site for 20 turns). `military_capture_unknown` means "vanished, never seen taken". `guardrails.py` now leaves out unknowns that match one of our deletions and reports them as disbanded.
+- The T24 capture was by a unit never seen. The only hostile in sight was a Scout 4 tiles away, out of its 3-move reach.
+- Main has had no Settler captures since PR 470, so no separate escort-gap issue was filed.
+
+**PR 480 (#479), merged: a unit enters a tile only if its moves left cover the cost.**
+- The movement service used the Civ V rule: any movement left lets a unit enter. Civ VI refuses the step unless the moves left cover the cost, except for a unit that hasn't moved yet. That unit can always take one step.
+- Found from a live refusal on PR 477 v2, STD_T1_01, T15: a Scout with 1 of 3 moves left was refused plains hills with jungle. The order stayed queued and the game walked the Scout there the next turn (#429), which split the run.
+- `step_cost` now charges hills and a woods, jungle or marsh feature 1 each, so hills with jungle cost 3, not 2.
+- This-turn reach callers pass `max_moves` plus the moves already spent.
+- A settler holds when a route is known but its moves left don't cover the first tile (from a Codex review).
+
+**PR 482 (#481), merged: with a hostile seen near, the settler and its escort end the turn on one tile.**
+- PR 480 alone lost a Settler on STD_T1_03, T31. Its better estimates chose another site. The "stop a tile short" step left the escort one tile away, because `_escort_follows(min_gap=2)` treated a gap of 1 as "already there". A civilian is captured by a unit stepping onto its tile.
+- Now a sighting makes the escort stack on the Settler's tile. A step the escort can't join is weighed against waiting, but only for a hostile in sight that can reach the end tile.
+- v1 also held for sightings out of sight. On STD_T1_01, T26 that hold let a unit take the site tile, and the city came 5 turns late. v2 dropped that.
+
+| T60 | main | PR 480 alone | 480 + 482 |
+|---|---|---|---|
+| STD_T1_01 | 114, 3 cities, lost 0 | 126, 4 cities, Builder lost | 126, 4 cities, Builder lost |
+| STD_T1_02 | 86, 2 cities, lost 2 | - | 95, 3 cities, lost 2, Settler lost T36 |
+| STD_T1_03 | 69, 3 cities, lost 4 | 65, lost 3, Settler captured T31 | 65, lost 3, no capture |
+| STD_T1_04 | 114, 3 cities, lost 3 | 106, lost 4 | 116, lost 2 |
+
+- **Travel-turn error** (walk trips on STD_T1_01, 03 and 04): late arrivals 16 → 3, exact 61 → 70 of about 85.
+- Score mean over three saves: +2.2%. Military units lost: 9 → 7.
+- The owner approved the merge despite two civilian losses main didn't have. Both captors came out of fog unseen.
+  - STD_T1_01 Builder, T23: no hostile in sight.
+  - STD_T1_02 third Settler, T36: unescorted, nothing in sight T30-35. Main built its third Settler only on T51. The camp to the south was found on T52. Added to #288.
+
+Runs are in `runs/archive/pr480-v1`, `pr482-v1` and `combo-480-482`.

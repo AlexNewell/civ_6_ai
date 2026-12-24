@@ -2375,7 +2375,9 @@ class SettlingPolicy:
         reaches = self._hostile_reaches(hostiles)
         exposure = sum(1 for r in reaches if r and tuple(dest) in r)
         if (target.recent_near or exposure) and tuple(dest) != (settler.x, settler.y):
-            lead, lead_reach = self._escort_reach(settler, units, hostiles, claimed)
+            # The escort `_settle` chose for this step (Codex on PR 482): it may stand on the
+            # settler's tile while the trip's stored escort trails behind.
+            lead, lead_reach = self._escort_reach(settler, units, hostiles, claimed, unit=escort)
             if (
                 lead is not None
                 and (lead.x, lead.y) != (settler.x, settler.y)
@@ -2951,11 +2953,12 @@ class SettlingPolicy:
         return best, scores
 
     def _escort_reach(
-        self, settler, units, hostiles, claimed: Collection[int] = ()
+        self, settler, units, hostiles, claimed: Collection[int] = (), unit: Unit | None = None
     ) -> tuple[Unit | None, frozenset]:
         """The settler's escort and the tiles it can end this turn on (the movement service's
-        walk, a hostile-held tile not entered); (None, empty) with no escort or no terrain."""
-        escort = self._trip_escort(settler, units, claimed=claimed)
+        walk, a hostile-held tile not entered); (None, empty) with no escort or no terrain.
+        `unit`: the escort the caller already chose (issue 481), instead of the trip's own."""
+        escort = unit if unit is not None else self._trip_escort(settler, units, claimed=claimed)
         movement = self._movement()
         if escort is None or movement.terrain is None:
             return None, frozenset()

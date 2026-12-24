@@ -3460,7 +3460,7 @@ def test_a_cities_sole_defender_on_the_settlers_tile_does_not_follow_an_unthreat
 # ----- issue 481: the pair ends the turn on one tile when a hostile was seen near -----
 
 
-def _short_step_game(sighted, escort_at, foes=(), escorts=True, unseen=0.0):
+def _short_step_game(sighted, escort_at, foes=(), escorts=True, unseen=0.0, extra=()):
     """A settler 2 tiles from its site (14,10), a hostile seen near the site, an escort of ours."""
     policy = SettlingPolicy(SettlingSettings(map_width=74, unjoined_unseen_exposure=unseen))
     policy.threat_map = _Sightings(*sighted)
@@ -3471,6 +3471,7 @@ def _short_step_game(sighted, escort_at, foes=(), escorts=True, unseen=0.0):
     units = [
         settler(x=12, y=10, moves_remaining=2.0, max_moves=2.0),
         unit_info(unit_id=9, unit_index=9, x=escort_at[0], y=escort_at[1]),
+        *extra,
     ]
     game = make_game(
         units,
@@ -3517,6 +3518,16 @@ def test_a_step_the_escort_cannot_join_waits_with_the_escort_when_a_hostile_was_
     assert decision.action == "hold", decision.reason
     assert 7 not in moves
     assert moves.get(9) == (12, 10)
+
+
+def test_a_soldier_on_the_settlers_tile_goes_with_it_while_the_trip_escort_trails():
+    # Codex on PR 482: `_settle` picks the soldier on the settler's tile as this step's escort;
+    # the hold must judge that one, not the stored escort two tiles behind.
+    beside = unit_info(unit_id=11, unit_index=11, x=12, y=10)
+    policy, game = _short_step_game([(14, 7)], escort_at=(10, 11), unseen=0.5, extra=[beside])
+    run(policy, game)
+    assert policy.decisions[-1].action != "hold", policy.decisions[-1].reason
+    assert 7 in _moves(game)
 
 
 def test_by_default_a_sighting_alone_does_not_hold_the_settler():

@@ -72,6 +72,7 @@ from civ6_ai.combat_confirm import (
     confirmed_attacker_hp,
     confirmed_target_hp,
 )
+from civ6_ai.escape import EscapeSettings, EscapeTile, choose_escape
 from civ6_ai.movement import Movement, MovementSettings, Trip, straight_line
 from civ6_ai.policies.game_data import COMBAT_UNITS
 from civ6_ai.policies.settling import (
@@ -341,6 +342,8 @@ class MilitarySettings:
     camp_build_turns: int = 4  # Turns counted for each unit still to be built, in the ETA.
     camp_idle_turns: int = 10  # A camp not advanced on for this long starts its count again.
     city_strike_range: int = 2  # civ6-mcp: "city attack range is 2".
+    # Issue 476: the shared rule for a unit hit or in a hostile's reach (`civ6_ai/escape.py`).
+    escape: EscapeSettings = field(default_factory=EscapeSettings)
     fallback_tiles: int = (
         2  # Other tiles tried for a unit whose move was refused, before it fortifies.
     )
@@ -1042,6 +1045,9 @@ class MilitaryPolicy:
     _gone_noted: set[tuple[int, int]] = field(default_factory=set, init=False, repr=False)
     _muster_bad: dict[tuple[int, int], int] = field(default_factory=dict, init=False, repr=False)
     _reach_cache: dict[Any, Any] = field(default_factory=dict, init=False, repr=False)
+    # Issue 476: each unit's hp at the end of last turn, and the units that lost hp since.
+    _last_hp: dict[int, int] = field(default_factory=dict, init=False, repr=False)
+    _hit: set[int] = field(default_factory=set, init=False, repr=False)
     # The shared movement service (#399): walking turns, next steps, threat reach and trip log.
     # Built from `terrain` when none is given (tests, no bot).
     movement: Movement | None = field(default=None, repr=False)
@@ -1112,6 +1118,7 @@ class MilitaryPolicy:
         turn = (await game.get_game_overview()).turn
         units = await _read_units(game, s.map_width)
         self._forget(units, turn)
+        self._hit = {u.unit_id for u in units if self._last_hp.get(u.unit_id, u.hp) > u.hp}
         self._trips_observe(units, turn)
         await self._spend_promotions(game, units, turn)
         mine = [u for u in units if is_land_military(u)]
@@ -1184,6 +1191,8 @@ class MilitaryPolicy:
         await self._spare_units(game, t)
         await self._idle(game, t)
         await self._ensure_orders(game, t)
+        await self._escape_reserved(game, t)
+        self._last_hp = {u.unit_id: int(t.hp.get(u.unit_id, u.hp)) for u in t.units}
         self._publish_defence(t)
         self._log_offense(t)
         self._publish_commitments(turn)  # After this turn's missions were assigned.
@@ -2788,12 +2797,91 @@ class MilitaryPolicy:
                 continue
             self._log(t, unit, "skip", f"no attack: {reason}", target=where, odds=asdict(odds))
 
+    # ----- escape (issue 476) -----
+
+    def _escape_tile(self, t: _Turn, unit: Unit, tile_: tuple[int, int], turns: int) -> EscapeTile:
+        """What the rule needs of a tile: the hostiles that can attack it (the movement
+        service's reach), whether a city of ours is on it, friendly combat units beside it."""
+        beside = set(neighbours(*tile_, self.settings.map_width))
+        friends = sum(
+            1
+            for u in t.units
+            if u.unit_id != unit.unit_id and u.is_combat and self._pos(t, u) in beside
+        )
+        return EscapeTile(
+            tile_,
+            turns,
+            self._exposure(t, tile_),
+            any((c.x, c.y) == tile_ for c in t.cities),
+            friends,
+        )
+
+    async def _escape(self, game: MilitaryGame, t: _Turn, unit: Unit, path: str) -> bool:
+        """The shared rule of the heal, idle and settling-reserve paths: a unit hit since last
+        turn, or one a visible hostile can attack next turn, moves to a tile it reaches this
+        turn that costs less (`escape.choose_escape`) before it rests or holds. True if it moved.
+        A unit standing in a city is its garrison's, so it stays. Logs the decision when the
+        unit is endangered, so `military_roles` shows why it moved or stayed."""
+        s = self.settings
+        if (
+            unit.unit_id in t.acted
+            or self._city_at(t, unit) is not None
+            or self._on_camp_mission(t, unit)
+            or not self._available(t, unit, "move")
+        ):
+            return False
+        here = self._escape_tile(t, unit, self._pos(t, unit), 0)
+        hit = unit.unit_id in self._hit
+        if here.exposure == 0 and not hit:
+            return False
+        taken = {(th.x, th.y) for th in t.threats if th.hostile}
+        mv = self._mv()
+        field_ = mv.turn_field(here.tile, max(1.0, unit.moves), taken) if mv is not None else None
+        if field_ is not None:
+            reachable = {p: n for p, n in field_.items() if 0 < n <= s.escape.max_turns}
+        else:  # No terrain read yet: only the tiles beside it, as the game's own adjacency.
+            reachable = {p: 1 for p in neighbours(*here.tile, s.map_width)}
+        options = [
+            self._escape_tile(t, unit, p, n)
+            for p, n in sorted(reachable.items())
+            if p not in taken and self._passable(p) and not self._held(t, p, unit)
+        ]
+        choice = choose_escape(s.escape, here, hit, options)
+        if not choice.leaves:
+            self._log(t, unit, "skip", f"escape ({path}): {choice.why}"[:140])
+            return False
+        goal = choice.tile
+        assert goal is not None
+        result = await self._order(t, unit, "move", game.move_unit(unit.unit_index, *goal))
+        if result is not None and move_succeeded(result):
+            t.acted.add(unit.unit_id)
+            self._leave(t, unit)
+            t.placed[unit.unit_id] = self._reached(result, goal)
+            self._resting.pop(unit.unit_id, None)
+            self._fortified.pop(unit.unit_id, None)
+            self._log(t, unit, "escape", choice.why, goal, result=result)
+            return True
+        self._learn_full_tile(t, result)
+        self._refuse(t, unit, "move")
+        self._log(t, unit, "skip", "escape: move refused", goal, result=result or "")
+        return False
+
+    async def _escape_reserved(self, game: MilitaryGame, t: _Turn) -> None:
+        """A scout held for settling that is hit or in reach, with moves left after settling had
+        its turn, takes the same rule. Settler escorts stay with their settler."""
+        for unit in sorted(t.units, key=lambda u: u.unit_id):
+            if unit.unit_id in t.reserved and unit.unit_type == SCOUT:
+                await self._escape(game, t, unit, "reserve")
+
     # ----- heal -----
 
     async def _heal(self, game: MilitaryGame, t: _Turn) -> None:
         s = self.settings
         for unit in sorted(t.mine, key=lambda u: u.unit_id):
             if unit.unit_id in t.acted or unit.hp >= s.weights.heal_below * unit.max_hp:
+                continue
+            # Issue 476: a unit hit or in reach moves to a safer tile before it rests or stays.
+            if await self._escape(game, t, unit, "heal"):
                 continue
             if self._resting.get(unit.unit_id) == (unit.x, unit.y):
                 t.acted.add(unit.unit_id)  # Already fortified until healed.
@@ -4471,6 +4559,8 @@ class MilitaryPolicy:
                 await self._walk_home(
                     game, t, unit, home, "flee", "alone outside with hostile units near"
                 )
+            if unit.unit_id not in t.acted:
+                await self._escape(game, t, unit, "idle")  # Issue 476: no order left, no cover.
 
     # ----- suspected camp (issue 293) -----
 

@@ -173,7 +173,10 @@ class SettlingSettings:
     # per tile of progress; the settler waits with its escort when the cost is higher. A weighed
     # cost, not a rule: a long step still wins against one hostile.
     unjoined_step_cost: float = 3.0
-    unjoined_unseen_exposure: float = 0.5
+    # Live v1 (STD_T1_01 T26): 0.5 held a settler one step from its site with nothing in sight;
+    # a unit took the site tile and the city came 5 turns late. Seen-near alone still stacks the
+    # pair (the escort follows onto the tile), it no longer holds the settler.
+    unjoined_unseen_exposure: float = 0.0
     unjoined_step_gain: float = 1.0
     flee_radius: int = 2  # A settler this close to a hostile unit runs.
     flee_mounted_extra: int = 2  # A mounted hostile unit is this many tiles further a danger.

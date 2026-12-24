@@ -3460,9 +3460,9 @@ def test_a_cities_sole_defender_on_the_settlers_tile_does_not_follow_an_unthreat
 # ----- issue 481: the pair ends the turn on one tile when a hostile was seen near -----
 
 
-def _short_step_game(sighted, escort_at, foes=(), escorts=True):
+def _short_step_game(sighted, escort_at, foes=(), escorts=True, unseen=0.0):
     """A settler 2 tiles from its site (14,10), a hostile seen near the site, an escort of ours."""
-    policy = SettlingPolicy(SettlingSettings(map_width=74))
+    policy = SettlingPolicy(SettlingSettings(map_width=74, unjoined_unseen_exposure=unseen))
     policy.threat_map = _Sightings(*sighted)
     policy._fog = {}
     policy.terrain = _open_store(4, 24, 3, 18)
@@ -3510,13 +3510,20 @@ def test_with_no_hostile_seen_near_an_escort_one_tile_off_is_left_alone():
 def test_a_step_the_escort_cannot_join_waits_with_the_escort_when_a_hostile_was_seen_near():
     # The end tile (13,10) is 3 from the escort (10,11): it cannot stand there this turn. A
     # hostile was seen near the site, so the settler waits and the escort comes to its tile.
-    policy, game = _short_step_game([(14, 7)], escort_at=(10, 11))
+    policy, game = _short_step_game([(14, 7)], escort_at=(10, 11), unseen=0.5)
     run(policy, game)
     decision = policy.decisions[-1]
     moves = _moves(game)
     assert decision.action == "hold", decision.reason
     assert 7 not in moves
     assert moves.get(9) == (12, 10)
+
+
+def test_by_default_a_sighting_alone_does_not_hold_the_settler():
+    # Live v1 (STD_T1_01 T26): holding with nothing in sight cost the site and 5 turns.
+    policy, game = _short_step_game([(14, 7)], escort_at=(10, 11))
+    run(policy, game)
+    assert 7 in _moves(game)
 
 
 def test_the_same_step_is_taken_when_nothing_was_seen_near():
@@ -3531,5 +3538,7 @@ def test_the_unjoined_step_cost_is_weighed_against_progress():
     s = SettlingSettings()
     assert unjoined_step_is_worse(1, False, 1, s)
     assert not unjoined_step_is_worse(0, False, 1, s)
-    assert unjoined_step_is_worse(0, True, 1, s)  # A seen-near hostile counts a part of one.
+    assert not unjoined_step_is_worse(0, True, 1, s)  # A sighting alone does not hold it.
+    part = SettlingSettings(unjoined_unseen_exposure=0.5)
+    assert unjoined_step_is_worse(0, True, 1, part)  # Unless set to count a part of one.
     assert not unjoined_step_is_worse(1, False, 4, s)  # A long step beats one hostile.

@@ -67,6 +67,12 @@ uv run python scripts/run_game.py --load STD_T1_01 --turns 60
 
 [`scripts/launch_civ.py`](scripts/launch_civ.py) finds the game through Steam's own registry entry and its library list, so no local path is written anywhere. It doesn't start a second copy if the game is already running. It then waits until the FireTuner port (4318) accepts a connection. Steam must be running, and the game needs `EnableTuner 1` in its `AppOptions.txt`. To skip the search, set `CIV6_GAME_DIR` to the install folder or pass `--game-dir`.
 
+```bash
+uv run python scripts/close_civ.py             # --no-force to only ask; --timeout N
+```
+
+[`scripts/close_civ.py`](scripts/close_civ.py) asks the game to close, as closing its window would. Civ often answers with its own exit prompt and stays open, so after 20 seconds the script ends the process. It refuses while a script that talks to the game is running (a bot run, a live queue, the observer or a read-only tool); `--even-if-busy` overrides that. Save first: an unsaved game is lost.
+
 If this folder is synced by a cloud drive, set `UV_PROJECT_ENVIRONMENT` to a path outside it so the virtual environment doesn't sync.
 
 Put API keys in an untracked `.env`, using [`.env.example`](.env.example) as the template. Personal strings to block from commits go in `.local/public-ready-patterns.txt`, one regular expression per line.

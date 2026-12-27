@@ -279,3 +279,26 @@ def test_a_refused_heal_escape_leaves_the_order_to_the_heal():
     game.skip_unit = skip_unit
     run(_policy(), game)
     assert skipped == []
+
+
+def test_an_escape_does_not_aim_at_a_tile_a_foreign_unit_at_peace_holds():
+    # Codex on PR 477 v3: only hostile tiles were left out, so the cheapest tile could be one a
+    # peaceful neighbour's unit stands on; the game refuses that move.
+    first = MilitaryGame([warrior(x=30, y=30, health=40)], [barbarian(x=32, y=30)])
+    run(_policy(), first)
+    chosen = _moves(first, 1)[-1][2:4]
+    neighbour = barbarian(x=chosen[0], y=chosen[1], owner_id=5, owner_name="Sumeria")
+    game = MilitaryGame([warrior(x=30, y=30, health=40)], [barbarian(x=32, y=30), neighbour])
+    run(_policy(), game)
+    assert all(m[2:4] != chosen for m in _moves(game, 1))
+
+
+def test_a_resting_unit_whose_escape_is_refused_gets_a_fresh_heal_order():
+    # Codex on PR 477 v3: the resting mark made the heal path send nothing, so the refused move
+    # stayed queued. The mark is dropped and the heal order replaces it.
+    game = MilitaryGame([warrior(x=30, y=30, health=40)], [barbarian(x=32, y=30)])
+    game.replies["move"] = "MOVING_TO|BLOCKED (tile appears passable - path may be blocked)"
+    policy = _policy()
+    policy._resting[1] = (30, 30)
+    run(policy, game)
+    assert game.orders("heal") or game.orders("fortify"), game.actions

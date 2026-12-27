@@ -2852,7 +2852,9 @@ class MilitaryPolicy:
         hit = unit.unit_id in self._hit
         if here.exposure == 0 and not hit:
             return False
-        taken = {(th.x, th.y) for th in t.threats if th.hostile}
+        # Every visible foreign unit's tile, at peace or not (Codex on PR 477 v3): the game
+        # refuses a move onto it, as `_fallback_tiles` already knows.
+        taken = {(th.x, th.y) for th in t.threats}
         # The same avoid set other moves use: tiles refused for borders (city-state territory
         # without access, foreign borders) and tiles the game said are full this turn.
         for u in t.units:  # One of ours stands there: access changed, so try it again.
@@ -2903,7 +2905,11 @@ class MilitaryPolicy:
             t.blocked.add(goal)  # Refused for any other reason: not tried again this turn.
         self._refuse(t, unit, "move")
         self._log(t, unit, "skip", "escape: move refused", goal, result=result or "")
-        if path != "heal":
+        if path == "heal":
+            # The heal path sends its rest order next, which replaces the refused move; a unit
+            # already marked resting would get none (Codex on PR 477 v3), so the mark is dropped.
+            self._resting.pop(unit.unit_id, None)
+        else:
             # Issue 429: a refused move stays queued and the game walks the unit there at the
             # turn's end (STD_T1_01 T15-16, a Scout). The heal path gives its own order next; the
             # idle and reserve paths give none, so the unit's moves are ended here.

@@ -257,6 +257,10 @@ class ProductionContext:
     # Issue 301: Scouts this policy has queued over the game so far, kept by the policy because
     # `recon` forgets a scout the moment it dies. Zero when not known (a test, a fresh process).
     scouts_built: int = 0
+    # A Builder exists now or this policy has queued one: the game's job list is then known and
+    # tiles may already be improved. False: the opening estimates jobs from terrain (issue 490).
+    builder_built: bool = False
+    terrain: Any = field(default=None, compare=False)  # The movement service's `TerrainStore`.
     army: int = 0
     traders: int = 0  # Traders that exist, on a route or not, plus those being built.
     trade_capacity: int = 0  # Routes the empire can run at once.
@@ -2112,6 +2116,8 @@ class CityProductionPolicy:
         )
         self.builder_demand = builder_demand  # `builder.BuilderDemand`, or None.
         self.scouts_built = 0  # Scouts queued so far; caps the early rebuilds (issue 301).
+        self.builders_built = 0  # Builders queued so far (issue 490).
+        self.terrain: Any = None  # `TerrainStore`, set by `build_orchestrator`; None in tests.
         self._food_focus: set[int] = set()  # Cities this policy set to a food focus.
         self._reset: set[int] = set()  # Cities returned to default, which may starve again.
         self._kept: set[int] = set()  # Cities that starved again after a reset: focus stays.
@@ -2171,6 +2177,8 @@ class CityProductionPolicy:
             escort_tiles=tuple(getattr(self.defence, "escort_tiles", ()) or ()),
             map_width=getattr(self.defence, "map_width", STANDARD_MAP_WIDTH),
             scouts_built=self.scouts_built,
+            builder_built=self.builders_built > 0 or context.builders > 0,
+            terrain=self.terrain,
             growth=growth,
             archery_open=self.opening_signals.archery_open,
         )
@@ -2322,6 +2330,9 @@ class CityProductionPolicy:
                 if canonical(picked.item) == "UNIT_SCOUT":
                     self.scouts_built += 1
                     context = replace(context, scouts_built=self.scouts_built)
+                if canonical(picked.item) == "UNIT_BUILDER":
+                    self.builders_built += 1
+                    context = replace(context, builder_built=True)
                 self._note(city, f"production: chose {picked.item}")
         return unfinished
 

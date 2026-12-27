@@ -62,7 +62,8 @@ from civ6_ai.policies.production import (
     under_threat,
 )
 from civ6_ai.policies.valuation import _EXTRA_BUILDINGS, DISCOUNT, HORIZON_CAP
-from civ6_ai.state.reader import hex_distance
+from civ6_ai.state.reader import STANDARD_MAP_WIDTH, hex_distance
+from civ6_ai.terrain import SLOW_FEATURES, neighbours
 
 _YIELD_NAMES = ("food", "production", "gold", "science", "culture", "faith")
 # What the production policy's `food` profile stands for in these items: citizens' room, not food.
@@ -95,6 +96,11 @@ class BuildValueSettings:
     builder_charges: int = 3
     improvement_yield: float = 1.0
     builder_setup_turns: int = 5
+    # Before the first Builder exists the game gives no job list, so the jobs are estimated from
+    # the farm and mine tiles within this many rings of the city (the first work radius). STD_T1_04:
+    # the owner's first Builder came on T6 and the bot's on T28 (pop 14 against 9 at T60) because
+    # the bot valued it at nothing while no resource was unimproved and the army floor won.
+    job_rings: int = 2
     # Traders: the yield of one running route (assumption: about +1 food and +1 production for a
     # short domestic route in the base game; international gold is not counted) and the turns
     # before it runs (assumption: build, walk, set up).
@@ -272,6 +278,9 @@ class DecisionInputs:
     has_walls: bool = False
     garrisoned: bool = True
     unimproved: int = 0  # Unimproved resources around the city (builder jobs seen).
+    # Farm and mine tiles near the city, estimated from read terrain. Set only while no Builder has
+    # ever existed and the game's job list is unknown; None otherwise (today's rule applies).
+    farm_mine_tiles: int | None = None
     num_cities: int = 1
     builders: int = 0
     settlers: int = 0
@@ -502,6 +511,43 @@ def _settler_value(
     return _result(benefit, option, reason, s, w)
 
 
+def estimate_builder_jobs(
+    city_xy: tuple[int, int],
+    terrain: Any,
+    map_width: int | None = STANDARD_MAP_WIDTH,
+    rings: int = 2,
+) -> int:
+    """Farm and mine tiles within `rings` of a city (not its centre), from the terrain read so far.
+
+    Before any Builder exists no tile is improved, so each such tile is a real job. A tile never
+    read counts for nothing. `terrain` is a `TerrainStore` (anything with `get(x, y)`).
+    """
+    seen = {city_xy}
+    edge = [city_xy]
+    count = 0
+    for _ in range(rings):
+        step = []
+        for x, y in edge:
+            for tile in neighbours(x, y, map_width):
+                if tile in seen:
+                    continue
+                seen.add(tile)
+                step.append(tile)
+                ground = terrain.get(*tile)
+                if ground is None or ground.water or ground.mountain:
+                    continue
+                if ground.hills:
+                    count += 1  # Hills that are not mountains: a Mine.
+                elif ground.feature not in SLOW_FEATURES and (
+                    # Flat grassland or plains, or a floodplain (desert river): a Farm.
+                    ground.terrain.startswith(("TERRAIN_GRASS", "TERRAIN_PLAINS"))
+                    or (ground.feature or "").startswith("FEATURE_FLOODPLAINS")
+                ):
+                    count += 1
+        edge = step
+    return count
+
+
 def _builder_value(
     option: OptionInput, inputs: DecisionInputs, s: BuildValueSettings, w: ProductionWeights
 ) -> BuildValue:
@@ -511,8 +557,12 @@ def _builder_value(
         return _result(0.0, option, "one builder for each city already exists", s, w)
     if inputs.spare_jobs is not None:
         jobs, seen = inputs.spare_jobs, f"{inputs.spare_jobs} unclaimed jobs"
-    elif inputs.unimproved > 0:
+    elif inputs.unimproved > 0 or inputs.farm_mine_tiles:
+        tiles = inputs.farm_mine_tiles or 0
         jobs, seen = inputs.unimproved, f"{inputs.unimproved} unimproved resources (lower bound)"
+        if tiles > jobs:
+            jobs = tiles
+            seen = f"{tiles} farm/mine tiles near the city (no builder yet)"
     else:
         return _unvalued("builder: the number of jobs is unknown and no resource is unimproved")
     charges = min(s.builder_charges, jobs)
@@ -945,6 +995,11 @@ def decision_inputs(
     reading = ctx.readings.get(city.city_id)
     cover = ctx.cover.get(city.city_id)
     turns_left = getattr(reading, "turns", None)
+    farm_mine = None
+    if ctx.spare_jobs is None and not ctx.builder_built and ctx.terrain is not None:
+        farm_mine = estimate_builder_jobs(
+            (city.x, city.y), ctx.terrain, ctx.map_width, BuildValueSettings().job_rings
+        )
     return DecisionInputs(
         turn=ctx.turn,
         last_turn=last_turn,
@@ -958,6 +1013,7 @@ def decision_inputs(
         has_walls=city.has_walls,
         garrisoned=city.garrison_unit is not None,
         unimproved=len(city.unimproved_resources),
+        farm_mine_tiles=farm_mine,
         num_cities=ctx.num_cities,
         builders=ctx.builders,
         settlers=ctx.settlers,

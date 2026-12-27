@@ -289,3 +289,12 @@ def test_the_military_weight_scales_the_unit_and_zero_turns_it_off():
     gain = value_option(SLINGER, t6(**PRESSED), weights=ProductionWeights(military=0.5)).benefit
     full = value_option(SLINGER, t6(**PRESSED), weights=ProductionWeights()).benefit
     assert gain == pytest.approx(full * 0.5)
+
+
+def test_a_builder_valued_from_farm_and_mine_tiles_can_win_the_opening():
+    # STD_T1_04: no Builder yet, no resource unimproved, so it was never valued (issue 490).
+    quiet = t6(spare_jobs=None, settler_survival=1.0)
+    builder = OptionInput("UNIT_BUILDER", "UNIT", 50, 7, 10.0)
+    assert opening_choice([SLINGER, SETTLER, builder], quiet).values.get("builder") is None
+    got = opening_choice([SLINGER, SETTLER, builder], replace(quiet, farm_mine_tiles=6))
+    assert got.winner == "builder" and "builder" in got.values

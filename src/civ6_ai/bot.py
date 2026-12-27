@@ -377,6 +377,7 @@ def build_orchestrator(
     settling = SettlingPolicy(expansion=expansion, defence=defence)
     threat_map_handler = ThreatMapHandler(dump=threat_map_dump)
     settling.terrain = threat_map_handler.terrain  # What a step costs (issue 238).
+    production.terrain = threat_map_handler.terrain  # Farm and mine tiles for the opening (490).
     military.terrain = threat_map_handler.terrain  # Fallback and approach tiles (issue 370).
     if use_threat_map:
         military.threat_map = threat_map_handler.map

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from dataclasses import replace
 
 import pytest
 from civ_mcp import lua as lq
@@ -12,6 +13,7 @@ from civ6_ai.policies.build_value import (
     DecisionInputs,
     OptionInput,
     discounted_turns,
+    estimate_builder_jobs,
     log_line,
     options_from_record,
     rerank,
@@ -25,6 +27,7 @@ from civ6_ai.policies.production import (
 )
 from civ6_ai.state import ProductionChoice
 from civ6_ai.state.reader import build_city
+from civ6_ai.terrain import Ground, neighbours
 from fixtures import civ_state as fx
 
 S = BuildValueSettings()
@@ -449,3 +452,73 @@ def test_a_defender_that_finishes_after_the_game_ends_adds_nothing():
     v = value_option(sword, inputs(turn=328, last_turn=330, reading={**READING, "turns": 9.0}), S)
     assert v.benefit == 0
     assert value_option(sword, inputs(reading=READING), S).benefit > 0
+
+
+# ----- issue 490: the first Builder is valued from farm and mine tiles near the city -----
+
+
+class FakeTerrain:
+    def __init__(self, ground, default=None):
+        self.ground, self.default = ground, default
+
+    def get(self, x, y):
+        return self.ground.get((x, y), self.default)
+
+
+FLAT = Ground("TERRAIN_GRASS", None, False, False, False)
+HILL = Ground("TERRAIN_PLAINS_HILLS", None, True, False, False)
+WOODS = Ground("TERRAIN_GRASS", "FEATURE_FOREST", False, False, False)
+FLOOD = Ground("TERRAIN_DESERT", "FEATURE_FLOODPLAINS", False, True, False)
+DESERT = Ground("TERRAIN_DESERT", None, False, False, False)
+SEA = Ground("TERRAIN_COAST", None, False, False, True)
+PEAK = Ground("TERRAIN_GRASS_MOUNTAIN", None, False, False, False)
+CITY_XY = (10, 10)
+
+
+def test_the_job_estimate_counts_farm_and_mine_tiles_within_two_rings():
+    ring1 = neighbours(*CITY_XY, 66)
+    ring2 = {t for n in ring1 for t in neighbours(*n, 66)} - {CITY_XY, *ring1}
+    land = {ring1[0]: FLAT, ring1[1]: HILL, ring1[2]: FLOOD, ring1[3]: WOODS, ring1[4]: DESERT}
+    land[ring1[5]] = SEA
+    far = sorted(ring2)[0]
+    land[far] = FLAT
+    land[CITY_XY] = FLAT  # The centre never counts.
+    # Flat, hills, floodplains and the far flat tile count. Forest, desert and sea do not.
+    assert estimate_builder_jobs(CITY_XY, FakeTerrain(land), 66) == 4
+    assert estimate_builder_jobs(CITY_XY, FakeTerrain(land), 66, rings=1) == 3
+    # A third ring is never read: unread tiles count for nothing.
+    assert estimate_builder_jobs(CITY_XY, FakeTerrain({}), 66) == 0
+    assert estimate_builder_jobs(CITY_XY, FakeTerrain({}, PEAK), 66) == 0
+    assert estimate_builder_jobs(CITY_XY, FakeTerrain({}, FLAT), 66) == 18
+
+
+def test_the_first_builder_is_valued_from_nearby_farm_and_mine_tiles():
+    builder = opt("UNIT_BUILDER", "UNIT")
+    # Today's rule: nothing known, nothing valued.
+    assert value_option(builder, inputs(), S).value is None
+    got = value_option(builder, inputs(farm_mine_tiles=5), S)
+    assert got.value is not None and got.benefit > 0
+    assert "3 improvements from 5 farm/mine tiles near the city (no builder yet)" in got.reason
+    # Resources count too: the larger count is used and named.
+    more = value_option(builder, inputs(farm_mine_tiles=1, unimproved=2), S)
+    assert "2 unimproved resources" in more.reason
+    # A city ringed by water and mountains has no job: still unvalued.
+    assert value_option(builder, inputs(farm_mine_tiles=0), S).value is None
+
+
+def test_decision_inputs_estimate_only_before_any_builder_has_existed():
+    from civ6_ai.policies.build_value import decision_inputs
+
+    c = city()
+    land = {n: FLAT for n in neighbours(c.x, c.y, 66)}
+    ctx = ProductionContext(turn=5, num_cities=1, map_width=66, terrain=FakeTerrain(land))
+    w = ProductionWeights()
+    assert decision_inputs(c, ctx, w, None).farm_mine_tiles == 6
+    # Once a Builder has existed the old rule applies, so the builder goes unvalued again.
+    after = decision_inputs(c, replace(ctx, builder_built=True), w, None)
+    assert after.farm_mine_tiles is None
+    assert value_option(opt("UNIT_BUILDER", "UNIT"), after, S).value is None
+    # With the game's job list known, that list is used.
+    assert decision_inputs(c, replace(ctx, spare_jobs=2), w, None).farm_mine_tiles is None
+    # No terrain wired (a test, a fresh process): no estimate.
+    assert decision_inputs(c, replace(ctx, terrain=None), w, None).farm_mine_tiles is None

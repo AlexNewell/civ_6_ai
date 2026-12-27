@@ -79,7 +79,11 @@ STARVING_FOCUS_RECOVERED = 2.0  # Food per turn at which a food-focused city goe
 _TURN_SCALE = 20.0  # A build this many turns away scores half as much as an instant one.
 _URGENT_SCALE = 10.0
 _FINISHING_TURNS = 2  # A build this close to done is let finish.
-_FIRST_SETTLER_TURNS = 45  # No builders before the first settler until this turn.
+# Issue 487: the hold on builders before the first settler is off by default. It came from one
+# Run 15 game; on STD_T1_04 it kept the first builder to T28 (the owner's came on T6) and the
+# bot had 9 population to the owner's 14 at T60. The opening's valued choice (#459) weighs
+# builder against settler now. A playbook can set a number of turns to bring the hold back.
+_FIRST_SETTLER_TURNS = 0
 _CAMP_UNIT_SCORE = 17.0  # A unit for a camp force, while one is short (issue 268).
 _CAMP_ODDS_CAP = 3.0  # Odds above this against a camp's defender are no better a pick.
 _CAMP_COST_BASE = 60.0  # An Archer's cost: the unit the matchup per cost is scaled by.
@@ -183,7 +187,8 @@ class ProductionWeights:
     # scores in a threatened city (the opening is then valued only where nothing threatens), for
     # A/B.
     threat_choice: bool = True
-    # Turns a one-city empire holds back builders to put the first settler first. 0 turns it off.
+    # Turns a one-city empire holds back builders to put the first settler first. 0 (default,
+    # issue 487) turns it off; Run 15 used 45.
     builder_hold_turns: int = _FIRST_SETTLER_TURNS
     # Issue 299: score of a Monument in a city with no culture building and no threat, in place of
     # its yield value. The bot's first Monument came on turn 74 to 80 (3 civics at turn 50 against

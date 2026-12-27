@@ -1058,15 +1058,16 @@ def test_the_builder_hold_before_the_first_settler_is_a_default_that_can_be_lift
     def builder_score(ctx, **weights):
         return score(builder, city(), ctx, ProductionWeights(**weights))
 
-    assert builder_score(early) == 0.0
-    # Off in a document: a tall start, or a builder worth more than a late second city.
-    assert builder_score(early, builder_hold_turns=0) > 0.0
+    # Issue 487: off by default; the opening's valued choice weighs builder against settler.
+    assert builder_score(early) > 0.0
+    # A document can bring it back (Run 15's 45 turns).
+    assert builder_score(early, builder_hold_turns=45) == 0.0
     # Nowhere to settle, expansion off, or one city the goal: nothing to put first.
-    assert builder_score(replace(early, sites_ok=False)) > 0.0
-    assert builder_score(early, expansion=0.0) > 0.0
-    assert builder_score(early, target_cities=1) > 0.0
+    assert builder_score(replace(early, sites_ok=False), builder_hold_turns=45) > 0.0
+    assert builder_score(early, expansion=0.0, builder_hold_turns=45) > 0.0
+    assert builder_score(early, target_cities=1, builder_hold_turns=45) > 0.0
     # And it ends on its own.
-    assert builder_score(replace(early, turn=46)) > 0.0
+    assert builder_score(replace(early, turn=46), builder_hold_turns=45) > 0.0
 
 
 def test_builders_are_capped_by_the_jobs_nobody_holds():

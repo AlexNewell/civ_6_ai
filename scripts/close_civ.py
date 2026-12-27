@@ -7,8 +7,9 @@ The pair of `scripts/launch_civ.py`. The game is asked to close the way a window
 after `--timeout` seconds it is ended (`taskkill /F`) unless `--no-force` is given. An unsaved game
 is lost either way: save first if it matters.
 
-It refuses while a bot run or the observer is connected (`run_game.py` or `observe_game.py`
-running), since closing under them ends the run mid-turn. `--even-if-busy` closes anyway.
+It refuses while a script that talks to the game is running (`CLIENTS`: a bot run, a live queue,
+the observer or a read-only tool), since closing under it ends it mid-turn. `--even-if-busy`
+closes anyway.
 """
 
 import argparse
@@ -19,7 +20,19 @@ import sys
 import time
 
 EXES = ("CivilizationVI.exe", "CivilizationVI_DX12.exe")
-CLIENTS = ("run_game", "observe_game")
+# Scripts that talk to the game. `run_queue.py --live` plays inside its own process (Codex on
+# PR 486), and the read-only tools hold the tuner while they read.
+CLIENTS = (
+    "run_game",
+    "observe_game",
+    "run_queue",
+    "verify_game",
+    "check_saves",
+    "site_report",
+    "tile_report",
+    "probe_",
+    "spike_",
+)
 
 
 def busy(processes: list[dict]) -> list[str]:

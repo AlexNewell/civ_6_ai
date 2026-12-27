@@ -19,3 +19,9 @@ def test_a_bot_run_or_the_observer_counts_as_a_connected_client():
 
 def test_nothing_connected_is_not_busy():
     assert close_civ.busy([{"Name": "python.exe", "CommandLine": "python -m pytest"}]) == []
+
+
+def test_a_live_queue_run_counts_as_a_connected_client():
+    # Codex on PR 486: run_queue.py --live plays the game in its own process.
+    procs = [{"Name": "python.exe", "CommandLine": "python scripts/run_queue.py --live"}]
+    assert len(close_civ.busy(procs)) == 1

@@ -71,7 +71,7 @@ uv run python scripts/run_game.py --load STD_T1_01 --turns 60
 uv run python scripts/close_civ.py             # --no-force to only ask; --timeout N
 ```
 
-[`scripts/close_civ.py`](scripts/close_civ.py) asks the game to close, as closing its window would. Civ often answers with its own exit prompt and stays open, so after 20 seconds the script ends the process. It refuses while `run_game.py` or `observe_game.py` is connected; `--even-if-busy` overrides that. Save first: an unsaved game is lost.
+[`scripts/close_civ.py`](scripts/close_civ.py) asks the game to close, as closing its window would. Civ often answers with its own exit prompt and stays open, so after 20 seconds the script ends the process. It refuses while a script that talks to the game is running (a bot run, a live queue, the observer or a read-only tool); `--even-if-busy` overrides that. Save first: an unsaved game is lost.
 
 If this folder is synced by a cloud drive, set `UV_PROJECT_ENVIRONMENT` to a path outside it so the virtual environment doesn't sync.
 

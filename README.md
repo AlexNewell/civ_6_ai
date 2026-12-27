@@ -58,6 +58,15 @@ uv run python scripts/seed_github.py --dry-run
 
 Run `uv sync` after pulling: a `.venv` out of sync with `pyproject.toml` (say, no Pillow) quietly breaks features such as screenshots. `scripts/run_game.py` runs a preflight at startup that reports this.
 
+### Starting the game
+
+```bash
+uv run python scripts/launch_civ.py            # DirectX 11 build; --dx12 for the other
+uv run python scripts/run_game.py --load STD_T1_01 --turns 60
+```
+
+[`scripts/launch_civ.py`](scripts/launch_civ.py) finds the game through Steam's own registry entry and its library list, so no local path is written anywhere. It doesn't start a second copy if the game is already running. It then waits until the FireTuner port (4318) accepts a connection. Steam must be running, and the game needs `EnableTuner 1` in its `AppOptions.txt`. To skip the search, set `CIV6_GAME_DIR` to the install folder or pass `--game-dir`.
+
 If this folder is synced by a cloud drive, set `UV_PROJECT_ENVIRONMENT` to a path outside it so the virtual environment doesn't sync.
 
 Put API keys in an untracked `.env`, using [`.env.example`](.env.example) as the template. Personal strings to block from commits go in `.local/public-ready-patterns.txt`, one regular expression per line.

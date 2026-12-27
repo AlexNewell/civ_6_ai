@@ -42,3 +42,9 @@ def test_find_game_searches_the_listed_libraries(tmp_path):
 def test_find_game_is_none_without_steam_or_the_game(tmp_path):
     assert launch_civ.find_game(None) is None
     assert launch_civ.find_game(tmp_path) is None
+
+
+def test_the_menu_is_not_ready_while_the_tuner_port_is_closed(monkeypatch):
+    # Live: the port opens before the menu; a closed port is never ready, and nothing connects.
+    monkeypatch.setattr(launch_civ, "tuner_open", lambda timeout=1.0: False)
+    assert launch_civ.menu_ready() is False

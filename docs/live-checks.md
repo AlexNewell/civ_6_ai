@@ -1076,3 +1076,35 @@ All runs are 60 turns against main `d590d96`, which has the same `src` as `b3750
   - STD_T1_02 third Settler, T36: unescorted, nothing in sight T30-35. Main built its third Settler only on T51. The camp to the south was found on T52. Added to #288.
 
 Runs are in `runs/archive/pr480-v1`, `pr482-v1` and `combo-480-482`.
+
+## Loop 18: escape rule closed, new main baselines (2026-12-24 to 12-27)
+
+**Main d4a2327 baselines** (PRs 480 and 482 in), 60 turns. Runs are in `runs/archive/main-d4a2327`.
+
+| save | score | cities | units lost | civilians |
+|---|---|---|---|---|
+| STD_T1_01 | 130 | 4 | 1 | Builder lost |
+| STD_T1_02 | 95 | 3 | 2 | Settler captured |
+| STD_T1_03 | 65 | 3 (T32/T50) | 3 | - |
+| STD_T1_04 | 106 | 3 | 4 | - |
+
+- STD_T1_04 is 106 here and 116 in loop 17's combo run, which had PR 482 at 0454cc2. The final head 7ac0d7b, which judges the escort chosen for the step, changed the game there.
+- The first STD_T1_01 attempt stopped at T13 when the game closed with the session (`turn reads None`). A fresh run from the start save passed T13 and finished.
+
+**PR 477 (#476), closed after 3 versions: units under attack step to a safer tile.**
+- v3 merged main, planned escapes with the moves left (PR 480), and ended a unit's turn after a refused idle escape (#429). After Codex reviews, it also left out tiles any visible foreign unit holds, and a refused heal escape now gets a fresh heal order.
+
+| T60 vs main d4a2327 | score | units lost |
+|---|---|---|
+| STD_T1_01 | 130 -> 107 | 1 -> 4 |
+| STD_T1_02 | 95 -> 104 | 2 -> 1 |
+| STD_T1_03 | 65 -> 53, 2 cities, no camp | 3 -> 2 |
+| STD_T1_04 | 106 -> 107 | 4 -> 3 |
+
+- Units lost: 10 -> 10. Score mean over 3 saves: -11.8%.
+- Across versions, losses went 7 -> 5, then 9 -> 6, then 10 -> 10, while score fell every time (-7.9%, -5.4%, -11.8%).
+- What's missing: an escape leaves the unit's role (city cover, a camp approach, a Settler's route) and only weighs its own tile. A future attempt belongs in the role plan. #476 stays open.
+
+**PR 468 (#466) closed** (see loop 16). **#288 deferred:** the STD_T1_02 capture had no legal warning, and the remaining lever is scouting the fog before a Settler commits.
+
+Runs are in `runs/archive/pr477-v3` and `main-d4a2327`.

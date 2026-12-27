@@ -1108,3 +1108,45 @@ Runs are in `runs/archive/pr480-v1`, `pr482-v1` and `combo-480-482`.
 **PR 468 (#466) closed** (see loop 16). **#288 deferred:** the STD_T1_02 capture had no legal warning, and the remaining lever is scouting the fog before a Settler commits.
 
 Runs are in `runs/archive/pr477-v3` and `main-d4a2327`.
+
+## Loop 19: the owner's STD_T1_04 gap, first-Builder tests, game start (2026-12-27)
+
+All runs are 60 turns against main `d4a2327` (`runs/archive/main-d4a2327`).
+
+**The owner's game against the bot on STD_T1_04 (Rome), T60:** score 174 vs 106, with 3 cities each.
+
+| | owner | bot |
+|---|---|---|
+| Population | 14 | 9 |
+| Food | 45 | 26 |
+| Districts | 5 | 1 |
+| Era score | 45 | 21 |
+
+- The bot leads on cities until T49 and on techs until about T55.
+- The owner's biggest score jumps came from founding a religion (+19 on T45), the second city with a Campus, and a government. Era score itself isn't a score term (#311); it tracks those moments.
+- First Builder: the owner's on T6, the bot's on T28.
+
+**PR 488 (#487), closed: turn off the T45 Builder hold in a one-city empire.**
+- STD_T1_04 and STD_T1_01 were identical to main.
+- STD_T1_03: population 10 → 8 at T60.
+- The hold wasn't the cause: the Builder was never valued in the opening (#490).
+
+**PR 491 (#490), closed after 2 versions: value the first Builder from nearby farm and mine tiles.**
+
+| T60 | main | v1 | v2 |
+|---|---|---|---|
+| STD_T1_04 | 106, pop 9, Builder T28 | 116, pop 9, Builder T28 | 108, pop 9, Builder T10, 3rd city T48 (main T39) |
+| STD_T1_01 | 130, pop 13, Builder T44 | identical | 110, pop 9, Builder T12, 3rd city T49 (main T36) |
+| STD_T1_03 | 65, pop 10, Builder T50 | 71, pop 8, Builder T19 | 72, pop 9, Builder T19 |
+
+- v1 valued the Builder (3.4), but the Settler's higher policy score stood in for it, and a Trader outside the comparison was built instead.
+- v2 picked the civilian candidate by value. The Builder came much earlier, but the Settlers came later and population didn't rise.
+- The focus metric (population) missed both times.
+- For this bot, an early Builder costs more in later cities than it adds in improved tiles. Bot Rome stayed at population 2-3 from T10 to T50 after three Settlers. That's the next thing to measure.
+
+**Game start.**
+- Starting `CivilizationVI.exe` directly stuck twice on the startup spinner (every log empty, Not Responding). The tuner port was already open, so every load failed with "the save list did not answer".
+- Through Steam the menu was ready in about 100 seconds.
+- `scripts/launch_civ.py` (PRs 485, 489) now starts the game through Steam and waits for the main menu. `scripts/close_civ.py` (PR 486) closes it, but not while any script is connected.
+
+Runs are in `runs/archive/pr488-v1`, `pr491-v1` and `pr491-v2`.

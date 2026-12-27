@@ -61,11 +61,11 @@ Run `uv sync` after pulling: a `.venv` out of sync with `pyproject.toml` (say, n
 ### Starting the game
 
 ```bash
-uv run python scripts/launch_civ.py            # DirectX 11 build; --dx12 for the other
+uv run python scripts/launch_civ.py            # through Steam; --direct [--dx12] for the exe
 uv run python scripts/run_game.py --load STD_T1_01 --turns 60
 ```
 
-[`scripts/launch_civ.py`](scripts/launch_civ.py) finds the game through Steam's own registry entry and its library list, so no local path is written anywhere. It doesn't start a second copy if the game is already running. It then waits until the FireTuner port (4318) accepts a connection. Steam must be running, and the game needs `EnableTuner 1` in its `AppOptions.txt`. To skip the search, set `CIV6_GAME_DIR` to the install folder or pass `--game-dir`.
+[`scripts/launch_civ.py`](scripts/launch_civ.py) starts the game through Steam, as the Play button does, and waits until the main menu is ready for a run: the tuner answers and the menu can load a save. The tuner port opens early in startup, before that point. Starting the executable directly (`--direct`) has stuck on the startup spinner, so it's only a fallback; its install folder is found from Steam's registry entry and library list, so no local path is written anywhere. The script doesn't start a second copy if the game is already running, and doesn't touch the tuner while a bot run is connected. Steam must be running, and the game needs `EnableTuner 1` in its `AppOptions.txt`. To skip the folder search, set `CIV6_GAME_DIR` or pass `--game-dir`. If the game shows Not Responding on the loading screen, close it with `close_civ.py` and launch again.
 
 ```bash
 uv run python scripts/close_civ.py             # --no-force to only ask; --timeout N

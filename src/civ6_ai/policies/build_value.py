@@ -806,6 +806,7 @@ class OpeningChoice:
     values: dict[str, float]
     winner: str | None
     military: str | None = None  # The best-valued military item, when one is a candidate.
+    civil: str | None = None  # The civilian candidate's item (issue 490), when one was valued.
     options: dict[str, float] = field(default_factory=dict)
     terms: dict[str, float] = field(default_factory=dict)
     threatened: bool = False
@@ -860,7 +861,10 @@ def opening_choice(
             v = value_option(o, inputs, s, w).value
             if v is not None:
                 every[o.item] = v
-            if v is not None and (civil is None or (o.score, v) > civil[:2]):
+            # Issue 490 v2: the better-valued of Builder and Settler is the civilian candidate
+            # (the policy's score breaks ties). v1 took the higher policy score, so the Settler
+            # (10.8) stood in for a Builder valued above it (3.4 vs -1.5, STD_T1_04 T10).
+            if v is not None and (civil is None or (v, o.score) > (civil[1], civil[0])):
                 civil = (o.score, v, "settler" if kind == "UNIT_SETTLER" else "builder", o.item)
         elif defence_strength(o.item) > 0 and o.item in COMBAT_UNITS and w.military > 0:
             v = value_option(o, inputs, s, w).value
@@ -879,7 +883,12 @@ def opening_choice(
         best = next(o for o in options if o.item == name)
         terms = military_terms(best, inputs, s, w)
     threatened = inputs.under_threat or inputs.pressed
-    extra = {"options": every, "terms": terms, "threatened": threatened}
+    extra = {
+        "options": every,
+        "terms": terms,
+        "threatened": threatened,
+        "civil": civil[3] if civil is not None else None,
+    }
     if civil is None:
         return OpeningChoice(values, None, name, **extra)
     if military is not None and military[0] > civil[1]:

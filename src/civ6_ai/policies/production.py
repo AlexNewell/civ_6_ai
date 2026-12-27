@@ -1474,8 +1474,24 @@ def apply_opening(
     unavailable: frozenset[str] = frozenset(),
 ) -> None:
     """Put the winning kind first, in place in `scores`: the best military unit just above the
-    best Builder or Settler when military wins; every military unit just below it when not."""
+    best Builder or Settler when military wins; every military unit just below it when not.
+
+    Issue 490 v2: when a civilian wins, the winning item also goes above the other civilians
+    (STD_T1_04 T19: the Builder won the opening, and a Trader outside the comparison was built).
+    """
     keep = [o for o in keep if o.item not in unavailable]
+    pick = getattr(chosen, "civil", None)
+    if chosen.winner in ("builder", "settler") and pick is not None:
+        # Only the other civilians (a scout first, say, keeps its own rule).
+        rivals = ("UNIT_SETTLER", "UNIT_BUILDER", "UNIT_TRADER")
+        others = [
+            scores[id(o)]
+            for o in keep
+            if o.category == "UNIT" and o.item != pick and canonical(o.item) in rivals
+        ]
+        for o in keep:
+            if o.item == pick:
+                scores[id(o)] = max(scores[id(o)], max(others, default=0.0) + 0.01)
     civil = [
         scores[id(o)]
         for o in keep

@@ -298,3 +298,33 @@ def test_a_builder_valued_from_farm_and_mine_tiles_can_win_the_opening():
     assert opening_choice([SLINGER, SETTLER, builder], quiet).values.get("builder") is None
     got = opening_choice([SLINGER, SETTLER, builder], replace(quiet, farm_mine_tiles=6))
     assert got.winner == "builder" and "builder" in got.values
+
+
+def test_the_civilian_candidate_is_the_better_valued_of_builder_and_settler():
+    # Issue 490 v2 (STD_T1_04 T10): the Settler had the higher policy score (10.8) but the
+    # Builder the higher value (3.4 vs -1.5); the Builder must stand for the civilian side.
+    inputs = t6(spare_jobs=3)
+    settler_first = replace(SETTLER, score=10.8)
+    chosen = opening_choice([settler_first, BUILDER, SLINGER], inputs, S)
+    builder_v = value_option(BUILDER, inputs, S).value
+    settler_v = value_option(settler_first, inputs, S).value
+    assert builder_v is not None and settler_v is not None and builder_v > settler_v
+    assert chosen.civil == "UNIT_BUILDER"
+
+
+def test_a_winning_builder_is_ranked_above_a_trader_and_the_settler():
+    # Issue 490 v2 (STD_T1_04 T19): the Builder won the opening but the Trader was built.
+    from civ6_ai.policies.build_value import OpeningChoice
+    from civ6_ai.policies.production import apply_opening
+
+    keep = [
+        ProductionChoice("UNIT", "UNIT_TRADER", 40, 6),
+        ProductionChoice("UNIT", "UNIT_BUILDER", 50, 7),
+        ProductionChoice("UNIT", "UNIT_SETTLER", 80, 11),
+        ProductionChoice("UNIT", "UNIT_SCOUT", 30, 4),
+    ]
+    scores = {id(keep[0]): 7.0, id(keep[1]): 6.7, id(keep[2]): 10.0, id(keep[3]): 12.0}
+    apply_opening(keep, scores, OpeningChoice({}, "builder", None, civil="UNIT_BUILDER"))
+    assert scores[id(keep[1])] > scores[id(keep[0])]
+    assert scores[id(keep[1])] > scores[id(keep[2])]
+    assert scores[id(keep[3])] == 12.0  # A scout keeps its own rule.

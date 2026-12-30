@@ -137,6 +137,15 @@ class SettlingSettings:
     defense_weight: float = 1.0
     fresh_water_bonus: float = 5.0
     coast_bonus: float = 3.0
+    # Housing a site starts with, per point above a dry site (fresh water 5, coast 3, none 2, so
+    # fresh +3 and coast +1; `WATER_HOUSING`). Until a Granary or an Aqueduct a city cannot grow
+    # past it. On main d4a2327 (4 saves, T60), 7 of 9 new cities were founded at housing 2 or 3 and
+    # sat within one of the cap for most of their turns, ending at pop 1-3; the one fresh-water
+    # city reached pop 4, and the owner's three STD_T1_04 cities all started at housing 5. A
+    # fresh-water site one or two tiles away lost by 10-25 points, as the 5-point bonus above
+    # stands for 3 housing. 10 a point: about 0.7 pop more by T60 per point for a city ~30 turns
+    # old, and a citizen is worth some 15-20 points on this scale (a q-180 site grows to ~8 pop).
+    housing_weight: float = 10.0
     # Issue 324: site-quality factors the owner named. Measured and logged only: every weight is 0
     # so the chosen site never changes until a later issue uses them. Each acts on its raw value
     # (see `score_site_breakdown`); the negative factors are subtracted.
@@ -461,6 +470,26 @@ def safe_loyalty_rate(
     return loyalty_rate(x, y, grown_own, grown_rivals, s) - s.loyalty_new_city_drag
 
 
+# Housing a city centre gets from its water, above a dry site's 2: fresh water 5, coast 3.
+WATER_HOUSING = {"fresh": 3, "coast": 1}
+DRY_HOUSING = 2.0
+PALACE_HOUSING = 1.0
+
+
+def water_housing_scale(housing: float, is_capital: bool, water: str) -> float | None:
+    """The share of `WATER_HOUSING` a city founded on `water` really got, read on its first turn.
+
+    Some civs get no housing from water (the Maya: farms give it instead), so a dry site is as
+    good to them; on STD_T1_01 valuing water moved three cities for nothing (#493). None for a dry
+    site, which says nothing about water.
+    """
+    expected = WATER_HOUSING.get(water, 0)
+    if expected <= 0:
+        return None
+    gained = housing - DRY_HOUSING - (PALACE_HOUSING if is_capital else 0.0)
+    return min(1.0, max(0.0, gained / expected))
+
+
 def score_site(site: SettleSite, settings: SettlingSettings) -> float:
     """Value a site from the visible fields only. The upstream score is never read."""
     score = (
@@ -474,6 +503,7 @@ def score_site(site: SettleSite, settings: SettlingSettings) -> float:
         score += settings.fresh_water_bonus
     elif site.water == "coast":
         score += settings.coast_bonus
+    score += WATER_HOUSING.get(site.water, 0) * settings.housing_weight
     return score
 
 
@@ -512,6 +542,7 @@ def score_site_breakdown(
     s = settings
     water_raw = {"fresh": 2.0, "coast": 1.0}.get(site.water, 0.0)
     water_bonus = {"fresh": s.fresh_water_bonus, "coast": s.coast_bonus}.get(site.water, 0.0)
+    housing_raw = float(WATER_HOUSING.get(site.water, 0))
     cities = list(own_cities)
     capital_gap = 0.0
     if capital is not None:
@@ -525,6 +556,7 @@ def score_site_breakdown(
         "strategics": (site.strategics, site.strategics * s.strategic_weight),
         "defense": (site.defense, site.defense * s.defense_weight),
         "water": (water_raw, water_bonus),
+        "housing": (housing_raw, housing_raw * s.housing_weight),
         "inner_ring": (site.inner_yield or 0, (site.inner_yield or 0) * s.inner_ring_weight),
         "outer_ring": (site.outer_yield or 0, (site.outer_yield or 0) * s.outer_ring_weight),
         "water_grade": (water_raw, water_raw * s.water_grade_weight),
@@ -1289,6 +1321,34 @@ class SettlingPolicy:
     # Where the unrevealed far side of each needs-a-look site lies, best site first: scouts head
     # for these ahead of the plain frontier.
     _look_points: list[tuple[int, int]] = field(default_factory=list, init=False, repr=False)
+    # The water of every site the scan has shown, so a city founded on one can be checked against
+    # the housing it got (`water_housing_scale`). The scale is learned once, from the first city
+    # founded on water, and scales `housing_weight` from then on.
+    _site_water: dict[tuple[int, int], str] = field(default_factory=dict, init=False, repr=False)
+    _housing_scale: float | None = field(default=None, init=False, repr=False)
+
+    def _learn_water_housing(self, cities: list[City]) -> None:
+        if self._housing_scale is not None:
+            return
+        for city in sorted(cities, key=lambda c: c.city_id):
+            water = self._site_water.get((city.x, city.y))
+            if water is None:
+                continue
+            scale = water_housing_scale(city.housing, city.is_capital, water)
+            if scale is None:
+                continue
+            self._housing_scale = scale
+            weight = self.settings.housing_weight * scale
+            log.info(
+                "water_housing city=%s water=%s housing=%.0f scale=%.2f housing_weight=%.1f",
+                city.name,
+                water,
+                city.housing,
+                scale,
+                weight,
+            )
+            self.settings = replace(self.settings, housing_weight=weight)
+            return
 
     async def run(self, game: SettlingGame) -> None:
         units = await read_units(game)
@@ -1307,6 +1367,7 @@ class SettlingPolicy:
         # Sightings are recorded every turn, so a rival city seen while no settler could move is
         # still remembered when one can.
         cities = await read_cities(game)
+        self._learn_water_housing(cities)
         below_target = bool(cities) and len(cities) < self.expansion.target_cities
         # The revealed-city read is one Lua call, made only when a settler or the survey needs it.
         rival_cities = await self._remember_rivals(
@@ -1327,6 +1388,8 @@ class SettlingPolicy:
         try:
             threats = await read_threats(game)
             exploration = await read_exploration(game)
+            for site in exploration.settle_sites:
+                self._site_water[(site.x, site.y)] = site.water
         except Exception:
             if settlers or scouts:
                 raise

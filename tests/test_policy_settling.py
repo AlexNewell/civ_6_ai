@@ -23,6 +23,7 @@ from civ6_ai.policies.settling import (
     safe_loyalty_rate,
     score_site,
     walkable_explore_targets,
+    water_housing_scale,
 )
 from civ6_ai.state.models import Exploration, SettleSite
 from civ6_ai.state.reader import FogCount, build_exploration, build_unit, hex_distance
@@ -3566,3 +3567,41 @@ def test_the_unjoined_step_cost_is_weighed_against_progress():
     part = SettlingSettings(unjoined_unseen_exposure=0.5)
     assert unjoined_step_is_worse(0, True, 1, part)  # Unless set to count a part of one.
     assert not unjoined_step_is_worse(1, False, 4, s)  # A long step beats one hostile.
+
+
+@pytest.mark.parametrize(
+    ("housing", "capital", "water", "scale"),
+    [
+        (6.0, True, "fresh", 1.0),  # Khmer, Byzantium: 2 + palace + 3.
+        (4.0, True, "coast", 1.0),  # Rome: 2 + palace + 1.
+        (3.0, True, "fresh", 0.0),  # Maya: no housing from water.
+        (5.0, False, "fresh", 1.0),
+        (2.0, False, "coast", 0.0),
+        (9.0, False, "fresh", 1.0),  # Never above 1.
+    ],
+)
+def test_water_housing_scale_reads_what_the_water_gave(housing, capital, water, scale):
+    assert water_housing_scale(housing, capital, water) == scale
+
+
+def test_water_housing_scale_says_nothing_for_a_dry_site():
+    assert water_housing_scale(2.0, False, "none") is None
+
+
+def test_policy_drops_the_housing_weight_when_its_fresh_water_capital_got_none():
+    policy = SettlingPolicy()
+    weight = policy.settings.housing_weight
+    run(policy, make_game([settler(10, 10)], sites=[site(10, 10)]))  # Founds on fresh water.
+    capital = city_info(x=10, y=10, buildings=["PALACE"], housing=3.0)
+    run(policy, make_game([], cities=[capital], turn=2))
+    assert policy.settings.housing_weight == 0.0
+    assert weight > 0
+
+
+def test_policy_keeps_the_housing_weight_when_the_water_gave_its_housing():
+    policy = SettlingPolicy()
+    weight = policy.settings.housing_weight
+    run(policy, make_game([settler(10, 10)], sites=[site(10, 10)]))
+    capital = city_info(x=10, y=10, buildings=["PALACE"], housing=6.0)
+    run(policy, make_game([], cities=[capital], turn=2))
+    assert policy.settings.housing_weight == weight

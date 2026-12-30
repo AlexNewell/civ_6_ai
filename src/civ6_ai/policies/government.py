@@ -103,6 +103,18 @@ _FOCUS_FIELDS = frozenset(
     {"culture", "faith", "food", "gold", "pop", "production", "science", "threat"}
 )
 _CAPITAL_BONUS = 0.5  # Breaks ties toward the capital, which stays safest and best connected.
+# Loyalty per turn an established governor adds to its city (Copan, Run 9: -14.4 to -5.6), and the
+# turns within which a city that still falls with one is lost anyway. Shared with `loyalty.py`.
+GOVERNOR_RELIEF = 9.0
+HOPELESS_TURNS = 6
+
+
+def governor_saves(city: City, relief: float = GOVERNOR_RELIEF) -> bool:
+    """Whether the city is losing loyalty and a governor would stop it, or hold it 6+ turns."""
+    if city.loyalty_per_turn >= 0:
+        return False
+    rate = city.loyalty_per_turn + relief
+    return rate >= 0 or city.loyalty / -rate > HOPELESS_TURNS
 
 
 @dataclass(frozen=True)
@@ -118,6 +130,10 @@ class GovernmentWeights:
     governor_priorities: tuple[tuple[str, float], ...] = DEFAULT_GOVERNOR_PRIORITIES
     default_governor: float = 1.0
     governor_focus: tuple[tuple[str, str], ...] = DEFAULT_GOVERNOR_FOCUS
+    # Added to a city a governor would save from flipping (`governor_saves`), against focus values
+    # of a few points. Issue #495: on STD_T1_02 Liang went to the city with more production while
+    # the city losing loyalty, rated stable with a governor, flipped to the Free Cities.
+    governor_rescue_value: float = 50.0
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -255,6 +271,8 @@ def city_value(city: City, governor_type: str, weights: GovernmentWeights) -> fl
     """How much a governor of this type is worth in the city."""
     focus = dict(weights.governor_focus).get(_short(governor_type), "pop")
     value = len(city.threats) if focus == "threat" else float(getattr(city, focus))
+    if governor_saves(city):
+        value += weights.governor_rescue_value
     return value + (_CAPITAL_BONUS if city.is_capital else 0.0)
 
 

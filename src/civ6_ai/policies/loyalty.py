@@ -30,7 +30,7 @@ from typing import Any
 
 from civ6_ai.blockers import action_succeeded, move_succeeded
 from civ6_ai.monitors import CityLoyaltyResponse, CityLoyaltyWarning, Event, EventBus
-from civ6_ai.policies.government import card_fits
+from civ6_ai.policies.government import GOVERNOR_RELIEF, HOPELESS_TURNS, card_fits
 from civ6_ai.policies.settling import (
     SCOUT,
     find_escort,
@@ -46,10 +46,6 @@ MAX_SENDS = 2
 GARRISON_RADIUS = 8
 PREFERRED_GOVERNORS = ("GOVERNOR_THE_DEFENDER", "GOVERNOR_THE_AMBASSADOR")  # Victor, Amani.
 LOYALTY_CARD_WORDS = ("LOYAL", "AMENIT")
-GOVERNOR_RELIEF = (
-    9.0  # Loyalty per turn a governor in the city added (Copan, Run 9: -14.4 to -5.6).
-)
-HOPELESS_TURNS = 6  # A city that still flips within this many turns even with a governor is lost.
 
 
 def turns_left(city: City, relief: float = 0.0) -> float | None:

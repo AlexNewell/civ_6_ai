@@ -212,3 +212,19 @@ def test_site_report_passes_our_player_id_to_the_placements(monkeypatch):
     game = FakeGame(tiles={(20, 10): around}, cities=[city_info(x=14, y=10)], settle=[])
     asyncio.run(site_report.report_site(game, 20, 10, [(14, 10)], 74, own_owner=2))
     assert seen["owner"] == 2
+
+
+def test_housing_values_fresh_water_three_points_and_coast_one_above_dry():
+    s = SETTINGS
+    housing = {
+        w: score_site_breakdown(replace(PLAIN, water=w), s)["housing"]
+        for w in ("fresh", "coast", "none")
+    }
+    assert housing == {
+        "fresh": (3, 3 * s.housing_weight),
+        "coast": (1, s.housing_weight),
+        "none": (0, 0),
+    }
+    # A dry site must out-yield a fresh-water one by more than the housing to be chosen.
+    dry = replace(PLAIN, water="none", food=PLAIN.food + 5)
+    assert score_site(replace(PLAIN, water="fresh"), s) > score_site(dry, s)

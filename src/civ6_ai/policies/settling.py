@@ -137,6 +137,15 @@ class SettlingSettings:
     defense_weight: float = 1.0
     fresh_water_bonus: float = 5.0
     coast_bonus: float = 3.0
+    # Housing a site starts with, per point above a dry site (fresh water 5, coast 3, none 2, so
+    # fresh +3 and coast +1; `WATER_HOUSING`). Until a Granary or an Aqueduct a city cannot grow
+    # past it. On main d4a2327 (4 saves, T60), 7 of 9 new cities were founded at housing 2 or 3 and
+    # sat within one of the cap for most of their turns, ending at pop 1-3; the one fresh-water
+    # city reached pop 4, and the owner's three STD_T1_04 cities all started at housing 5. A
+    # fresh-water site one or two tiles away lost by 10-25 points, as the 5-point bonus above
+    # stands for 3 housing. 10 a point: about 0.7 pop more by T60 per point for a city ~30 turns
+    # old, and a citizen is worth some 15-20 points on this scale (a q-180 site grows to ~8 pop).
+    housing_weight: float = 10.0
     # Issue 324: site-quality factors the owner named. Measured and logged only: every weight is 0
     # so the chosen site never changes until a later issue uses them. Each acts on its raw value
     # (see `score_site_breakdown`); the negative factors are subtracted.
@@ -461,6 +470,10 @@ def safe_loyalty_rate(
     return loyalty_rate(x, y, grown_own, grown_rivals, s) - s.loyalty_new_city_drag
 
 
+# Housing a city centre gets from its water, above a dry site's 2: fresh water 5, coast 3.
+WATER_HOUSING = {"fresh": 3, "coast": 1}
+
+
 def score_site(site: SettleSite, settings: SettlingSettings) -> float:
     """Value a site from the visible fields only. The upstream score is never read."""
     score = (
@@ -474,6 +487,7 @@ def score_site(site: SettleSite, settings: SettlingSettings) -> float:
         score += settings.fresh_water_bonus
     elif site.water == "coast":
         score += settings.coast_bonus
+    score += WATER_HOUSING.get(site.water, 0) * settings.housing_weight
     return score
 
 
@@ -512,6 +526,7 @@ def score_site_breakdown(
     s = settings
     water_raw = {"fresh": 2.0, "coast": 1.0}.get(site.water, 0.0)
     water_bonus = {"fresh": s.fresh_water_bonus, "coast": s.coast_bonus}.get(site.water, 0.0)
+    housing_raw = float(WATER_HOUSING.get(site.water, 0))
     cities = list(own_cities)
     capital_gap = 0.0
     if capital is not None:
@@ -525,6 +540,7 @@ def score_site_breakdown(
         "strategics": (site.strategics, site.strategics * s.strategic_weight),
         "defense": (site.defense, site.defense * s.defense_weight),
         "water": (water_raw, water_bonus),
+        "housing": (housing_raw, housing_raw * s.housing_weight),
         "inner_ring": (site.inner_yield or 0, (site.inner_yield or 0) * s.inner_ring_weight),
         "outer_ring": (site.outer_yield or 0, (site.outer_yield or 0) * s.outer_ring_weight),
         "water_grade": (water_raw, water_raw * s.water_grade_weight),

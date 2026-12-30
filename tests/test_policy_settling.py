@@ -124,7 +124,7 @@ def test_site_score_uses_visible_fields_only():
     plain = SettleSite(1, 1, 20, 10, "none", (), 0, 0, 0)
     assert score_site(plain, settings) == 60
     rich = SettleSite(1, 1, 20, 10, "fresh", ("L:SILK", "S:IRON"), 3, 1, 1)
-    assert score_site(rich, settings) == 60 + 5 + 4 + 3 + 3
+    assert score_site(rich, settings) == 60 + 5 + 3 * settings.housing_weight + 4 + 3 + 3
 
 
 def test_default_founds_the_first_city_where_it_stands():
@@ -1031,7 +1031,8 @@ def test_far_site_is_taken_when_safe_and_marked_down():
     cand = policy.decisions[0].candidates[0]
     assert cand.rejected is None
     s = policy.settings
-    base = 40 * s.food_weight + 10 * s.production_weight + s.fresh_water_bonus
+    housing = 3 * s.housing_weight  # A fresh-water site.
+    base = 40 * s.food_weight + 10 * s.production_weight + s.fresh_water_bonus + housing
     assert cand.site_score == base - s.far_penalty * (9 - s.max_city_distance)
 
 

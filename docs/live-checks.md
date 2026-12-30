@@ -1150,3 +1150,40 @@ All runs are 60 turns against main `d4a2327` (`runs/archive/main-d4a2327`).
 - `scripts/launch_civ.py` (PRs 485, 489) now starts the game through Steam and waits for the main menu. `scripts/close_civ.py` (PR 486) closes it, but not while any script is connected.
 
 Runs are in `runs/archive/pr488-v1`, `pr491-v1` and `pr491-v2`.
+
+## Loop 20: starting housing in the site score, governor rescue (2026-12-29)
+
+All runs are 60 turns against main `d4a2327` (`runs/archive/main-d4a2327`; `src` unchanged up to `a0d3773`).
+
+**Where the growth went.**
+- 7 of the 9 non-capital cities on main were founded at housing 2 (dry) or 3 (coast). They sat within one of the cap for most of their turns and ended at pop 1-3.
+- The one fresh-water city (Ancyra, STD_T1_03, housing 5) reached pop 4.
+- The owner's three cities on STD_T1_04 started at housing 5, 5 and 6.
+- A fresh-water site 1-2 tiles away lost by 10-25 points, because fresh water was worth 5 points against food totals of 70-120.
+- At the same population the owner's Rome also had about 2 more food. That gap is still open.
+
+**PR 494 (#493), merged: value starting housing in the site score.**
+- 10 points per housing point above a dry site: fresh water +3, coast +1.
+- v1 lost on STD_T1_01. The Maya get no housing from water (the capital on fresh water read housing 3), so three cities moved for nothing: score 130 → 109.
+- v2 learns from the first city founded on water how much housing the water gave, and scales the weight by it: 0 for the Maya, 1 for Rome, Khmer and Byzantium.
+- v1 also lost a city on STD_T1_02 to loyalty on T59. The cause was a governor-placement bug, not the site.
+
+**PR 496 (#495), merged: a governor goes first to a city it would save.**
+- The loyalty handler rated the falling city "stable with a governor". Placement ranked cities by the governor's yield focus, so Liang went to a city with more production.
+- A city a governor stops falling (or holds 6+ turns) now gets 50 points in that ranking.
+
+**Combined, `d3d6b4b` vs main:**
+
+| Save | Score | Population T60 | Losses |
+|---|---|---|---|
+| STD_T1_01 (Maya, scale 0) | 130 → 126 | 13 → 13 | same |
+| STD_T1_02 | 95 → 103 | 8 → 11 | cities 3 = 3; capture 1 → 0 |
+| STD_T1_03 | 65 → 71 | 10 → 11 | unit drops 4 → 3 |
+| STD_T1_04 | 106 → 109 | 9 → 12 | unit drops 5 → 4 |
+
+- Population is up on 3 saves and equal on STD_T1_01.
+- The score mean over 01/03/04 is +3.0%.
+- STD_T1_01 matched main until T58; main then got a 4-point era moment on T59.
+- STD_T1_04 Aquileia, on fresh water, reached pop 5 where main's reached 2.
+
+Runs are in `runs/archive/pr494-v1` and `combo-494-496`.
